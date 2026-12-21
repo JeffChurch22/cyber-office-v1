@@ -215,7 +215,7 @@ def gh_label_desc(text: str, limit: int = 100) -> str:
 
 def build_github_seed(data: dict, ticket_files: dict[str, str]) -> dict:
     labels = [
-        {"name": "virtual-office-v1", "color": "1D76DB", "description": gh_label_desc("Virtual Office Spatial OS v1 scope")},
+        {"name": "cyber-office-v1", "color": "1D76DB", "description": gh_label_desc("Cyber Office Spatial OS v1 scope")},
         {"name": "priority:P0", "color": "B60205", "description": gh_label_desc("Critical path / blocker for v1")},
         {"name": "priority:P1", "color": "D93F0B", "description": gh_label_desc("Important v1 capability")},
         {"name": "priority:P2", "color": "FBCA04", "description": gh_label_desc("Deferrable v1 enhancement")},
@@ -227,7 +227,7 @@ def build_github_seed(data: dict, ticket_files: dict[str, str]) -> dict:
         {"name": "kairon:reuse", "color": "006B75", "description": gh_label_desc("Reuses jbrinkman/kairon directly")},
         {"name": "kairon:adapt", "color": "0052CC", "description": gh_label_desc("Adapts jbrinkman/kairon seam to agy")},
         {"name": "kairon:extend", "color": "1D76DB", "description": gh_label_desc("Extends jbrinkman/kairon module")},
-        {"name": "kairon:net_new", "color": "6F42C1", "description": gh_label_desc("Net-new Virtual Office module")},
+        {"name": "kairon:net_new", "color": "6F42C1", "description": gh_label_desc("Net-new Cyber Office module")},
     ]
     dept_colors = {
         "Platform & Harness": "0E8A16",
@@ -254,7 +254,7 @@ def build_github_seed(data: dict, ticket_files: dict[str, str]) -> dict:
     for t in data["tickets"]:
         dept_label = f'dept:{slugify(t["department"])}'
         issue_labels = [
-            "virtual-office-v1",
+            "cyber-office-v1",
             f'priority:{t["priority"]}',
             f'class:{t["fast_lane_class"]}',
             f'status:{t["status"].lower()}',

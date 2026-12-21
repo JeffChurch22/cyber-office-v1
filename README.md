@@ -1,6 +1,6 @@
-# Virtual Office Spatial OS v1 — Kanban Project
+# Cyber Office Spatial OS v1 — Kanban Project
 
-A self-contained, single-source-of-truth Kanban project breaking down **Virtual Office Spatial OS v1** (from `VIRTUAL-OFFICE-SPATIAL-OS-VISION.md`, Dec 19–21, 2026) on top of **`jbrinkman/kairon`** (formerly `jbrinkman/kiro-krew`, MIT License), running on existing Antigravity plan quota via unmodified `agy` CLI (`agy -p`, `stream-json`, and `agy acp`).
+A self-contained, single-source-of-truth Kanban project breaking down **Cyber Office Spatial OS v1** (from `VIRTUAL-OFFICE-SPATIAL-OS-VISION.md`, Dec 19–21, 2026) on top of **`jbrinkman/kairon`** (formerly `jbrinkman/kiro-krew`, MIT License), running on existing Antigravity plan quota via unmodified `agy` CLI (`agy -p`, `stream-json`, and `agy acp`).
 
 ## v1 Definition of Done
 
@@ -14,9 +14,9 @@ A solo CEO (Jeff) can run `kairon office up`, open the PC-first WebXR-ready 3D o
 ## Repository Layout
 
 - `kanban/schema.json` — JSON Schema validating the canonical dataset.
-- `kanban/project.json` — Single source of truth for **7 milestones (`M0`–`M6`)**, **6 departments**, **7 role charters**, and **34 tickets (`VO-001`–`VO-034`)**.
+- `kanban/project.json` — Single source of truth for **7 milestones (`M0`–`M6`)**, **6 departments**, **7 role charters**, and **34 tickets (`CO-001`–`CO-034`)**.
 - `kanban/BOARD.md` — Generated Roll-Up, Ready Queue, Whole Company Board, and Department Boards.
-- `kanban/tickets/VO-*.md` — 34 standalone Markdown ticket files with YAML frontmatter (ready to feed to Kairon/Antigravity as `KAIRON_INPUT_DOCUMENT` or issue bodies).
+- `kanban/tickets/CO-*.md` — 34 standalone Markdown ticket files with YAML frontmatter (ready to feed to Kairon/Antigravity as `KAIRON_INPUT_DOCUMENT` or issue bodies).
 - `kanban/exports/kanban_tickets.csv` — CSV export importable into Linear, Jira, Notion, or Google Sheets.
 - `kanban/exports/github_seed.json` — Labels, milestones, and ordered issues payload for GitHub bootstrapping.
 - `scripts/generate_views.py` — Deterministically regenerates `BOARD.md`, `tickets/*.md`, CSV, and `github_seed.json`.

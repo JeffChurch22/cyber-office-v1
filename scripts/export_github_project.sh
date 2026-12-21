@@ -1,20 +1,22 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Bootstrap Virtual Office Spatial OS v1 Kanban labels, milestones, and 34 issues on GitHub.
+# Bootstrap or update Cyber Office Spatial OS v1 Kanban labels, milestones, and 34 issues on GitHub.
 # Safe by default: pass --dry-run to inspect operations with zero network writes.
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 SEED_FILE="${ROOT}/kanban/exports/github_seed.json"
 DRY_RUN=false
+UPDATE_EXISTING=false
 REPO=""
 
 usage() {
   cat <<EOF
-Usage: $(basename "$0") [--dry-run] [--repo owner/name]
+Usage: $(basename "$0") [--dry-run] [--update] [--repo owner/name]
 
 Options:
   --dry-run           Validate github_seed.json and print planned gh actions (no network calls)
+  --update            Patch existing matching issues ([VO-XXX]/[CO-XXX]) in place
   --repo owner/name   Target GitHub repository (required when not using --dry-run)
   -h, --help          Show this help
 EOF
@@ -24,6 +26,10 @@ while [[ $# -gt 0 ]]; do
   case "$1" in
     --dry-run)
       DRY_RUN=true
+      shift
+      ;;
+    --update)
+      UPDATE_EXISTING=true
       shift
       ;;
     --repo)
@@ -86,6 +92,14 @@ while IFS= read -r existing_name; do
   [[ -n "$existing_name" ]] && EXISTING_LABELS["$existing_name"]=1
 done < <(gh api "repos/${REPO}/labels?per_page=100" --paginate --jq '.[].name')
 
+if [[ -n "${EXISTING_LABELS[virtual-office-v1]:-}" && -z "${EXISTING_LABELS[cyber-office-v1]:-}" ]]; then
+  jq -n '{new_name: "cyber-office-v1", color: "1D76DB", description: "Cyber Office Spatial OS v1 scope"}' \
+    | gh api -X PATCH "repos/${REPO}/labels/virtual-office-v1" --input - >/dev/null
+  unset 'EXISTING_LABELS[virtual-office-v1]'
+  EXISTING_LABELS["cyber-office-v1"]=1
+  echo "  renamed label: virtual-office-v1 -> cyber-office-v1"
+fi
+
 while IFS= read -r row; do
   name=$(echo "$row" | jq -r '.name')
   color=$(echo "$row" | jq -r '.color')
@@ -132,23 +146,26 @@ while IFS= read -r row; do
   MS_NUM_BY_ID["$mid"]="$ms_num"
 done < <(jq -c '.milestones[]' "$SEED_FILE")
 
-echo "Creating ${ISSUE_COUNT} issues in ${REPO} via REST..."
-declare -A EXISTING_ISSUES
-while IFS= read -r existing_title; do
-  [[ -n "$existing_title" ]] && EXISTING_ISSUES["$existing_title"]=1
-done < <(gh api "repos/${REPO}/issues?state=all&per_page=100" --paginate --jq '.[].title')
+echo "Creating/updating ${ISSUE_COUNT} issues in ${REPO} via REST..."
+declare -A ISSUE_NUM_BY_SLOT
+declare -A ISSUE_TITLE_BY_SLOT
+while IFS=$'\t' read -r iss_num existing_title; do
+  [[ -z "$iss_num" ]] && continue
+  if [[ "$existing_title" =~ ^\[(VO|CO)-([0-9]{3})\] ]]; then
+    slot="${BASH_REMATCH[2]}"
+    ISSUE_NUM_BY_SLOT["$slot"]="$iss_num"
+    ISSUE_TITLE_BY_SLOT["$slot"]="$existing_title"
+  fi
+done < <(gh api "repos/${REPO}/issues?state=all&per_page=100" --paginate --jq '.[] | select(.pull_request == null) | "\(.number)\t\(.title)"')
 
 while IFS= read -r row; do
+  id=$(echo "$row" | jq -r '.id')
   title=$(echo "$row" | jq -r '.title')
   mid=$(echo "$row" | jq -r '.milestone_id')
   body=$(echo "$row" | jq -r '.body')
   labels_json=$(echo "$row" | jq -c '.labels')
   ms_num="${MS_NUM_BY_ID[$mid]}"
-
-  if [[ -n "${EXISTING_ISSUES[$title]:-}" ]]; then
-    echo "  exists: ${title}"
-    continue
-  fi
+  slot="${id#*-}"
 
   payload=$(jq -n \
     --arg title "$title" \
@@ -156,6 +173,28 @@ while IFS= read -r row; do
     --argjson milestone "$ms_num" \
     --argjson labels "$labels_json" \
     '{title: $title, body: $body, milestone: $milestone, labels: $labels}')
+
+  if [[ -n "${ISSUE_NUM_BY_SLOT[$slot]:-}" ]]; then
+    iss_num="${ISSUE_NUM_BY_SLOT[$slot]}"
+    if [[ "$UPDATE_EXISTING" == true || "${ISSUE_TITLE_BY_SLOT[$slot]}" != "$title" ]]; then
+      if ! url=$(printf '%s' "$payload" | gh api -X PATCH "repos/${REPO}/issues/${iss_num}" --input - --jq '.html_url' 2>&1); then
+        if [[ "$url" == *"403"* || "$url" == *"secondary rate limit"* ]]; then
+          echo "  rate-limit hint for #${iss_num} ${title}; retrying in 5s..." >&2
+          sleep 5
+          url=$(printf '%s' "$payload" | gh api -X PATCH "repos/${REPO}/issues/${iss_num}" --input - --jq '.html_url')
+        else
+          echo "  failed updating #${iss_num} ${title}: ${url}" >&2
+          exit 1
+        fi
+      fi
+      ISSUE_TITLE_BY_SLOT["$slot"]="$title"
+      echo "  updated (#${iss_num}): ${url}"
+      sleep 0.35
+    else
+      echo "  exists (#${iss_num}): ${title}"
+    fi
+    continue
+  fi
 
   if ! url=$(printf '%s' "$payload" | gh api -X POST "repos/${REPO}/issues" --input - --jq '.html_url' 2>&1); then
     if [[ "$url" == *"403"* || "$url" == *"secondary rate limit"* ]]; then
@@ -167,7 +206,8 @@ while IFS= read -r row; do
       exit 1
     fi
   fi
-  EXISTING_ISSUES["$title"]=1
+  ISSUE_NUM_BY_SLOT["$slot"]="created"
+  ISSUE_TITLE_BY_SLOT["$slot"]="$title"
   echo "  created: ${url}"
   sleep 0.35
 done < <(jq -c '.issues[]' "$SEED_FILE")

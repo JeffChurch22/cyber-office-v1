@@ -96,7 +96,7 @@ def validate_schema_basics(data: dict, schema: dict, errors: list[str]) -> None:
         extra = set(t.keys()) - req_ticket
         if missing or extra:
             fail(errors, f"{t.get('id', '?')}: missing={sorted(missing)} extra={sorted(extra)}")
-        if not re.match(r"^VO-\d{3}$", t["id"]):
+        if not re.match(r"^CO-\d{3}$", t["id"]):
             fail(errors, f"Invalid ticket ID: {t['id']}")
         if t["status"] not in ALLOWED_STATUS:
             fail(errors, f"{t['id']}: invalid status {t['status']}")
@@ -125,7 +125,7 @@ def validate_schema_basics(data: dict, schema: dict, errors: list[str]) -> None:
 
 def validate_dag(tickets: list[dict], errors: list[str]) -> None:
     by_id = {t["id"]: t for t in tickets}
-    expected_ids = {f"VO-{i:03d}" for i in range(1, 35)}
+    expected_ids = {f"CO-{i:03d}" for i in range(1, 35)}
     if set(by_id.keys()) != expected_ids:
         fail(errors, f"Ticket ID set mismatch: missing={sorted(expected_ids - set(by_id))} extra={sorted(set(by_id) - expected_ids)}")
 

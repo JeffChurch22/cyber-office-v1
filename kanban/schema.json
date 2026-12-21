@@ -1,7 +1,7 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://virtual-office.local/kanban/schema.json",
-  "title": "Virtual Office Spatial OS v1 Kanban Project",
+  "$id": "https://cyber-office.local/kanban/schema.json",
+  "title": "Cyber Office Spatial OS v1 Kanban Project",
   "type": "object",
   "required": ["project", "milestones", "departments", "roles", "tickets", "v2_non_goals"],
   "additionalProperties": false,
@@ -100,7 +100,7 @@
         ],
         "additionalProperties": false,
         "properties": {
-          "id": { "type": "string", "pattern": "^VO-[0-9]{3}$" },
+          "id": { "type": "string", "pattern": "^CO-[0-9]{3}$" },
           "title": { "type": "string", "minLength": 5 },
           "milestone": { "type": "string", "pattern": "^M[0-6]$" },
           "department": {
@@ -162,11 +162,11 @@
           "qa_verification": { "type": "string", "minLength": 10 },
           "depends_on": {
             "type": "array",
-            "items": { "type": "string", "pattern": "^VO-[0-9]{3}$" }
+            "items": { "type": "string", "pattern": "^CO-[0-9]{3}$" }
           },
           "blocks": {
             "type": "array",
-            "items": { "type": "string", "pattern": "^VO-[0-9]{3}$" }
+            "items": { "type": "string", "pattern": "^CO-[0-9]{3}$" }
           }
         }
       }

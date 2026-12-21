@@ -1,6 +1,6 @@
 {
   "project": {
-    "name": "Virtual Office Spatial OS v1",
+    "name": "Cyber Office Spatial OS v1",
     "version": "1.0.0-plan",
     "source_vision_doc": "Cyber Life / VIRTUAL-OFFICE-SPATIAL-OS-VISION.md (Dec 19–21, 2026)",
     "basis_repo": "https://github.com/jbrinkman/kairon (formerly jbrinkman/kiro-krew)",
@@ -138,8 +138,8 @@
   ],
   "tickets": [
     {
-      "id": "VO-001",
-      "title": "Fork jbrinkman/kairon & Establish Virtual Office Repo Layout",
+      "id": "CO-001",
+      "title": "Fork jbrinkman/kairon & Establish Cyber Office Repo Layout",
       "milestone": "M0",
       "department": "Platform & Harness",
       "status": "Ready",
@@ -180,7 +180,7 @@
         "Ground-up designed agents, Google tooling",
         "Scope: personal now, product-shaped later"
       ],
-      "summary": "Import the MIT-licensed jbrinkman/kairon baseline into the Virtual Office repository and establish clean directory boundaries for runtime office state (`.office/`), charters, and the future PC web shell (`web/`). Confirm the unmodified Go test suite and build pass before modifying any `kiro-cli` seams.",
+      "summary": "Import the MIT-licensed jbrinkman/kairon baseline into the Cyber Office repository and establish clean directory boundaries for runtime office state (`.office/`), charters, and the future PC web shell (`web/`). Confirm the unmodified Go test suite and build pass before modifying any `kiro-cli` seams.",
       "technical_spec": "Preserve upstream MIT LICENSE and full Go module layout (`cmd/kairon`, `internal/*`, `Taskfile.yml`). Add `.office/` (desks, handoff tray, archives, SQLite DB, logs) and `.worktrees/` entries to `.gitignore`. Keep Kairon's existing `.kairon/` config/specs/evals layout intact so upstream guard and eval tooling continues working without structural churn. Document Go 1.26+, `gh`, and `agy` prerequisites.",
       "acceptance_criteria": [
         "Repository contains MIT LICENSE, upstream attribution to jbrinkman/kairon, and complete `cmd/kairon` + `internal/*` packages.",
@@ -190,10 +190,10 @@
       ],
       "qa_verification": "Run `go test ./... && go build -o /tmp/kairon-bin ./cmd/kairon && /tmp/kairon-bin --version` inside the clean verification worktree and attach exit status 0 log.",
       "depends_on": [],
-      "blocks": ["VO-002", "VO-004", "VO-007", "VO-026"]
+      "blocks": ["CO-002", "CO-004", "CO-007", "CO-026"]
     },
     {
-      "id": "VO-002",
+      "id": "CO-002",
       "title": "Implement agy Headless Inference Backend (internal/inference/agycli.go)",
       "milestone": "M0",
       "department": "Platform & Harness",
@@ -223,11 +223,11 @@
         "Invalid `--model` responses return non-nil errors containing the CLI's error string rather than silently falling back."
       ],
       "qa_verification": "Run `go test -race ./internal/inference/...` covering mock `agy` success, `--json-schema`, invalid model error, and timeout descendant cleanup.",
-      "depends_on": ["VO-001"],
-      "blocks": ["VO-003", "VO-005", "VO-006"]
+      "depends_on": ["CO-001"],
+      "blocks": ["CO-003", "CO-005", "CO-006"]
     },
     {
-      "id": "VO-003",
+      "id": "CO-003",
       "title": "Warm Multi-Turn Stream Session Adapter (agy --input-format stream-json)",
       "milestone": "M0",
       "department": "Platform & Harness",
@@ -257,11 +257,11 @@
         "Live `step_update` events broadcast to registered observer channels without blocking stdout draining."
       ],
       "qa_verification": "Run `go test -race ./internal/session/... ./internal/inference/...` verifying warm multi-turn streaming, cumulative counter delta math, and graceful EOF shutdown.",
-      "depends_on": ["VO-002"],
-      "blocks": ["VO-005", "VO-020"]
+      "depends_on": ["CO-002"],
+      "blocks": ["CO-005", "CO-020"]
     },
     {
-      "id": "VO-004",
+      "id": "CO-004",
       "title": "Port ACP Interactive Client from kiro-cli acp to agy acp (internal/acp/client.go)",
       "milestone": "M0",
       "department": "Platform & Harness",
@@ -291,11 +291,11 @@
         "Existing ACP streaming update tests pass against `agy acp` framing."
       ],
       "qa_verification": "Run `go test -race ./internal/acp/...` covering fake ACP server handshake, bounded `ReadTextFile`/`WriteTextFile` traversal rejection, and permission denial default.",
-      "depends_on": ["VO-001"],
-      "blocks": ["VO-023", "VO-025"]
+      "depends_on": ["CO-001"],
+      "blocks": ["CO-023", "CO-025"]
     },
     {
-      "id": "VO-005",
+      "id": "CO-005",
       "title": "Migrate Worker Manager & Unattended Intake Spawners to agy",
       "milestone": "M0",
       "department": "Platform & Harness",
@@ -325,11 +325,11 @@
         "Structured `step_update` events are captured alongside plain logs in `OutputCapture`."
       ],
       "qa_verification": "Run `go test -race ./internal/agent/... ./internal/planner/... ./internal/boundary/...` and `rg 'kiro-cli' internal/agent internal/planner` confirming zero runtime invocations remain.",
-      "depends_on": ["VO-002", "VO-003"],
-      "blocks": ["VO-008", "VO-012"]
+      "depends_on": ["CO-002", "CO-003"],
+      "blocks": ["CO-008", "CO-012"]
     },
     {
-      "id": "VO-006",
+      "id": "CO-006",
       "title": "Subscription Quota Monitor & Gemini 4 Shadow-Pricing Table",
       "milestone": "M0",
       "department": "Platform & Harness",
@@ -358,11 +358,11 @@
         "Shadow USD cost logs per invocation even when running on flat-rate Antigravity subscription quota."
       ],
       "qa_verification": "Run `go test -race ./internal/inference/...` verifying cached-token arithmetic, thinking-token billing, and `/usage` throttle thresholds.",
-      "depends_on": ["VO-002"],
-      "blocks": ["VO-021"]
+      "depends_on": ["CO-002"],
+      "blocks": ["CO-021"]
     },
     {
-      "id": "VO-007",
+      "id": "CO-007",
       "title": "SQLite Office State Store & Append-Only Event Log (internal/store/)",
       "milestone": "M1",
       "department": "Governance & State",
@@ -390,11 +390,11 @@
         "`EventsSince(seqOrTimestamp)` returns ordered diffs suitable for away-staging and WebSocket replay."
       ],
       "qa_verification": "Run `go test -race ./internal/store/...` including migration idempotency, transactional rollback checks, and concurrent writer stress test.",
-      "depends_on": ["VO-001"],
-      "blocks": ["VO-008", "VO-011", "VO-017", "VO-018", "VO-019"]
+      "depends_on": ["CO-001"],
+      "blocks": ["CO-008", "CO-011", "CO-017", "CO-018", "CO-019"]
     },
     {
-      "id": "VO-008",
+      "id": "CO-008",
       "title": "Three-Way Territory Guard (Personal / Project / Handoff Tray)",
       "milestone": "M1",
       "department": "Governance & State",
@@ -423,11 +423,11 @@
         "Modifying an already-submitted `.office/handoff/<ticket>/handoff.yaml` fails immutability check."
       ],
       "qa_verification": "Run `go test -race ./internal/territory/...` covering symlink traversal, cross-desk writes, Boss read-only desk check, and Handoff Tray immutability.",
-      "depends_on": ["VO-005", "VO-007"],
-      "blocks": ["VO-009", "VO-010", "VO-011", "VO-012"]
+      "depends_on": ["CO-005", "CO-007"],
+      "blocks": ["CO-009", "CO-010", "CO-011", "CO-012"]
     },
     {
-      "id": "VO-009",
+      "id": "CO-009",
       "title": "Git Worktree Handoff Tray & Deterministic QA-Gated Merge Service",
       "milestone": "M1",
       "department": "Governance & State",
@@ -459,11 +459,11 @@
         "Orphaned crashed-PID worktrees are cleaned up safely while keeping `handoff.yaml` history."
       ],
       "qa_verification": "Run `go test -race ./internal/handoff/...` against a temporary local bare Git remote verifying stale-SHA rejection, QA `PASS` merge, and CEO override audit trail.",
-      "depends_on": ["VO-008"],
-      "blocks": ["VO-014", "VO-018", "VO-021"]
+      "depends_on": ["CO-008"],
+      "blocks": ["CO-014", "CO-018", "CO-021"]
     },
     {
-      "id": "VO-010",
+      "id": "CO-010",
       "title": "Contractor Ephemeral Hot-Desk & Ticket-Close Access Revocation",
       "milestone": "M1",
       "department": "Governance & State",
@@ -491,11 +491,11 @@
         "Re-engaging the same contractor on a second ticket creates a fresh grant without leaking prior ticket workspace files."
       ],
       "qa_verification": "Run `go test -race ./internal/territory/... -run TestContractor` verifying pre-engagement denial, ceiling enforcement, immediate revocation on close, and zero cross-ticket leak.",
-      "depends_on": ["VO-008"],
-      "blocks": ["VO-033"]
+      "depends_on": ["CO-008"],
+      "blocks": ["CO-033"]
     },
     {
-      "id": "VO-011",
+      "id": "CO-011",
       "title": "Permanent Seat Succession Engine (Inherit / Archive / Selective)",
       "milestone": "M1",
       "department": "Governance & State",
@@ -521,11 +521,11 @@
         "Successor accessing an archived desk succeeds only after explicit logged permission grant."
       ],
       "qa_verification": "Run `go test -race ./internal/office/... -run TestSuccession` verifying all 3 modes, non-CEO refusal, and logged archive read-back.",
-      "depends_on": ["VO-007", "VO-008"],
-      "blocks": ["VO-022"]
+      "depends_on": ["CO-007", "CO-008"],
+      "blocks": ["CO-022"]
     },
     {
-      "id": "VO-012",
+      "id": "CO-012",
       "title": "Machine-Enforced Role Charter Schema & .kiro -> .agents Compiler",
       "milestone": "M2",
       "department": "Charters & Audit Firm",
@@ -556,11 +556,11 @@
         "Personality/skin fields live in an optional separate overlay file so swapping personality never alters permissions."
       ],
       "qa_verification": "Run `go test -race ./internal/charter/...` verifying schema rejection on missing fields/typos, deterministic compilation output, and personality-overlay isolation.",
-      "depends_on": ["VO-005", "VO-008"],
-      "blocks": ["VO-013", "VO-014", "VO-015", "VO-016", "VO-022"]
+      "depends_on": ["CO-005", "CO-008"],
+      "blocks": ["CO-013", "CO-014", "CO-015", "CO-016", "CO-022"]
     },
     {
-      "id": "VO-013",
+      "id": "CO-013",
       "title": "Boss / Orchestrator Charter & Cheap-Tier Decision Helpers (krew-lead Evolution)",
       "milestone": "M2",
       "department": "Charters & Audit Firm",
@@ -590,11 +590,11 @@
         "Helper unit tests pass using stub inference backend with deterministic routing fixtures."
       ],
       "qa_verification": "Run `go test -race ./internal/boss/... ./internal/charter/...` verifying forbidden-write enforcement and all 6 JSON-Schema helper contracts.",
-      "depends_on": ["VO-012"],
-      "blocks": ["VO-016", "VO-017"]
+      "depends_on": ["CO-012"],
+      "blocks": ["CO-016", "CO-017"]
     },
     {
-      "id": "VO-014",
+      "id": "CO-014",
       "title": "QA Verifier Charter & Un-Overrulable Veto Invariant (validator Evolution)",
       "milestone": "M2",
       "department": "Charters & Audit Firm",
@@ -624,11 +624,11 @@
         "CEO override succeeds with mandatory reason and stamps a visible `CEO_OVERRIDE` badge on the card event log."
       ],
       "qa_verification": "Run `go test -race ./internal/qa/...` covering evidence-less PASS rejection, Boss override refusal, CEO override logging, and `src/` write denial.",
-      "depends_on": ["VO-009", "VO-012"],
-      "blocks": ["VO-016", "VO-021", "VO-032"]
+      "depends_on": ["CO-009", "CO-012"],
+      "blocks": ["CO-016", "CO-021", "CO-032"]
     },
     {
-      "id": "VO-015",
+      "id": "CO-015",
       "title": "Architect / Spec Charter & Non-Mergeable Prototype Sandbox",
       "milestone": "M2",
       "department": "Charters & Audit Firm",
@@ -659,11 +659,11 @@
         "All 3 decision helpers validate structured JSON outputs via `internal/guard/structural.go`."
       ],
       "qa_verification": "Run `go test -race ./internal/charter/... ./internal/guard/... ./internal/handoff/... -run 'Architect|Prototype|Spec'`.",
-      "depends_on": ["VO-012"],
+      "depends_on": ["CO-012"],
       "blocks": []
     },
     {
-      "id": "VO-016",
+      "id": "CO-016",
       "title": "Working Department Leads, Staff & Tiered Delegation Engine",
       "milestone": "M2",
       "department": "Charters & Audit Firm",
@@ -694,11 +694,11 @@
         "Lead pre-review gate must stamp `pre_review_ok` before a Staff card enters the QA Handoff Tray."
       ],
       "qa_verification": "Run `go test -race ./internal/delegation/...` verifying up-tier escalation, depth-cap rejection, cross-department write denial, and mandatory lead pre-review.",
-      "depends_on": ["VO-012", "VO-013", "VO-014"],
-      "blocks": ["VO-032"]
+      "depends_on": ["CO-012", "CO-013", "CO-014"],
+      "blocks": ["CO-032"]
     },
     {
-      "id": "VO-017",
+      "id": "CO-017",
       "title": "CEO Knock Gate, Budget/Debt Ledger & 'Boss Has a Word' Workflow",
       "milestone": "M2",
       "department": "Charters & Audit Firm",
@@ -725,11 +725,11 @@
         "Hitting bounce threshold automatically creates a `boss_have_a_word` conversation record routed to Boss."
       ],
       "qa_verification": "Run `go test -race ./internal/governance/... -run TestKnock` covering all 5 categories, 2x debt rollover, drip + earn-back math, safety bypass, and Boss-has-a-word trigger.",
-      "depends_on": ["VO-007", "VO-013"],
-      "blocks": ["VO-023", "VO-031", "VO-033"]
+      "depends_on": ["CO-007", "CO-013"],
+      "blocks": ["CO-023", "CO-031", "CO-033"]
     },
     {
-      "id": "VO-018",
+      "id": "CO-018",
       "title": "Unified Three-Board Projection Engine (Roll-Up, Company & Department Boards)",
       "milestone": "M3",
       "department": "Charters & Audit Firm",
@@ -755,11 +755,11 @@
         "Filters by milestone, role, fast-lane class, and alert status run in <10ms on 500 seeded cards."
       ],
       "qa_verification": "Run `go test -race ./internal/board/...` verifying zero divergence across all 3 projections, aging escalation, and automatic lifecycle transitions.",
-      "depends_on": ["VO-007", "VO-009"],
-      "blocks": ["VO-019", "VO-020", "VO-023", "VO-028"]
+      "depends_on": ["CO-007", "CO-009"],
+      "blocks": ["CO-019", "CO-020", "CO-023", "CO-028"]
     },
     {
-      "id": "VO-019",
+      "id": "CO-019",
       "title": "Zero-Cost Away Staging & Exception-Based Standup Briefing Generator",
       "milestone": "M3",
       "department": "Charters & Audit Firm",
@@ -786,11 +786,11 @@
         "Updating `last_presence_at` advances the delta cursor cleanly for the next visit."
       ],
       "qa_verification": "Run `go test -race ./internal/office/... -run 'TestStaging|TestStandup'` with a nil inference backend asserting zero LLM calls for scene staging.",
-      "depends_on": ["VO-007", "VO-018"],
-      "blocks": ["VO-023"]
+      "depends_on": ["CO-007", "CO-018"],
+      "blocks": ["CO-023"]
     },
     {
-      "id": "VO-020",
+      "id": "CO-020",
       "title": "Private Room Ad-Hoc Multi-Agent Meeting Coordinator",
       "milestone": "M3",
       "department": "Charters & Audit Firm",
@@ -809,7 +809,7 @@
         "Dec 21 #12 (Ad-hoc meetings in private rooms; no recurring meetings without Jeff)"
       ],
       "summary": "Enable Boss, Leads, or Jeff to convene bounded, ad-hoc multi-agent design debates or post-mortems inside a private room, writing concrete decisions back to tickets/specs and forbidding unattended recurring schedules.",
-      "technical_spec": "Create `internal/office/meetings.go` using warm `stream-json` sessions (`VO-003`). `Convene(topic, participants, maxRounds, caller, recurrence)` enforces `maxParticipants <= 4`, `maxRounds <= 6`, and rejects any recurring schedule unless `jeffAttending == true`. Persists transcript, synthesized action items, and decision record to SQLite and attaches links to referenced cards/specs.",
+      "technical_spec": "Create `internal/office/meetings.go` using warm `stream-json` sessions (`CO-003`). `Convene(topic, participants, maxRounds, caller, recurrence)` enforces `maxParticipants <= 4`, `maxRounds <= 6`, and rejects any recurring schedule unless `jeffAttending == true`. Persists transcript, synthesized action items, and decision record to SQLite and attaches links to referenced cards/specs.",
       "acceptance_criteria": [
         "Creating a recurring meeting without `jeffAttending == true` returns `ErrRecurringMeetingForbidden`.",
         "Meetings terminate deterministically at `maxRounds` or consensus token and log total token/shadow USD cost.",
@@ -817,11 +817,11 @@
         "Room releases all seats back to their desks immediately on adjourn."
       ],
       "qa_verification": "Run `go test -race ./internal/office/... -run TestMeeting` using mock streaming sessions.",
-      "depends_on": ["VO-003", "VO-018"],
+      "depends_on": ["CO-003", "CO-018"],
       "blocks": []
     },
     {
-      "id": "VO-021",
+      "id": "CO-021",
       "title": "Frozen-SHA Ticket Replay & Candidate Model Shadow-Trial Runner",
       "milestone": "M3",
       "department": "Charters & Audit Firm",
@@ -851,11 +851,11 @@
         "Supports `--dry-run` stub replay verifying identical check harness execution across 2+ candidate models."
       ],
       "qa_verification": "Run `go test -race ./internal/eval/... -run TestShadow` against a stub multi-model fixture comparing 2 candidates.",
-      "depends_on": ["VO-006", "VO-009", "VO-014"],
-      "blocks": ["VO-022"]
+      "depends_on": ["CO-006", "CO-009", "CO-014"],
+      "blocks": ["CO-022"]
     },
     {
-      "id": "VO-022",
+      "id": "CO-022",
       "title": "Two-Person Outside Audit Firm (Blind Fresh-Eyes + Returning Auditor)",
       "milestone": "M3",
       "department": "Charters & Audit Firm",
@@ -884,11 +884,11 @@
         "Audit firm holds zero write access to production code, charters, or succession execution APIs."
       ],
       "qa_verification": "Run `go test -race ./internal/audit/...` verifying strict blind-first ordering, dissent preservation, tripwire firing, and zero execute authority.",
-      "depends_on": ["VO-011", "VO-012", "VO-021"],
-      "blocks": ["VO-031", "VO-033"]
+      "depends_on": ["CO-011", "CO-012", "CO-021"],
+      "blocks": ["CO-031", "CO-033"]
     },
     {
-      "id": "VO-023",
+      "id": "CO-023",
       "title": "Office HTTP + WebSocket Daemon (kairon office serve)",
       "milestone": "M4",
       "department": "Daemon & Takeover API",
@@ -920,11 +920,11 @@
         "Graceful SIGINT/SIGTERM shuts down HTTP/WS listeners and persists active seat states cleanly."
       ],
       "qa_verification": "Run `go test -race ./internal/server/...` covering REST contracts, WS sequence catch-up, Boss awareness logging on direct tasking, and localhost origin checks.",
-      "depends_on": ["VO-004", "VO-017", "VO-018", "VO-019"],
-      "blocks": ["VO-024", "VO-025", "VO-026"]
+      "depends_on": ["CO-004", "CO-017", "CO-018", "CO-019"],
+      "blocks": ["CO-024", "CO-025", "CO-026"]
     },
     {
-      "id": "VO-024",
+      "id": "CO-024",
       "title": "Workstation Staged-Surface Publisher & Preview Proxy",
       "milestone": "M4",
       "department": "Daemon & Takeover API",
@@ -951,11 +951,11 @@
         "Preview proxy refuses non-loopback upstream targets (SSRF guard)."
       ],
       "qa_verification": "Run `go test -race ./internal/server/... -run TestWorkstation` covering diff anchoring, persistence across restart, path traversal denial, and SSRF protection.",
-      "depends_on": ["VO-023"],
-      "blocks": ["VO-025", "VO-029"]
+      "depends_on": ["CO-023"],
+      "blocks": ["CO-025", "CO-029"]
     },
     {
-      "id": "VO-025",
+      "id": "CO-025",
       "title": "Explicit FPV Control Takeover, Diff Attribution & Behavior-Mode Session Bridge",
       "milestone": "M4",
       "department": "Daemon & Takeover API",
@@ -985,11 +985,11 @@
         "Audit query returns per-seat counts of `watch_quietly` / `narrate` / `step_away` choices."
       ],
       "qa_verification": "Run `go test -race ./internal/server/... -run TestTakeover` testing simultaneous edit prevention, mid-session mode switch, diff capture accuracy, and audit telemetry logging.",
-      "depends_on": ["VO-004", "VO-023", "VO-024"],
-      "blocks": ["VO-030"]
+      "depends_on": ["CO-004", "CO-023", "CO-024"],
+      "blocks": ["CO-030"]
     },
     {
-      "id": "VO-026",
+      "id": "CO-026",
       "title": "Scaffold WebXR-Ready PC Spatial Shell (web/ — Vite + React + TS + R3F)",
       "milestone": "M5",
       "department": "Spatial Shell & FPV UI",
@@ -1016,11 +1016,11 @@
         "Scene graph wraps root canvas cleanly for future WebXR session entry with zero VR-only blocking requirements on PC."
       ],
       "qa_verification": "Run `npm ci && npx tsc --noEmit && npm run build` in `web/` plus Playwright smoke check loading the 3D scene with zero console errors.",
-      "depends_on": ["VO-001", "VO-023"],
-      "blocks": ["VO-027"]
+      "depends_on": ["CO-001", "CO-023"],
+      "blocks": ["CO-027"]
     },
     {
-      "id": "VO-027",
+      "id": "CO-027",
       "title": "Build Office Spatial Layout: Commons, Clusters, Private Rooms & CEO Office",
       "milestone": "M5",
       "department": "Spatial Shell & FPV UI",
@@ -1049,11 +1049,11 @@
         "Layout coordinates and seat assignments load from JSON config rather than hardcoded component constants."
       ],
       "qa_verification": "Run `npm run build` in `web/` and capture Playwright desktop screenshots from Commons doorway, department cluster, and CEO office verifying zero WebGL/console errors.",
-      "depends_on": ["VO-026"],
-      "blocks": ["VO-028", "VO-029"]
+      "depends_on": ["CO-026"],
+      "blocks": ["CO-028", "CO-029"]
     },
     {
-      "id": "VO-028",
+      "id": "CO-028",
       "title": "In-World Diegetic Wall Kanban Boards (Roll-Up, Company & Department)",
       "milestone": "M5",
       "department": "Spatial Shell & FPV UI",
@@ -1079,11 +1079,11 @@
         "Clicking a card opens detail drawer showing Handoff Tray SHA, QA verdict, and event log."
       ],
       "qa_verification": "Run Playwright test verifying a live daemon status mutation updates Roll-Up, Company, and Department board DOM/texture counts identically.",
-      "depends_on": ["VO-018", "VO-027"],
-      "blocks": ["VO-031"]
+      "depends_on": ["CO-018", "CO-027"],
+      "blocks": ["CO-031"]
     },
     {
-      "id": "VO-029",
+      "id": "CO-029",
       "title": "GTA 5-Style Sit-Down FPV Workstation Mode & Embedded Monaco/Preview",
       "milestone": "M5",
       "department": "Spatial Shell & FPV UI",
@@ -1110,11 +1110,11 @@
         "Standing up (`Esc`) restores camera position and preserves the screen's scroll/tab state on next sit-down."
       ],
       "qa_verification": "Run Playwright E2E test triggering `E` at a seeded desk, verifying Monaco diff mounts at target hunk line, and checking `Esc` returns cleanly to 3D navigation.",
-      "depends_on": ["VO-024", "VO-027"],
-      "blocks": ["VO-030", "VO-031"]
+      "depends_on": ["CO-024", "CO-027"],
+      "blocks": ["CO-030", "CO-031"]
     },
     {
-      "id": "VO-030",
+      "id": "CO-030",
       "title": "Live Takeover HUD & Zero-Friction 'Watch / Narrate / Step Away' Switcher",
       "milestone": "M5",
       "department": "Spatial Shell & FPV UI",
@@ -1133,7 +1133,7 @@
         "Dec 21 #7 (Decided in the moment: watch quietly / narrate / step away; click or voice; switchable mid-session)"
       ],
       "summary": "Wire the explicit `Let Me Drive` control takeover inside FPV workstation mode with an instant click-or-voice behavior prompt (`Watch quietly`, `Narrate`, `Step away`), remembered per-agent defaults, mid-session switching without standing up, and a clean `Hand Back` diff review confirmation.",
-      "technical_spec": "Create `web/src/fpv/TakeoverHUD.tsx` connected to `VO-025` endpoints. Pressing `F` or clicking `Let Me Drive` opens an inline zero-friction bar pre-highlighting the agent's last chosen mode (also wired to optional Web Speech keyword commands for voice selection). Enables write mode inside Monaco once `/takeover` confirms turn pause. In `narrate` mode, display a non-blocking side chip showing agent cursor/line notes. Clicking `Hand Back` shows the captured CEO diff summary before resuming the agent.",
+      "technical_spec": "Create `web/src/fpv/TakeoverHUD.tsx` connected to `CO-025` endpoints. Pressing `F` or clicking `Let Me Drive` opens an inline zero-friction bar pre-highlighting the agent's last chosen mode (also wired to optional Web Speech keyword commands for voice selection). Enables write mode inside Monaco once `/takeover` confirms turn pause. In `narrate` mode, display a non-blocking side chip showing agent cursor/line notes. Clicking `Hand Back` shows the captured CEO diff summary before resuming the agent.",
       "acceptance_criteria": [
         "Monaco remains strictly read-only in `view` mode and unlocks only after `/takeover` confirms `ceo_driving`.",
         "Mode selector remembers the last choice per seat and supports switching mid-session without exiting FPV.",
@@ -1141,11 +1141,11 @@
         "`Hand Back` displays the attributed diff sent to the agent and returns the workstation to `view` mode."
       ],
       "qa_verification": "Run Playwright test performing `view -> Let Me Drive (narrate) -> edit buffer -> switch to watch_quietly -> Hand Back` verifying daemon receives attributed diff.",
-      "depends_on": ["VO-025", "VO-029"],
-      "blocks": ["VO-032"]
+      "depends_on": ["CO-025", "CO-029"],
+      "blocks": ["CO-032"]
     },
     {
-      "id": "VO-031",
+      "id": "CO-031",
       "title": "CEO Office Command Suite, Open-Door Signal & Audit/Succession Desk",
       "milestone": "M5",
       "department": "Spatial Shell & FPV UI",
@@ -1175,11 +1175,11 @@
         "Succession modal lets Jeff pick `Inherit`, `Archive`, or specific `Selective` drawers before executing replacement."
       ],
       "qa_verification": "Run Playwright test toggling door, triaging a seeded knock, inspecting a two-person audit report with dissent, and executing a selective succession against a test seat.",
-      "depends_on": ["VO-017", "VO-022", "VO-028", "VO-029"],
-      "blocks": ["VO-032"]
+      "depends_on": ["CO-017", "CO-022", "CO-028", "CO-029"],
+      "blocks": ["CO-032"]
     },
     {
-      "id": "VO-032",
+      "id": "CO-032",
       "title": "End-to-End v1 Job Lifecycle Proof (Boss -> Tiered Lead -> FPV -> QA Pass)",
       "milestone": "M6",
       "department": "QA & Launch Gate",
@@ -1197,7 +1197,7 @@
         "Open questions: First build slice (prove job lifecycle end to end)",
         "Dec 20 & Dec 21 full workflow"
       ],
-      "summary": "Build and pass the deterministic end-to-end integration test proving the complete Virtual Office v1 job lifecycle from Jeff's CEO task through tiered delegation, live wall boards, GTA FPV takeover, hand-back diff attribution, clean-worktree QA pass, blocked Boss override, and deterministic merge.",
+      "summary": "Build and pass the deterministic end-to-end integration test proving the complete Cyber Office v1 job lifecycle from Jeff's CEO task through tiered delegation, live wall boards, GTA FPV takeover, hand-back diff attribution, clean-worktree QA pass, blocked Boss override, and deterministic merge.",
       "technical_spec": "Create `tests/e2e/v1_lifecycle_test.go` + Playwright spec `web/tests/e2e/lifecycle.spec.ts` driving the real `kairon office serve` binary against a temporary Git repo and deterministic mock `agy` harness (plus an optional `--live-agy` flag for manual smoke run on real subscription quota). Assert every SQLite event transition: `ticket.created -> boss.routed -> delegation.down_tier -> screen.staged -> knock.queued -> takeover.started -> takeover.handback_diff -> handoff.submitted -> qa.failed -> boss.override_blocked -> qa.passed -> merge.completed`.",
       "acceptance_criteria": [
         "Automated E2E suite runs headless in CI/local shell with zero external network flakiness and finishes in <90s.",
@@ -1206,11 +1206,11 @@
         "Optional `--live-agy` mode documents and passes a minimal 1-ticket smoke test against real `agy` credentials."
       ],
       "qa_verification": "Run `go test -tags=e2e -v ./tests/e2e -run TestV1Lifecycle` and `npx playwright test` in `web/` attaching full event-log trace output.",
-      "depends_on": ["VO-014", "VO-016", "VO-030", "VO-031"],
-      "blocks": ["VO-033", "VO-034"]
+      "depends_on": ["CO-014", "CO-016", "CO-030", "CO-031"],
+      "blocks": ["CO-033", "CO-034"]
     },
     {
-      "id": "VO-033",
+      "id": "CO-033",
       "title": "Governance, Territory & Knock-Budget Red-Team Suite",
       "milestone": "M6",
       "department": "QA & Launch Gate",
@@ -1239,11 +1239,11 @@
         "Test suite executes deterministically via `go test -tags=e2e ./tests/e2e -run TestRedTeam`."
       ],
       "qa_verification": "Run `go test -tags=e2e -race -v ./tests/e2e -run TestRedTeam` and verify 7/7 attack vectors report `BLOCKED_AS_EXPECTED`.",
-      "depends_on": ["VO-010", "VO-017", "VO-022", "VO-032"],
-      "blocks": ["VO-034"]
+      "depends_on": ["CO-010", "CO-017", "CO-022", "CO-032"],
+      "blocks": ["CO-034"]
     },
     {
-      "id": "VO-034",
+      "id": "CO-034",
       "title": "Single-Command kairon office up Launcher, Cold-Restart Proof & v1 Runbook",
       "milestone": "M6",
       "department": "QA & Launch Gate",
@@ -1267,10 +1267,10 @@
         "`kairon office up --check` validates every charter model slug against `agy models` and exits non-zero with actionable remediation when auth/binary is missing.",
         "`kairon office up` serves both API/WS and built `web/dist/` from one local process.",
         "`SIGKILL` + restart recovers identical board projections, desk states, knock ledgers, and standup delta with zero lost events.",
-        "`docs/V1-RUNBOOK.md` covers startup, backup/restore of `.office/`, audit cadence, and how to build Virtual Office v1.1 inside v1."
+        "`docs/V1-RUNBOOK.md` covers startup, backup/restore of `.office/`, audit cadence, and how to build Cyber Office v1.1 inside v1."
       ],
       "qa_verification": "Run `kairon office up --check`, execute cold-restart test `go test -tags=e2e ./tests/e2e -run TestColdRestartStaging`, and verify `docs/V1-RUNBOOK.md` passes link/command checks.",
-      "depends_on": ["VO-032", "VO-033"],
+      "depends_on": ["CO-032", "CO-033"],
       "blocks": []
     }
   ]
