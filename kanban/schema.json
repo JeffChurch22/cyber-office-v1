@@ -1,0 +1,175 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://virtual-office.local/kanban/schema.json",
+  "title": "Virtual Office Spatial OS v1 Kanban Project",
+  "type": "object",
+  "required": ["project", "milestones", "departments", "roles", "tickets", "v2_non_goals"],
+  "additionalProperties": false,
+  "properties": {
+    "project": {
+      "type": "object",
+      "required": ["name", "version", "source_vision_doc", "basis_repo", "basis_license", "runtime_target", "v1_definition_of_done", "created_at"],
+      "additionalProperties": false,
+      "properties": {
+        "name": { "type": "string", "minLength": 1 },
+        "version": { "type": "string", "minLength": 1 },
+        "source_vision_doc": { "type": "string", "minLength": 1 },
+        "basis_repo": { "type": "string", "minLength": 1 },
+        "basis_license": { "type": "string", "minLength": 1 },
+        "runtime_target": { "type": "string", "minLength": 1 },
+        "v1_definition_of_done": { "type": "string", "minLength": 1 },
+        "created_at": { "type": "string", "minLength": 1 }
+      }
+    },
+    "v2_non_goals": {
+      "type": "array",
+      "minItems": 1,
+      "items": { "type": "string", "minLength": 1 }
+    },
+    "milestones": {
+      "type": "array",
+      "minItems": 7,
+      "maxItems": 7,
+      "items": {
+        "type": "object",
+        "required": ["id", "title", "goal", "exit_gate"],
+        "additionalProperties": false,
+        "properties": {
+          "id": { "type": "string", "pattern": "^M[0-6]$" },
+          "title": { "type": "string", "minLength": 1 },
+          "goal": { "type": "string", "minLength": 1 },
+          "exit_gate": { "type": "string", "minLength": 1 }
+        }
+      }
+    },
+    "departments": {
+      "type": "array",
+      "minItems": 6,
+      "maxItems": 6,
+      "items": {
+        "type": "object",
+        "required": ["name", "lead_role", "description"],
+        "additionalProperties": false,
+        "properties": {
+          "name": { "type": "string", "minLength": 1 },
+          "lead_role": { "type": "string", "minLength": 1 },
+          "description": { "type": "string", "minLength": 1 }
+        }
+      }
+    },
+    "roles": {
+      "type": "array",
+      "minItems": 7,
+      "items": {
+        "type": "object",
+        "required": ["name", "default_model", "territory", "charter_ref"],
+        "additionalProperties": false,
+        "properties": {
+          "name": { "type": "string", "minLength": 1 },
+          "default_model": { "type": "string", "minLength": 1 },
+          "territory": { "type": "string", "minLength": 1 },
+          "charter_ref": { "type": "string", "minLength": 1 }
+        }
+      }
+    },
+    "tickets": {
+      "type": "array",
+      "minItems": 34,
+      "maxItems": 34,
+      "items": {
+        "type": "object",
+        "required": [
+          "id",
+          "title",
+          "milestone",
+          "department",
+          "status",
+          "priority",
+          "fast_lane_class",
+          "owner_role",
+          "agy_model",
+          "estimate_pts",
+          "kairon_basis",
+          "vision_refs",
+          "summary",
+          "technical_spec",
+          "acceptance_criteria",
+          "qa_verification",
+          "depends_on",
+          "blocks"
+        ],
+        "additionalProperties": false,
+        "properties": {
+          "id": { "type": "string", "pattern": "^VO-[0-9]{3}$" },
+          "title": { "type": "string", "minLength": 5 },
+          "milestone": { "type": "string", "pattern": "^M[0-6]$" },
+          "department": {
+            "type": "string",
+            "enum": [
+              "Platform & Harness",
+              "Governance & State",
+              "Charters & Audit Firm",
+              "Daemon & Takeover API",
+              "Spatial Shell & FPV UI",
+              "QA & Launch Gate"
+            ]
+          },
+          "status": {
+            "type": "string",
+            "enum": ["Ready", "Backlog", "In Progress", "Handoff Tray", "Done"]
+          },
+          "priority": { "type": "string", "enum": ["P0", "P1", "P2"] },
+          "fast_lane_class": { "type": "string", "enum": ["Trivial", "Standard", "Architectural"] },
+          "owner_role": {
+            "type": "string",
+            "enum": [
+              "Boss",
+              "Architect",
+              "Backend Lead",
+              "Frontend Lead",
+              "Staff (Down-Tier)",
+              "QA Verifier",
+              "Outside Audit Firm"
+            ]
+          },
+          "agy_model": { "type": "string", "minLength": 3 },
+          "estimate_pts": { "type": "integer", "enum": [1, 2, 3, 5, 8] },
+          "kairon_basis": {
+            "type": "object",
+            "required": ["action", "paths"],
+            "additionalProperties": false,
+            "properties": {
+              "action": { "type": "string", "enum": ["reuse", "adapt", "extend", "net_new"] },
+              "paths": {
+                "type": "array",
+                "items": { "type": "string", "minLength": 1 }
+              }
+            }
+          },
+          "vision_refs": {
+            "type": "array",
+            "minItems": 1,
+            "items": { "type": "string", "minLength": 1 }
+          },
+          "summary": { "type": "string", "minLength": 20 },
+          "technical_spec": { "type": "string", "minLength": 20 },
+          "acceptance_criteria": {
+            "type": "array",
+            "minItems": 3,
+            "maxItems": 6,
+            "items": { "type": "string", "minLength": 5 }
+          },
+          "qa_verification": { "type": "string", "minLength": 10 },
+          "depends_on": {
+            "type": "array",
+            "items": { "type": "string", "pattern": "^VO-[0-9]{3}$" }
+          },
+          "blocks": {
+            "type": "array",
+            "items": { "type": "string", "pattern": "^VO-[0-9]{3}$" }
+          }
+        }
+      }
+    }
+  }
+}

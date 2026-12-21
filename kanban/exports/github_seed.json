@@ -1,0 +1,916 @@
+{
+  "project": "Virtual Office Spatial OS v1",
+  "version": "1.0.0-plan",
+  "labels": [
+    {
+      "name": "virtual-office-v1",
+      "color": "1D76DB",
+      "description": "Virtual Office Spatial OS v1 scope"
+    },
+    {
+      "name": "priority:P0",
+      "color": "B60205",
+      "description": "Critical path / blocker for v1"
+    },
+    {
+      "name": "priority:P1",
+      "color": "D93F0B",
+      "description": "Important v1 capability"
+    },
+    {
+      "name": "priority:P2",
+      "color": "FBCA04",
+      "description": "Deferrable v1 enhancement"
+    },
+    {
+      "name": "class:Trivial",
+      "color": "C2E0C6",
+      "description": "Fast-lane trivial ticket"
+    },
+    {
+      "name": "class:Standard",
+      "color": "BFD4F2",
+      "description": "Standard ticket"
+    },
+    {
+      "name": "class:Architectural",
+      "color": "5319E7",
+      "description": "Requires Architect spec / ADR"
+    },
+    {
+      "name": "status:ready",
+      "color": "0E8A16",
+      "description": "Unblocked and ready to start"
+    },
+    {
+      "name": "status:backlog",
+      "color": "EDEDED",
+      "description": "Blocked by upstream dependencies"
+    },
+    {
+      "name": "kairon:reuse",
+      "color": "006B75",
+      "description": "Reuses jbrinkman/kairon directly"
+    },
+    {
+      "name": "kairon:adapt",
+      "color": "0052CC",
+      "description": "Adapts jbrinkman/kairon seam to agy"
+    },
+    {
+      "name": "kairon:extend",
+      "color": "1D76DB",
+      "description": "Extends jbrinkman/kairon module"
+    },
+    {
+      "name": "kairon:net_new",
+      "color": "6F42C1",
+      "description": "Net-new Virtual Office module"
+    },
+    {
+      "name": "dept:platform-harness",
+      "color": "0E8A16",
+      "description": "Kairon fork baseline, `agy` headless/stream/ACP adapters, permission scoping, and quota/shadow pricing."
+    },
+    {
+      "name": "dept:governance-state",
+      "color": "D93F0B",
+      "description": "SQLite event log, three-way territory guards, Git worktree Handoff Tray, contractor revocation, and seat succession."
+    },
+    {
+      "name": "dept:charters-audit-firm",
+      "color": "5319E7",
+      "description": "Machine-enforced role charters, tiered delegation, knock gate/debt ledger, multi-board projections, away staging, and two-person outside audits."
+    },
+    {
+      "name": "dept:daemon-takeover-api",
+      "color": "1D76DB",
+      "description": "Local HTTP/WebSocket daemon, workstation screen staging, and live FPV takeover/diff-attribution bridge."
+    },
+    {
+      "name": "dept:spatial-shell-fpv-ui",
+      "color": "E99695",
+      "description": "WebXR-ready React Three Fiber 3D office, diegetic wall Kanban boards, GTA-style FPV workstation mode, takeover HUD, and CEO office UI."
+    },
+    {
+      "name": "dept:qa-launch-gate",
+      "color": "006B75",
+      "description": "End-to-end lifecycle proof, governance red-team suite, single-command launcher, cold-restart staging verification, and v1 runbook."
+    }
+  ],
+  "milestones": [
+    {
+      "id": "M0",
+      "title": "M0: Fork Foundation & agy Harness Swap",
+      "description": "Fork MIT jbrinkman/kairon and swap every kiro-cli runtime seam to unmodified Antigravity CLI (`agy` headless, stream-json, and `agy acp`) while preserving tests, provenance guards, and exact model selection.\n\nExit gate: `go test ./...` passes with `NameAgyCLI`, warm multi-turn streaming, workspace-bounded `agy acp`, scoped `permissions.allow`, and Gemini 4 shadow pricing/quota throttling."
+    },
+    {
+      "id": "M1",
+      "title": "M1: Office State Spine & Three-Way Territory",
+      "description": "Establish SQLite single-source-of-truth event log and enforce Personal / Project / Handoff Tray ownership, QA-gated Git merges, contractor revocation, and seat succession.\n\nExit gate: Deterministic path guards reject cross-territory writes, clean-worktree QA-gated merge refuses unverified branches, contractors lose access on close, and succession supports Inherit / Archive / Selective."
+    },
+    {
+      "id": "M2",
+      "title": "M2: Role Charters, Tiered Delegation & Governance Gates",
+      "description": "Compile machine-enforced role charters (Boss, QA Verifier, Architect, Department Leads, Staff, Contractor) with tiered model delegation, cheap decision helpers, and the CEO Knock Gate + budget/debt ledger.\n\nExit gate: All charters compile to `.agents/agents/<role>/agent.md` + runtime guards; QA veto cannot be overridden by Boss; knock debt, 2x emergency penalties, safety bypass, and 'Boss has a word' pass unit tests."
+    },
+    {
+      "id": "M3",
+      "title": "M3: Multi-Board Engine, Staging & Two-Person Audit Firm",
+      "description": "Project Roll-Up, Company, and Department boards from one state store, generate zero-cost away staging and standups, add ad-hoc private rooms, and implement the blind Fresh-Eyes + Returning two-person audit firm with shadow replays.\n\nExit gate: Three board projections never diverge; cold restart reconstructs staging with zero LLM calls; shadow replay compares cost-per-QA-passed-ticket; Fresh-Eyes runs strictly blind before Returning reconciles."
+    },
+    {
+      "id": "M4",
+      "title": "M4: Local Office Daemon & FPV Takeover API",
+      "description": "Expose REST + WebSocket daemon (`kairon office serve`) streaming live `agy` desk feeds, staged workstation artifacts, explicit CEO takeover pauses, behavior modes, and hand-back diff attribution.\n\nExit gate: WebSocket clients receive live `step_update`, board, and knock events; `stage_screen` publishes focal diffs/previews; takeover cleanly pauses the agent, logs trust mode, and injects attributed CEO diffs on hand-back."
+    },
+    {
+      "id": "M5",
+      "title": "M5: PC-First Spatial Shell & GTA-Style FPV Workstations",
+      "description": "Build the WebXR-ready PC 3D office (`web/` via Vite + React + R3F) with Commons, clusters, private rooms, CEO office, readable wall Kanban boards, sit-down FPV workstations, live takeover HUD, and Audit/Succession console.\n\nExit gate: User can walk the 3D office (first- or third-person), read all three wall boards, press E to enter FPV Monaco/preview without spinners, drive and hand back with Watch/Narrate/Step away, and run CEO door/knock/audit controls."
+    },
+    {
+      "id": "M6",
+      "title": "M6: Lifecycle Proof, Red-Team & v1 Launch",
+      "description": "Prove the entire v1 job lifecycle end to end, red-team every containment and governance boundary, and ship single-command `kairon office up` with cold-restart proof and operator runbook.\n\nExit gate: E2E lifecycle Playwright + Go suite passes, red-team suite verifies zero containment escapes, `kairon office up` launches cleanly, and cold-restart staging loses zero events."
+    }
+  ],
+  "issues": [
+    {
+      "id": "VO-001",
+      "title": "[VO-001] Fork jbrinkman/kairon & Establish Virtual Office Repo Layout",
+      "milestone_id": "M0",
+      "labels": [
+        "virtual-office-v1",
+        "priority:P0",
+        "class:Standard",
+        "status:ready",
+        "kairon:reuse",
+        "dept:platform-harness"
+      ],
+      "depends_on": [],
+      "blocks": [
+        "VO-002",
+        "VO-004",
+        "VO-007",
+        "VO-026"
+      ],
+      "body": "---\nid: \"VO-001\"\ntitle: \"Fork jbrinkman/kairon & Establish Virtual Office Repo Layout\"\nmilestone: \"M0\"\ndepartment: \"Platform & Harness\"\nstatus: \"Ready\"\npriority: \"P0\"\nfast_lane_class: \"Standard\"\nowner_role: \"Backend Lead\"\nagy_model: \"gemini-4-hydrogen-medium\"\nestimate_pts: 2\nkairon_action: \"reuse\"\nkairon_paths: [\"cmd/kairon\", \"internal/boundary\", \"internal/checks\", \"internal/config\", \"internal/eval\", \"internal/failure\", \"internal/github\", \"internal/guard\", \"internal/incidents\", \"internal/inference\", \"internal/kaironbin\", \"internal/logging\", \"internal/plan\", \"internal/planner\", \"internal/provenance\", \"internal/session\", \"internal/stageoutput\", \"internal/templates\", \"internal/tui\", \"internal/version\", \"internal/watcher\", \"Taskfile.yml\"]\ndepends_on: []\nblocks: [\"VO-002\", \"VO-004\", \"VO-007\", \"VO-026\"]\n---\n\n# VO-001: Fork jbrinkman/kairon & Establish Virtual Office Repo Layout\n\n**Milestone:** `M0` \u2014 Fork Foundation & agy Harness Swap  \n**Department:** Platform & Harness  \n**Owner Role:** Backend Lead | **Model:** `gemini-4-hydrogen-medium` | **Estimate:** 2 pts  \n**Status:** `Ready` | **Priority:** `P0` | **Fast-Lane:** `Standard`  \n**Kairon Basis:** `reuse`\n\n## Summary\n\nImport the MIT-licensed jbrinkman/kairon baseline into the Virtual Office repository and establish clean directory boundaries for runtime office state (`.office/`), charters, and the future PC web shell (`web/`). Confirm the unmodified Go test suite and build pass before modifying any `kiro-cli` seams.\n\n## Technical Spec\n\nPreserve upstream MIT LICENSE and full Go module layout (`cmd/kairon`, `internal/*`, `Taskfile.yml`). Add `.office/` (desks, handoff tray, archives, SQLite DB, logs) and `.worktrees/` entries to `.gitignore`. Keep Kairon's existing `.kairon/` config/specs/evals layout intact so upstream guard and eval tooling continues working without structural churn. Document Go 1.26+, `gh`, and `agy` prerequisites.\n\n## Kairon Reference Paths\n\n- `cmd/kairon`\n- `internal/boundary`\n- `internal/checks`\n- `internal/config`\n- `internal/eval`\n- `internal/failure`\n- `internal/github`\n- `internal/guard`\n- `internal/incidents`\n- `internal/inference`\n- `internal/kaironbin`\n- `internal/logging`\n- `internal/plan`\n- `internal/planner`\n- `internal/provenance`\n- `internal/session`\n- `internal/stageoutput`\n- `internal/templates`\n- `internal/tui`\n- `internal/version`\n- `internal/watcher`\n- `Taskfile.yml`\n\n## Vision Doc Traceability\n\n- Summary (spatial OS shell on top of real OS)\n- Ground-up designed agents, Google tooling\n- Scope: personal now, product-shaped later\n\n## Dependencies\n\n- **Depends on:** None (Ready to start)\n- **Blocks:** `VO-002`, `VO-004`, `VO-007`, `VO-026`\n\n## Acceptance Criteria\n\n- [ ] Repository contains MIT LICENSE, upstream attribution to jbrinkman/kairon, and complete `cmd/kairon` + `internal/*` packages.\n- [ ] `.gitignore` excludes `.office/runtime/`, `.office/archives/`, `.worktrees/`, and SQLite WAL/SHM files while tracking `charters/` and `.kairon/`.\n- [ ] `go test ./...` passes cleanly on the unmodified baseline with zero skipped regressions.\n- [ ] `go build ./cmd/kairon` produces a runnable binary reporting `--version`.\n\n## QA Handoff Verification\n\nRun `go test ./... && go build -o /tmp/kairon-bin ./cmd/kairon && /tmp/kairon-bin --version` inside the clean verification worktree and attach exit status 0 log.\n",
+      "ticket_file": "kanban/tickets/VO-001-fork-jbrinkman-kairon-establish-virtual-office-repo-layout.md"
+    },
+    {
+      "id": "VO-002",
+      "title": "[VO-002] Implement agy Headless Inference Backend (internal/inference/agycli.go)",
+      "milestone_id": "M0",
+      "labels": [
+        "virtual-office-v1",
+        "priority:P0",
+        "class:Architectural",
+        "status:backlog",
+        "kairon:adapt",
+        "dept:platform-harness"
+      ],
+      "depends_on": [
+        "VO-001"
+      ],
+      "blocks": [
+        "VO-003",
+        "VO-005",
+        "VO-006"
+      ],
+      "body": "---\nid: \"VO-002\"\ntitle: \"Implement agy Headless Inference Backend (internal/inference/agycli.go)\"\nmilestone: \"M0\"\ndepartment: \"Platform & Harness\"\nstatus: \"Backlog\"\npriority: \"P0\"\nfast_lane_class: \"Architectural\"\nowner_role: \"Backend Lead\"\nagy_model: \"gemini-4-neon-high\"\nestimate_pts: 5\nkairon_action: \"adapt\"\nkairon_paths: [\"internal/inference/inference.go\", \"internal/inference/kirocli.go\"]\ndepends_on: [\"VO-001\"]\nblocks: [\"VO-003\", \"VO-005\", \"VO-006\"]\n---\n\n# VO-002: Implement agy Headless Inference Backend (internal/inference/agycli.go)\n\n**Milestone:** `M0` \u2014 Fork Foundation & agy Harness Swap  \n**Department:** Platform & Harness  \n**Owner Role:** Backend Lead | **Model:** `gemini-4-neon-high` | **Estimate:** 5 pts  \n**Status:** `Backlog` | **Priority:** `P0` | **Fast-Lane:** `Architectural`  \n**Kairon Basis:** `adapt`\n\n## Summary\n\nAdd an unmodified Antigravity CLI (`agy`) headless inference backend alongside the stub backend so Kairon can execute on existing Antigravity plan quota with exact model IDs and reasoning effort levels. Replace token-length heuristics with exact token usage reported by `agy --output-format json`.\n\n## Technical Spec\n\nRegister `NameAgyCLI = \"agy\"` in `internal/inference/inference.go`. Implement `agycli.go` supporting `Available()` (`exec.LookPath(\"agy\")`), `StartupProbe()` (`agy --version`), and `Invoke(ctx, Request)` executing `agy -p <prompt> --output-format json` with optional `--model`, `--effort`, `--agent`, `--json-schema`, and `--conversation`. Extend `Usage` to capture `ThinkingTokens` and `CacheReadTokens` with `Source: UsageReported`. Reuse `setProcessGroup(cmd)` and `WaitDelay` descendant cleanup from `kirocli.go`, map non-SUCCESS `status` fields to typed errors, and fail loudly on unknown model slugs.\n\n## Kairon Reference Paths\n\n- `internal/inference/inference.go`\n- `internal/inference/kirocli.go`\n\n## Vision Doc Traceability\n\n- Ground-up designed agents, Google tooling\n- Dec 21 #19 (Tiered delegation \u2014 exact model control)\n\n## Dependencies\n\n- **Depends on:** `VO-001`\n- **Blocks:** `VO-003`, `VO-005`, `VO-006`\n\n## Acceptance Criteria\n\n- [ ] `inference.New(inference.NameAgyCLI)` returns a working backend passing unit tests with a fake `agy` executable.\n- [ ] JSON envelope parsing extracts `conversation_id`, `status`, `response`, `structured_output`, `input_tokens`, `output_tokens`, `thinking_tokens`, and `cache_read_tokens` as `UsageReported`.\n- [ ] Timeout tests confirm grandchild processes are killed via process-group cancellation + `WaitDelay` without hanging `Wait()`.\n- [ ] Invalid `--model` responses return non-nil errors containing the CLI's error string rather than silently falling back.\n\n## QA Handoff Verification\n\nRun `go test -race ./internal/inference/...` covering mock `agy` success, `--json-schema`, invalid model error, and timeout descendant cleanup.\n",
+      "ticket_file": "kanban/tickets/VO-002-implement-agy-headless-inference-backend-internal-inference-agyc.md"
+    },
+    {
+      "id": "VO-003",
+      "title": "[VO-003] Warm Multi-Turn Stream Session Adapter (agy --input-format stream-json)",
+      "milestone_id": "M0",
+      "labels": [
+        "virtual-office-v1",
+        "priority:P0",
+        "class:Architectural",
+        "status:backlog",
+        "kairon:adapt",
+        "dept:platform-harness"
+      ],
+      "depends_on": [
+        "VO-002"
+      ],
+      "blocks": [
+        "VO-005",
+        "VO-020"
+      ],
+      "body": "---\nid: \"VO-003\"\ntitle: \"Warm Multi-Turn Stream Session Adapter (agy --input-format stream-json)\"\nmilestone: \"M0\"\ndepartment: \"Platform & Harness\"\nstatus: \"Backlog\"\npriority: \"P0\"\nfast_lane_class: \"Architectural\"\nowner_role: \"Backend Lead\"\nagy_model: \"gemini-4-neon-high\"\nestimate_pts: 5\nkairon_action: \"adapt\"\nkairon_paths: [\"internal/inference/inference.go\", \"internal/session/planner.go\"]\ndepends_on: [\"VO-002\"]\nblocks: [\"VO-005\", \"VO-020\"]\n---\n\n# VO-003: Warm Multi-Turn Stream Session Adapter (agy --input-format stream-json)\n\n**Milestone:** `M0` \u2014 Fork Foundation & agy Harness Swap  \n**Department:** Platform & Harness  \n**Owner Role:** Backend Lead | **Model:** `gemini-4-neon-high` | **Estimate:** 5 pts  \n**Status:** `Backlog` | **Priority:** `P0` | **Fast-Lane:** `Architectural`  \n**Kairon Basis:** `adapt`\n\n## Summary\n\nKeep warm multi-turn `agy` processes open over NDJSON stdin/stdout and support disk resumption via `--conversation <id>` so permanent seats retain context across turns and emit real-time `step_update` events for workstation screens.\n\n## Technical Spec\n\nImplement a streaming session driver in `internal/session/agystream.go` (adapting `internal/session/planner.go`) launching `agy --input-format stream-json --output-format stream-json [--conversation <id>] [--model <slug>] [--effort <lvl>] [--agent <role>]`. Write `{\"event\":\"user\",\"message\":{\"content\":\"...\"}}` lines, stream `init`, `step_update` (`ACTIVE`/`DONE`, `text_delta`, `tool_info`, `subagent_info`, `usage`), and per-turn `result` events to subscribers. Treat `num_turns`, `duration_seconds`, and `usage` as cumulative session counters while returning per-turn `response`. Handle graceful EOF close on stdin.\n\n## Kairon Reference Paths\n\n- `internal/inference/inference.go`\n- `internal/session/planner.go`\n\n## Vision Doc Traceability\n\n- Staff vs. contractors (permanent staff continuity and memory)\n- Dec 21 #1 (Permanent desk continuity)\n\n## Dependencies\n\n- **Depends on:** `VO-002`\n- **Blocks:** `VO-005`, `VO-020`\n\n## Acceptance Criteria\n\n- [ ] Multi-turn mock test sends 3 sequential prompts on a single subprocess, verifying 1 `init` event and 3 distinct `result` events preserving `conversation_id`.\n- [ ] Resuming a closed session passes `--conversation <id>` and reattaches cleanly to the saved conversation ID.\n- [ ] Malformed or unsupported input lines (`control_request`, slash commands inside stream) are rejected before write with clear errors.\n- [ ] Live `step_update` events broadcast to registered observer channels without blocking stdout draining.\n\n## QA Handoff Verification\n\nRun `go test -race ./internal/session/... ./internal/inference/...` verifying warm multi-turn streaming, cumulative counter delta math, and graceful EOF shutdown.\n",
+      "ticket_file": "kanban/tickets/VO-003-warm-multi-turn-stream-session-adapter-agy-input-format-stream-j.md"
+    },
+    {
+      "id": "VO-004",
+      "title": "[VO-004] Port ACP Interactive Client from kiro-cli acp to agy acp (internal/acp/client.go)",
+      "milestone_id": "M0",
+      "labels": [
+        "virtual-office-v1",
+        "priority:P0",
+        "class:Architectural",
+        "status:backlog",
+        "kairon:adapt",
+        "dept:platform-harness"
+      ],
+      "depends_on": [
+        "VO-001"
+      ],
+      "blocks": [
+        "VO-023",
+        "VO-025"
+      ],
+      "body": "---\nid: \"VO-004\"\ntitle: \"Port ACP Interactive Client from kiro-cli acp to agy acp (internal/acp/client.go)\"\nmilestone: \"M0\"\ndepartment: \"Platform & Harness\"\nstatus: \"Backlog\"\npriority: \"P0\"\nfast_lane_class: \"Architectural\"\nowner_role: \"Backend Lead\"\nagy_model: \"gemini-4-neon-high\"\nestimate_pts: 5\nkairon_action: \"adapt\"\nkairon_paths: [\"internal/acp/client.go\"]\ndepends_on: [\"VO-001\"]\nblocks: [\"VO-023\", \"VO-025\"]\n---\n\n# VO-004: Port ACP Interactive Client from kiro-cli acp to agy acp (internal/acp/client.go)\n\n**Milestone:** `M0` \u2014 Fork Foundation & agy Harness Swap  \n**Department:** Platform & Harness  \n**Owner Role:** Backend Lead | **Model:** `gemini-4-neon-high` | **Estimate:** 5 pts  \n**Status:** `Backlog` | **Priority:** `P0` | **Fast-Lane:** `Architectural`  \n**Kairon Basis:** `adapt`\n\n## Summary\n\nRe-target Kairon's existing `coder/acp-go-sdk` client from `kiro-cli acp` to `agy acp`, implement real workspace-bounded file callbacks, and replace hardcoded `autoApprove: true` with a policy-aware permission callback.\n\n## Technical Spec\n\nUpdate `KiroACPClient.command` (`internal/acp/client.go:159`) to execute `agy acp` (configurable binary path + `--agent` / env). Replace the unimplemented `ReadTextFile` (`client.go:71`) and `WriteTextFile` (`client.go:78`) stubs and flip client capabilities (`client.go:219-220`) once bounded by an injected `PathAuthorizer` interface (rejecting symlink escapes and out-of-territory writes). Replace `autoApprove: true` (`client.go:153`) with an injected `PermissionHandler` so interactive seat sessions route sensitive approvals to the daemon/CEO UI instead of rubber-stamping.\n\n## Kairon Reference Paths\n\n- `internal/acp/client.go`\n\n## Vision Doc Traceability\n\n- Ground-up designed agents, Google tooling (supported ACP wrapper per ToS)\n- Dec 21 #5 (FPV desk interaction)\n- Dec 21 #6 (View or live takeover)\n\n## Dependencies\n\n- **Depends on:** `VO-001`\n- **Blocks:** `VO-023`, `VO-025`\n\n## Acceptance Criteria\n\n- [ ] `command(ctx)` spawns `agy acp` with `kaironbin.Environ()` and never invokes `kiro-cli`.\n- [ ] `ReadTextFile` and `WriteTextFile` succeed for authorized paths inside the workspace and reject traversal (`../`) or denied paths via `PathAuthorizer`.\n- [ ] `RequestPermission` delegates to the injected `PermissionHandler` and denies by default when no handler is configured.\n- [ ] Existing ACP streaming update tests pass against `agy acp` framing.\n\n## QA Handoff Verification\n\nRun `go test -race ./internal/acp/...` covering fake ACP server handshake, bounded `ReadTextFile`/`WriteTextFile` traversal rejection, and permission denial default.\n",
+      "ticket_file": "kanban/tickets/VO-004-port-acp-interactive-client-from-kiro-cli-acp-to-agy-acp-interna.md"
+    },
+    {
+      "id": "VO-005",
+      "title": "[VO-005] Migrate Worker Manager & Unattended Intake Spawners to agy",
+      "milestone_id": "M0",
+      "labels": [
+        "virtual-office-v1",
+        "priority:P0",
+        "class:Standard",
+        "status:backlog",
+        "kairon:adapt",
+        "dept:platform-harness"
+      ],
+      "depends_on": [
+        "VO-002",
+        "VO-003"
+      ],
+      "blocks": [
+        "VO-008",
+        "VO-012"
+      ],
+      "body": "---\nid: \"VO-005\"\ntitle: \"Migrate Worker Manager & Unattended Intake Spawners to agy\"\nmilestone: \"M0\"\ndepartment: \"Platform & Harness\"\nstatus: \"Backlog\"\npriority: \"P0\"\nfast_lane_class: \"Standard\"\nowner_role: \"Backend Lead\"\nagy_model: \"gemini-4-neon-medium\"\nestimate_pts: 5\nkairon_action: \"adapt\"\nkairon_paths: [\"internal/agent/manager.go\", \"internal/planner/run.go\"]\ndepends_on: [\"VO-002\", \"VO-003\"]\nblocks: [\"VO-008\", \"VO-012\"]\n---\n\n# VO-005: Migrate Worker Manager & Unattended Intake Spawners to agy\n\n**Milestone:** `M0` \u2014 Fork Foundation & agy Harness Swap  \n**Department:** Platform & Harness  \n**Owner Role:** Backend Lead | **Model:** `gemini-4-neon-medium` | **Estimate:** 5 pts  \n**Status:** `Backlog` | **Priority:** `P0` | **Fast-Lane:** `Standard`  \n**Kairon Basis:** `adapt`\n\n## Summary\n\nSwitch Kairon's worker manager and unattended intake planner from `kiro-cli chat --trust-all-tools` to `agy` with role-specific model/effort flags and scoped `permissions.allow` policies, keeping provenance-verified `KAIRON_INPUT_DOCUMENT` isolation intact.\n\n## Technical Spec\n\nRefactor `Manager.agentCommand` (`internal/agent/manager.go:512`) to launch `agy` in `--output-format stream-json` mode with `--agent <role>`, `--model <slug>`, `--effort <level>`, and generated per-seat permission rules instead of blanket `--trust-all-tools` / `--dangerously-skip-permissions`. Refactor `planner.AutomatedCommand` (`internal/planner/run.go:41`) to invoke `agy -p --agent planner-automated --output-format json --json-schema <stage-output>`. Parse NDJSON `step_update` lines into structured `OutputCapture` events while preserving raw log files and `KAIRON_INPUT_DOCUMENT` untrusted-data framing.\n\n## Kairon Reference Paths\n\n- `internal/agent/manager.go`\n- `internal/planner/run.go`\n\n## Vision Doc Traceability\n\n- Dec 21 #14 (Role boundaries & least privilege)\n- Dec 21 #19 (Per-seat model selection via agy --model)\n\n## Dependencies\n\n- **Depends on:** `VO-002`, `VO-003`\n- **Blocks:** `VO-008`, `VO-012`\n\n## Acceptance Criteria\n\n- [ ] Zero production code paths in `internal/agent` or `internal/planner` invoke `kiro-cli`.\n- [ ] Every spawned worker carries `--agent`, `--model`, `--effort`, and scoped permission configuration; `--dangerously-skip-permissions` is rejected outside explicit test sandboxes.\n- [ ] Unattended planner intake uses `--json-schema` and still routes through `internal/boundary` provenance hash checks before any worktree creation.\n- [ ] Structured `step_update` events are captured alongside plain logs in `OutputCapture`.\n\n## QA Handoff Verification\n\nRun `go test -race ./internal/agent/... ./internal/planner/... ./internal/boundary/...` and `rg 'kiro-cli' internal/agent internal/planner` confirming zero runtime invocations remain.\n",
+      "ticket_file": "kanban/tickets/VO-005-migrate-worker-manager-unattended-intake-spawners-to-agy.md"
+    },
+    {
+      "id": "VO-006",
+      "title": "[VO-006] Subscription Quota Monitor & Gemini 4 Shadow-Pricing Table",
+      "milestone_id": "M0",
+      "labels": [
+        "virtual-office-v1",
+        "priority:P1",
+        "class:Standard",
+        "status:backlog",
+        "kairon:extend",
+        "dept:platform-harness"
+      ],
+      "depends_on": [
+        "VO-002"
+      ],
+      "blocks": [
+        "VO-021"
+      ],
+      "body": "---\nid: \"VO-006\"\ntitle: \"Subscription Quota Monitor & Gemini 4 Shadow-Pricing Table\"\nmilestone: \"M0\"\ndepartment: \"Platform & Harness\"\nstatus: \"Backlog\"\npriority: \"P1\"\nfast_lane_class: \"Standard\"\nowner_role: \"Staff (Down-Tier)\"\nagy_model: \"gemini-4-hydrogen-medium\"\nestimate_pts: 3\nkairon_action: \"extend\"\nkairon_paths: [\"internal/inference/pricing.go\"]\ndepends_on: [\"VO-002\"]\nblocks: [\"VO-021\"]\n---\n\n# VO-006: Subscription Quota Monitor & Gemini 4 Shadow-Pricing Table\n\n**Milestone:** `M0` \u2014 Fork Foundation & agy Harness Swap  \n**Department:** Platform & Harness  \n**Owner Role:** Staff (Down-Tier) | **Model:** `gemini-4-hydrogen-medium` | **Estimate:** 3 pts  \n**Status:** `Backlog` | **Priority:** `P1` | **Fast-Lane:** `Standard`  \n**Kairon Basis:** `extend`\n\n## Summary\n\nExtend Kairon's exact-ID pricing table with Dec 2026 Gemini 4 shadow rates (including cached input and thinking tokens) for objective auditor cost-per-passed-ticket comparisons, and add a live `agy` quota monitor that throttles concurrency before hitting 5-hour plan caps.\n\n## Technical Spec\n\nExtend `Price` in `internal/inference/pricing.go` with `CachedInputUSDPerMTok` and `ThinkingCountsAsOutput` (default `true`). Ship default table entries for `gemini-4-carbon-*` ($4/$20, cached $0.20), `gemini-4-neon-*` ($3/$15, cached $0.15), `gemini-4-hydrogen-*` and `gemini-helium-*` ($1.50/$7.50, cached $0.075), `gemini-3.5-flash-lite` ($0.30/$2.50), and `gemini-2.5-flash-lite` ($0.10/$0.40). Add a quota poller running `agy -p /usage` on demand/interval to expose remaining 5-hour/weekly percentages and pause spawning non-urgent workers below a configurable reserve threshold.\n\n## Kairon Reference Paths\n\n- `internal/inference/pricing.go`\n\n## Vision Doc Traceability\n\n- Dec 21 #3 (Cost per ticket comparison)\n- Dec 21 #18 & #19 (Cost per QA-passed ticket metric)\n\n## Dependencies\n\n- **Depends on:** `VO-002`\n- **Blocks:** `VO-021`\n\n## Acceptance Criteria\n\n- [ ] `PriceTable.Cost` accurately prices uncached input, 95%-discounted cached input, output, and thinking tokens; unknown models return `Known: false`.\n- [ ] Table validation rejects negative, NaN, infinite, or blank model IDs.\n- [ ] Quota monitor parses sample `/usage` output and signals `SlotThrottle` when remaining 5-hour quota falls under the configured floor (default 15%).\n- [ ] Shadow USD cost logs per invocation even when running on flat-rate Antigravity subscription quota.\n\n## QA Handoff Verification\n\nRun `go test -race ./internal/inference/...` verifying cached-token arithmetic, thinking-token billing, and `/usage` throttle thresholds.\n",
+      "ticket_file": "kanban/tickets/VO-006-subscription-quota-monitor-gemini-4-shadow-pricing-table.md"
+    },
+    {
+      "id": "VO-007",
+      "title": "[VO-007] SQLite Office State Store & Append-Only Event Log (internal/store/)",
+      "milestone_id": "M1",
+      "labels": [
+        "virtual-office-v1",
+        "priority:P0",
+        "class:Architectural",
+        "status:backlog",
+        "kairon:net_new",
+        "dept:governance-state"
+      ],
+      "depends_on": [
+        "VO-001"
+      ],
+      "blocks": [
+        "VO-008",
+        "VO-011",
+        "VO-017",
+        "VO-018",
+        "VO-019"
+      ],
+      "body": "---\nid: \"VO-007\"\ntitle: \"SQLite Office State Store & Append-Only Event Log (internal/store/)\"\nmilestone: \"M1\"\ndepartment: \"Governance & State\"\nstatus: \"Backlog\"\npriority: \"P0\"\nfast_lane_class: \"Architectural\"\nowner_role: \"Architect\"\nagy_model: \"gemini-4-carbon-high\"\nestimate_pts: 5\nkairon_action: \"net_new\"\nkairon_paths: []\ndepends_on: [\"VO-001\"]\nblocks: [\"VO-008\", \"VO-011\", \"VO-017\", \"VO-018\", \"VO-019\"]\n---\n\n# VO-007: SQLite Office State Store & Append-Only Event Log (internal/store/)\n\n**Milestone:** `M1` \u2014 Office State Spine & Three-Way Territory  \n**Department:** Governance & State  \n**Owner Role:** Architect | **Model:** `gemini-4-carbon-high` | **Estimate:** 5 pts  \n**Status:** `Backlog` | **Priority:** `P0` | **Fast-Lane:** `Architectural`  \n**Kairon Basis:** `net_new`\n\n## Summary\n\nBuild the transactional SQLite state spine (`modernc.org/sqlite`, pure Go with no CGO) and append-only event log backing every seat, ticket, board card, knock, handoff, audit, and succession record so the 3D office is strictly a view over real state.\n\n## Technical Spec\n\nCreate `internal/store/` with versioned embedded SQL migrations (`WAL` mode, foreign keys enabled, busy timeout). Core tables: `seats`, `tickets`, `board_cards`, `events` (monotone sequence + JSON payload + actor + timestamp), `knocks`, `knock_ledgers`, `handoffs`, `qa_verdicts`, `ceo_overrides`, `audits`, `successions`, `ceo_state` (`door_open`, `last_presence_at`). Provide typed repository methods emitting an `events` row atomically inside the same SQL transaction as every state mutation.\n\n## Kairon Reference Paths\n\n- *(net new \u2014 no upstream Kairon file modified)*\n\n## Vision Doc Traceability\n\n- Presence: while Jeff is away (event log as single source of truth)\n- Dec 21 #11 (One underlying work state for all boards)\n- Dec 21 #12 (Async by default; event-driven staging)\n\n## Dependencies\n\n- **Depends on:** `VO-001`\n- **Blocks:** `VO-008`, `VO-011`, `VO-017`, `VO-018`, `VO-019`\n\n## Acceptance Criteria\n\n- [ ] Migrations apply idempotently on a fresh `.office/office.db` without CGO dependencies.\n- [ ] Every ticket, knock, handoff, QA verdict, and succession write appends an immutable `events` row in the same transaction.\n- [ ] Concurrent read/write stress test passes under `-race` with zero `SQLITE_BUSY` failures.\n- [ ] `EventsSince(seqOrTimestamp)` returns ordered diffs suitable for away-staging and WebSocket replay.\n\n## QA Handoff Verification\n\nRun `go test -race ./internal/store/...` including migration idempotency, transactional rollback checks, and concurrent writer stress test.\n",
+      "ticket_file": "kanban/tickets/VO-007-sqlite-office-state-store-append-only-event-log-internal-store.md"
+    },
+    {
+      "id": "VO-008",
+      "title": "[VO-008] Three-Way Territory Guard (Personal / Project / Handoff Tray)",
+      "milestone_id": "M1",
+      "labels": [
+        "virtual-office-v1",
+        "priority:P0",
+        "class:Architectural",
+        "status:backlog",
+        "kairon:extend",
+        "dept:governance-state"
+      ],
+      "depends_on": [
+        "VO-005",
+        "VO-007"
+      ],
+      "blocks": [
+        "VO-009",
+        "VO-010",
+        "VO-011",
+        "VO-012"
+      ],
+      "body": "---\nid: \"VO-008\"\ntitle: \"Three-Way Territory Guard (Personal / Project / Handoff Tray)\"\nmilestone: \"M1\"\ndepartment: \"Governance & State\"\nstatus: \"Backlog\"\npriority: \"P0\"\nfast_lane_class: \"Architectural\"\nowner_role: \"Backend Lead\"\nagy_model: \"gemini-4-neon-high\"\nestimate_pts: 5\nkairon_action: \"extend\"\nkairon_paths: [\"internal/guard/scope.go\"]\ndepends_on: [\"VO-005\", \"VO-007\"]\nblocks: [\"VO-009\", \"VO-010\", \"VO-011\", \"VO-012\"]\n---\n\n# VO-008: Three-Way Territory Guard (Personal / Project / Handoff Tray)\n\n**Milestone:** `M1` \u2014 Office State Spine & Three-Way Territory  \n**Department:** Governance & State  \n**Owner Role:** Backend Lead | **Model:** `gemini-4-neon-high` | **Estimate:** 5 pts  \n**Status:** `Backlog` | **Priority:** `P0` | **Fast-Lane:** `Architectural`  \n**Kairon Basis:** `extend`\n\n## Summary\n\nEnforce deterministic filesystem territory boundaries in Go so permanent staff permanently own their personal desk notes, nobody (including Boss) can modify another agent's desk, project writes stay inside role-scoped worktrees, and QA pulls only from the write-once Handoff Tray.\n\n## Technical Spec\n\nCreate `internal/territory/guard.go` implementing `PathAuthorizer` (consumed by both ACP `ReadTextFile`/`WriteTextFile` and pre-tool hooks). Resolve canonical real paths (`filepath.EvalSymlinks` on existing parent) before checking globs. Zones: (1) `.office/desks/<seat>/` \u2014 RW by owner, RO by Boss/CEO/Auditor, NONE by peers; (2) `.worktrees/<ticket>/` \u2014 RW scoped to seat/department globs; (3) `.office/handoff/<ticket>/` \u2014 create/append manifest by submitting Lead/Contractor, RO by QA Verifier, never editable after submission.\n\n## Kairon Reference Paths\n\n- `internal/guard/scope.go`\n\n## Vision Doc Traceability\n\n- Dec 21 #1 (File ownership: permanent staff vs. contractors)\n- Dec 21 #1 (Three-way split: personal / project / handoff tray)\n\n## Dependencies\n\n- **Depends on:** `VO-005`, `VO-007`\n- **Blocks:** `VO-009`, `VO-010`, `VO-011`, `VO-012`\n\n## Acceptance Criteria\n\n- [ ] Boss writing to `.office/desks/backend-lead/notes.md` returns a typed `ErrTerritoryDenied` error while reading succeeds.\n- [ ] Symlink escape pointing from inside a worktree to `/etc/passwd` or a peer's desk is resolved and blocked.\n- [ ] QA attempting to read directly from a developer's personal desk or write into production `src/` is blocked.\n- [ ] Modifying an already-submitted `.office/handoff/<ticket>/handoff.yaml` fails immutability check.\n\n## QA Handoff Verification\n\nRun `go test -race ./internal/territory/...` covering symlink traversal, cross-desk writes, Boss read-only desk check, and Handoff Tray immutability.\n",
+      "ticket_file": "kanban/tickets/VO-008-three-way-territory-guard-personal-project-handoff-tray.md"
+    },
+    {
+      "id": "VO-009",
+      "title": "[VO-009] Git Worktree Handoff Tray & Deterministic QA-Gated Merge Service",
+      "milestone_id": "M1",
+      "labels": [
+        "virtual-office-v1",
+        "priority:P0",
+        "class:Standard",
+        "status:backlog",
+        "kairon:extend",
+        "dept:governance-state"
+      ],
+      "depends_on": [
+        "VO-008"
+      ],
+      "blocks": [
+        "VO-014",
+        "VO-018",
+        "VO-021"
+      ],
+      "body": "---\nid: \"VO-009\"\ntitle: \"Git Worktree Handoff Tray & Deterministic QA-Gated Merge Service\"\nmilestone: \"M1\"\ndepartment: \"Governance & State\"\nstatus: \"Backlog\"\npriority: \"P0\"\nfast_lane_class: \"Standard\"\nowner_role: \"Backend Lead\"\nagy_model: \"gemini-4-neon-medium\"\nestimate_pts: 5\nkairon_action: \"extend\"\nkairon_paths: [\".kairon/scripts/worktree-create.sh\", \".kairon/scripts/worktree-merge.sh\", \"cmd/kairon/templates/kairon/scripts/worktree-create.sh\", \"cmd/kairon/templates/kairon/scripts/worktree-merge.sh\"]\ndepends_on: [\"VO-008\"]\nblocks: [\"VO-014\", \"VO-018\", \"VO-021\"]\n---\n\n# VO-009: Git Worktree Handoff Tray & Deterministic QA-Gated Merge Service\n\n**Milestone:** `M1` \u2014 Office State Spine & Three-Way Territory  \n**Department:** Governance & State  \n**Owner Role:** Backend Lead | **Model:** `gemini-4-neon-medium` | **Estimate:** 5 pts  \n**Status:** `Backlog` | **Priority:** `P0` | **Fast-Lane:** `Standard`  \n**Kairon Basis:** `extend`\n\n## Summary\n\nTurn the Handoff Tray into an immutable Git-backed artifact: builders submit a rebased ticket branch plus `handoff.yaml`, QA verifies that exact SHA in a fresh worktree, and a deterministic Go merge service merges to `base_branch` only when SQLite records a QA `PASS` (or logged CEO override).\n\n## Technical Spec\n\nCreate `internal/handoff/` wrapping Kairon's `worktree-create.sh` and `worktree-merge.sh`. `Submit()` verifies clean working tree, rebases/checks ancestry against `base_git_sha`, writes `handoff.yaml` (`ticket_id`, `base_git_sha`, `head_sha`, `spec_version`, `qa_check_cmd`, `staged_artifact_or_url`, `diff_stat`) to `.office/handoff/<ticket>/`, and inserts a `handoffs` row. `PrepareQAWorktree(handoffID)` checks out `head_sha` detached in a fresh worktree. `MergeIfApproved(ticketID)` refuses to merge unless `qa_verdicts` shows `PASS` matching the exact `head_sha` (or `ceo_overrides` references that `head_sha`).\n\n## Kairon Reference Paths\n\n- `.kairon/scripts/worktree-create.sh`\n- `.kairon/scripts/worktree-merge.sh`\n- `cmd/kairon/templates/kairon/scripts/worktree-create.sh`\n- `cmd/kairon/templates/kairon/scripts/worktree-merge.sh`\n\n## Vision Doc Traceability\n\n- Dec 21 #1 (Handoff tray)\n- Dec 21 #16 (QA defines done; no LLM holds merge button)\n\n## Dependencies\n\n- **Depends on:** `VO-008`\n- **Blocks:** `VO-014`, `VO-018`, `VO-021`\n\n## Acceptance Criteria\n\n- [ ] Dirty worktrees or missing `handoff.yaml` fields fail `Submit()` before touching the Handoff Tray.\n- [ ] `MergeIfApproved` rejects branches with no verdict, `FAIL` verdict, or a `PASS` tied to an older `head_sha`.\n- [ ] Logged CEO override allows merge only when `actor == \"ceo\"` and records reason + `head_sha` on the card event log.\n- [ ] Orphaned crashed-PID worktrees are cleaned up safely while keeping `handoff.yaml` history.\n\n## QA Handoff Verification\n\nRun `go test -race ./internal/handoff/...` against a temporary local bare Git remote verifying stale-SHA rejection, QA `PASS` merge, and CEO override audit trail.\n",
+      "ticket_file": "kanban/tickets/VO-009-git-worktree-handoff-tray-deterministic-qa-gated-merge-service.md"
+    },
+    {
+      "id": "VO-010",
+      "title": "[VO-010] Contractor Ephemeral Hot-Desk & Ticket-Close Access Revocation",
+      "milestone_id": "M1",
+      "labels": [
+        "virtual-office-v1",
+        "priority:P1",
+        "class:Standard",
+        "status:backlog",
+        "kairon:net_new",
+        "dept:governance-state"
+      ],
+      "depends_on": [
+        "VO-008"
+      ],
+      "blocks": [
+        "VO-033"
+      ],
+      "body": "---\nid: \"VO-010\"\ntitle: \"Contractor Ephemeral Hot-Desk & Ticket-Close Access Revocation\"\nmilestone: \"M1\"\ndepartment: \"Governance & State\"\nstatus: \"Backlog\"\npriority: \"P1\"\nfast_lane_class: \"Standard\"\nowner_role: \"Staff (Down-Tier)\"\nagy_model: \"gemini-4-hydrogen-medium\"\nestimate_pts: 3\nkairon_action: \"net_new\"\nkairon_paths: []\ndepends_on: [\"VO-008\"]\nblocks: [\"VO-033\"]\n---\n\n# VO-010: Contractor Ephemeral Hot-Desk & Ticket-Close Access Revocation\n\n**Milestone:** `M1` \u2014 Office State Spine & Three-Way Territory  \n**Department:** Governance & State  \n**Owner Role:** Staff (Down-Tier) | **Model:** `gemini-4-hydrogen-medium` | **Estimate:** 3 pts  \n**Status:** `Backlog` | **Priority:** `P1` | **Fast-Lane:** `Standard`  \n**Kairon Basis:** `net_new`\n\n## Summary\n\nImplement the contractor engagement lifecycle so returning specialist characters (media, 3D, audio, niche) retain identity metadata but only receive a scoped hot-desk, worktree, and tool grant during an active approved ticket\u2014and lose all access automatically when the ticket closes.\n\n## Technical Spec\n\nCreate `internal/territory/contractor.go` backed by `contractor_grants` in SQLite. `Engage(contractorID, ticketID, scopeGlobs, budgetCeilingUSD, approvedBy)` enforces Boss spending ceiling (escalating above-ceiling requests to CEO knock queue), provisions `.worktrees/contractor-<ticket>/`, and issues a scoped time/ticket-bound grant token checked by `PathAuthorizer`. `RevokeOnClose(ticketID)` expires the grant immediately, archives the workspace tarball into `.office/archives/tickets/<ticket>/`, removes the active worktree, and logs `contractor.access_revoked`.\n\n## Kairon Reference Paths\n\n- *(net new \u2014 no upstream Kairon file modified)*\n\n## Vision Doc Traceability\n\n- Staff vs. contractors\n- Dec 21 #1 (Per-ticket access revoked on close)\n- Dec 21 #20 (Contractor / on-call specialist charter)\n\n## Dependencies\n\n- **Depends on:** `VO-008`\n- **Blocks:** `VO-033`\n\n## Acceptance Criteria\n\n- [ ] Unengaged contractor cannot read or write any project file via `PathAuthorizer`.\n- [ ] Engagement above the configured Boss ceiling blocks provisioning and queues a CEO approval knock.\n- [ ] Closing the ticket immediately invalidates the grant token, removes the worktree, and preserves deliverables only in the Handoff Tray + archive.\n- [ ] Re-engaging the same contractor on a second ticket creates a fresh grant without leaking prior ticket workspace files.\n\n## QA Handoff Verification\n\nRun `go test -race ./internal/territory/... -run TestContractor` verifying pre-engagement denial, ceiling enforcement, immediate revocation on close, and zero cross-ticket leak.\n",
+      "ticket_file": "kanban/tickets/VO-010-contractor-ephemeral-hot-desk-ticket-close-access-revocation.md"
+    },
+    {
+      "id": "VO-011",
+      "title": "[VO-011] Permanent Seat Succession Engine (Inherit / Archive / Selective)",
+      "milestone_id": "M1",
+      "labels": [
+        "virtual-office-v1",
+        "priority:P1",
+        "class:Standard",
+        "status:backlog",
+        "kairon:net_new",
+        "dept:governance-state"
+      ],
+      "depends_on": [
+        "VO-007",
+        "VO-008"
+      ],
+      "blocks": [
+        "VO-022"
+      ],
+      "body": "---\nid: \"VO-011\"\ntitle: \"Permanent Seat Succession Engine (Inherit / Archive / Selective)\"\nmilestone: \"M1\"\ndepartment: \"Governance & State\"\nstatus: \"Backlog\"\npriority: \"P1\"\nfast_lane_class: \"Standard\"\nowner_role: \"Backend Lead\"\nagy_model: \"gemini-4-hydrogen-medium\"\nestimate_pts: 3\nkairon_action: \"net_new\"\nkairon_paths: []\ndepends_on: [\"VO-007\", \"VO-008\"]\nblocks: [\"VO-022\"]\n---\n\n# VO-011: Permanent Seat Succession Engine (Inherit / Archive / Selective)\n\n**Milestone:** `M1` \u2014 Office State Spine & Three-Way Territory  \n**Department:** Governance & State  \n**Owner Role:** Backend Lead | **Model:** `gemini-4-hydrogen-medium` | **Estimate:** 3 pts  \n**Status:** `Backlog` | **Priority:** `P1` | **Fast-Lane:** `Standard`  \n**Kairon Basis:** `net_new`\n\n## Summary\n\nImplement the staged succession ceremony when Jeff replaces a permanent agent: choose per replacement whether the successor inherits the desk intact, starts clean with the predecessor boxed into retrievable storage plus a handover brief, or selectively inherits chosen drawers.\n\n## Technical Spec\n\nCreate `internal/office/succession.go`. Require `decisionBy == \"ceo\"` (reject Boss/Auditor autonomous execution). Support modes: `inherit` (preserve `.office/desks/<seat>/` + `conversation_id`, optionally prepend handover note), `archive` (move desk + conversation metadata into `.office/archives/desks/<seat>-<timestamp>/`, create clean desk + `HANDOVER.md`, generate fresh `conversation_id`), and `selective` (copy explicitly selected subdirs like `references/` while archiving `scratch/` and `notes/`). Expose `GrantArchiveRead(seatID, archiveID, reason)` logging every read to `events`.\n\n## Kairon Reference Paths\n\n- *(net new \u2014 no upstream Kairon file modified)*\n\n## Vision Doc Traceability\n\n- Dec 21 #2 (Succession: replacing a permanent agent \u2014 Inherit / Archive / Selective)\n\n## Dependencies\n\n- **Depends on:** `VO-007`, `VO-008`\n- **Blocks:** `VO-022`\n\n## Acceptance Criteria\n\n- [ ] Non-CEO callers attempting `ExecuteSuccession` fail with `ErrCEOApprovalRequired`.\n- [ ] `archive` mode moves all predecessor files intact into `.office/archives/` and rotates `conversation_id`.\n- [ ] `selective` mode copies only chosen drawers and archives unselected drawers cleanly.\n- [ ] Successor accessing an archived desk succeeds only after explicit logged permission grant.\n\n## QA Handoff Verification\n\nRun `go test -race ./internal/office/... -run TestSuccession` verifying all 3 modes, non-CEO refusal, and logged archive read-back.\n",
+      "ticket_file": "kanban/tickets/VO-011-permanent-seat-succession-engine-inherit-archive-selective.md"
+    },
+    {
+      "id": "VO-012",
+      "title": "[VO-012] Machine-Enforced Role Charter Schema & .kiro -> .agents Compiler",
+      "milestone_id": "M2",
+      "labels": [
+        "virtual-office-v1",
+        "priority:P0",
+        "class:Architectural",
+        "status:backlog",
+        "kairon:adapt",
+        "dept:charters-audit-firm"
+      ],
+      "depends_on": [
+        "VO-005",
+        "VO-008"
+      ],
+      "blocks": [
+        "VO-013",
+        "VO-014",
+        "VO-015",
+        "VO-016",
+        "VO-022"
+      ],
+      "body": "---\nid: \"VO-012\"\ntitle: \"Machine-Enforced Role Charter Schema & .kiro -> .agents Compiler\"\nmilestone: \"M2\"\ndepartment: \"Charters & Audit Firm\"\nstatus: \"Backlog\"\npriority: \"P0\"\nfast_lane_class: \"Architectural\"\nowner_role: \"Architect\"\nagy_model: \"gemini-4-carbon-high\"\nestimate_pts: 5\nkairon_action: \"adapt\"\nkairon_paths: [\"cmd/kairon/templates/kiro/agents/documenter.json\", \"cmd/kairon/templates/kiro/agents/planner.json\", \"cmd/kairon/templates/kiro/agents/planner-automated.json\", \"internal/eval/audit.go\"]\ndepends_on: [\"VO-005\", \"VO-008\"]\nblocks: [\"VO-013\", \"VO-014\", \"VO-015\", \"VO-016\", \"VO-022\"]\n---\n\n# VO-012: Machine-Enforced Role Charter Schema & .kiro -> .agents Compiler\n\n**Milestone:** `M2` \u2014 Role Charters, Tiered Delegation & Governance Gates  \n**Department:** Charters & Audit Firm  \n**Owner Role:** Architect | **Model:** `gemini-4-carbon-high` | **Estimate:** 5 pts  \n**Status:** `Backlog` | **Priority:** `P0` | **Fast-Lane:** `Architectural`  \n**Kairon Basis:** `adapt`\n\n## Summary\n\nReplace loosely coupled `.kiro/agents/*.json` manifests with a strict, auditable `charters/<role>/charter.yaml` + prompt format that compiles directly into Antigravity `.agents/agents/<role>/agent.md` definitions and deterministic runtime policy guards.\n\n## Technical Spec\n\nCreate `internal/charter/` defining schema for all 9 Vision template fields: `mission`, `authority`, `tools` (allowlist), `territory` (`read_globs`, `write_globs`, `forbidden_globs`), `subagents` (`allowed`, `max_depth`, `down_tier_models`), `model` (`agy_slug`, `effort`), `budget` (`max_usd_per_ticket`, `knock_budget`), `escalation`, `forbidden`, and `audit_metrics`. Compiler emits `.agents/agents/<role>/agent.md` with valid YAML frontmatter (using exact Antigravity tool names) and RTCC-structured body validated against `internal/eval/audit.go` heading rules. Also generates runtime `permissions.allow` and `PathAuthorizer` rules so every `forbidden` line is enforced in code.\n\n## Kairon Reference Paths\n\n- `cmd/kairon/templates/kiro/agents/documenter.json`\n- `cmd/kairon/templates/kiro/agents/planner.json`\n- `cmd/kairon/templates/kiro/agents/planner-automated.json`\n- `internal/eval/audit.go`\n\n## Vision Doc Traceability\n\n- Dec 21 #14 (Roles before personalities; auditable charter template)\n\n## Dependencies\n\n- **Depends on:** `VO-005`, `VO-008`\n- **Blocks:** `VO-013`, `VO-014`, `VO-015`, `VO-016`, `VO-022`\n\n## Acceptance Criteria\n\n- [ ] Invalid or misspelled tool names, unknown `agy` model slugs, or missing charter sections fail compilation loudly.\n- [ ] Compiler outputs valid `.agents/agents/<role>/agent.md` + `permissions.json` + territory policy structs from a single `charter.yaml`.\n- [ ] RTCC structure check (`Role`, `Task`, `Context`, `Constraints`) passes for every compiled prompt.\n- [ ] Personality/skin fields live in an optional separate overlay file so swapping personality never alters permissions.\n\n## QA Handoff Verification\n\nRun `go test -race ./internal/charter/...` verifying schema rejection on missing fields/typos, deterministic compilation output, and personality-overlay isolation.\n",
+      "ticket_file": "kanban/tickets/VO-012-machine-enforced-role-charter-schema-kiro-agents-compiler.md"
+    },
+    {
+      "id": "VO-013",
+      "title": "[VO-013] Boss / Orchestrator Charter & Cheap-Tier Decision Helpers (krew-lead Evolution)",
+      "milestone_id": "M2",
+      "labels": [
+        "virtual-office-v1",
+        "priority:P0",
+        "class:Architectural",
+        "status:backlog",
+        "kairon:adapt",
+        "dept:charters-audit-firm"
+      ],
+      "depends_on": [
+        "VO-012"
+      ],
+      "blocks": [
+        "VO-016",
+        "VO-017"
+      ],
+      "body": "---\nid: \"VO-013\"\ntitle: \"Boss / Orchestrator Charter & Cheap-Tier Decision Helpers (krew-lead Evolution)\"\nmilestone: \"M2\"\ndepartment: \"Charters & Audit Firm\"\nstatus: \"Backlog\"\npriority: \"P0\"\nfast_lane_class: \"Architectural\"\nowner_role: \"Boss\"\nagy_model: \"gemini-4-carbon-high\"\nestimate_pts: 5\nkairon_action: \"adapt\"\nkairon_paths: [\"cmd/kairon/templates/kiro/agents/krew-lead.json\", \"cmd/kairon/templates/kiro/agents/krew-lead-prompt.md\"]\ndepends_on: [\"VO-012\"]\nblocks: [\"VO-016\", \"VO-017\"]\n---\n\n# VO-013: Boss / Orchestrator Charter & Cheap-Tier Decision Helpers (krew-lead Evolution)\n\n**Milestone:** `M2` \u2014 Role Charters, Tiered Delegation & Governance Gates  \n**Department:** Charters & Audit Firm  \n**Owner Role:** Boss | **Model:** `gemini-4-carbon-high` | **Estimate:** 5 pts  \n**Status:** `Backlog` | **Priority:** `P0` | **Fast-Lane:** `Architectural`  \n**Kairon Basis:** `adapt`\n\n## Summary\n\nPort Kairon's `krew-lead` into the v1 `boss` charter with zero production code write or merge access, and wire 6 narrow `--json-schema` decision helpers running on `gemini-helium-low` so routing, sizing, risk triage, and conflict checks are fast, cheap, and independently auditable.\n\n## Technical Spec\n\nAuthor `charters/boss/charter.yaml`, prompt, and 6 JSON-Schema helper specs in `internal/boss/helpers.go`: `route_department`, `fast_lane_classify` (`Trivial` / `Standard` / `Architectural`), `decomposition_check`, `risk_triage` (money/external/deletion/public flags -> CEO gate), `conflict_detector` (active board overlap), and `knock_pattern_check`. Helpers run via `inference.NameAgyCLI` pinned to `gemini-helium-low` (or `gemini-3.5-flash-lite` shadow mode). Record every helper prediction + actual outcome in SQLite for auditor accuracy tracking.\n\n## Kairon Reference Paths\n\n- `cmd/kairon/templates/kiro/agents/krew-lead.json`\n- `cmd/kairon/templates/kiro/agents/krew-lead-prompt.md`\n\n## Vision Doc Traceability\n\n- Dec 21 #15 (Boss / Orchestrator role charter & decision helpers)\n- Dec 21 #19 (Tiered delegation for narrow helpers)\n\n## Dependencies\n\n- **Depends on:** `VO-012`\n- **Blocks:** `VO-016`, `VO-017`\n\n## Acceptance Criteria\n\n- [ ] Compiled Boss charter forbids writing production `src/`, merging PRs, editing peer desks, or expanding any charter's tools.\n- [ ] All 6 decision helpers enforce strict JSON Schemas and persist `(helper_name, input_hash, output_json, model, tokens)` in SQLite.\n- [ ] Fast-Lane `Trivial` tickets skip Architect spec creation while keeping QA mandatory.\n- [ ] Helper unit tests pass using stub inference backend with deterministic routing fixtures.\n\n## QA Handoff Verification\n\nRun `go test -race ./internal/boss/... ./internal/charter/...` verifying forbidden-write enforcement and all 6 JSON-Schema helper contracts.\n",
+      "ticket_file": "kanban/tickets/VO-013-boss-orchestrator-charter-cheap-tier-decision-helpers-krew-lead.md"
+    },
+    {
+      "id": "VO-014",
+      "title": "[VO-014] QA Verifier Charter & Un-Overrulable Veto Invariant (validator Evolution)",
+      "milestone_id": "M2",
+      "labels": [
+        "virtual-office-v1",
+        "priority:P0",
+        "class:Architectural",
+        "status:backlog",
+        "kairon:adapt",
+        "dept:charters-audit-firm"
+      ],
+      "depends_on": [
+        "VO-009",
+        "VO-012"
+      ],
+      "blocks": [
+        "VO-016",
+        "VO-021",
+        "VO-032"
+      ],
+      "body": "---\nid: \"VO-014\"\ntitle: \"QA Verifier Charter & Un-Overrulable Veto Invariant (validator Evolution)\"\nmilestone: \"M2\"\ndepartment: \"Charters & Audit Firm\"\nstatus: \"Backlog\"\npriority: \"P0\"\nfast_lane_class: \"Architectural\"\nowner_role: \"QA Verifier\"\nagy_model: \"gemini-4-neon-high\"\nestimate_pts: 5\nkairon_action: \"adapt\"\nkairon_paths: [\"cmd/kairon/templates/kiro/agents/validator.json\", \"cmd/kairon/templates/kiro/agents/validator-prompt.md\", \"internal/checks\"]\ndepends_on: [\"VO-009\", \"VO-012\"]\nblocks: [\"VO-016\", \"VO-021\", \"VO-032\"]\n---\n\n# VO-014: QA Verifier Charter & Un-Overrulable Veto Invariant (validator Evolution)\n\n**Milestone:** `M2` \u2014 Role Charters, Tiered Delegation & Governance Gates  \n**Department:** Charters & Audit Firm  \n**Owner Role:** QA Verifier | **Model:** `gemini-4-neon-high` | **Estimate:** 5 pts  \n**Status:** `Backlog` | **Priority:** `P0` | **Fast-Lane:** `Architectural`  \n**Kairon Basis:** `adapt`\n\n## Summary\n\nPort Kairon's `validator` and deterministic `internal/checks` into the `qa-verifier` charter with fresh-context clean-worktree execution, write access strictly limited to `tests/` and card verdicts, and a hard SQLite state invariant preventing Boss or Leads from overruling a QA `FAIL`.\n\n## Technical Spec\n\nAuthor `charters/qa-verifier/charter.yaml` + prompt + `internal/qa/verifier.go`. Pull target `head_sha` solely via `handoff.PrepareQAWorktree`. Allow writes only to `tests/**`, fixtures, and `.office/verdicts/`. Deny all `src/**` edits so QA never fixes what it finds. Run `internal/checks` YAML checks first (cheap deterministic gate) before launching LLM review, plus `flaky_vs_real` and `regression_risk` `gemini-helium-low` helpers. Enforce board transition guard: `QA_FAIL -> DONE` returns `ErrQAVetoImmutable` unless actor is `ceo` with non-empty logged reason.\n\n## Kairon Reference Paths\n\n- `cmd/kairon/templates/kiro/agents/validator.json`\n- `cmd/kairon/templates/kiro/agents/validator-prompt.md`\n- `internal/checks`\n\n## Vision Doc Traceability\n\n- Dec 21 #16 (QA Verifier charter \u2014 approved by Jeff; boss cannot overrule QA fail)\n\n## Dependencies\n\n- **Depends on:** `VO-009`, `VO-012`\n- **Blocks:** `VO-016`, `VO-021`, `VO-032`\n\n## Acceptance Criteria\n\n- [ ] QA charter blocks any edit outside `tests/`/`verdicts/` and rejects reading developer personal desk folders.\n- [ ] Every `PASS` verdict requires attached evidence (`check_exit_code`, `log_path`, `head_sha`); evidence-free `PASS` is rejected.\n- [ ] Boss and Lead actors calling `TransitionCard(card, Done)` on a `QA_FAIL` card fail with `ErrQAVetoImmutable`.\n- [ ] CEO override succeeds with mandatory reason and stamps a visible `CEO_OVERRIDE` badge on the card event log.\n\n## QA Handoff Verification\n\nRun `go test -race ./internal/qa/...` covering evidence-less PASS rejection, Boss override refusal, CEO override logging, and `src/` write denial.\n",
+      "ticket_file": "kanban/tickets/VO-014-qa-verifier-charter-un-overrulable-veto-invariant-validator-evol.md"
+    },
+    {
+      "id": "VO-015",
+      "title": "[VO-015] Architect / Spec Charter & Non-Mergeable Prototype Sandbox",
+      "milestone_id": "M2",
+      "labels": [
+        "virtual-office-v1",
+        "priority:P1",
+        "class:Standard",
+        "status:backlog",
+        "kairon:adapt",
+        "dept:charters-audit-firm"
+      ],
+      "depends_on": [
+        "VO-012"
+      ],
+      "blocks": [],
+      "body": "---\nid: \"VO-015\"\ntitle: \"Architect / Spec Charter & Non-Mergeable Prototype Sandbox\"\nmilestone: \"M2\"\ndepartment: \"Charters & Audit Firm\"\nstatus: \"Backlog\"\npriority: \"P1\"\nfast_lane_class: \"Standard\"\nowner_role: \"Architect\"\nagy_model: \"gemini-4-carbon-high\"\nestimate_pts: 3\nkairon_action: \"adapt\"\nkairon_paths: [\"cmd/kairon/templates/kiro/agents/architect.json\", \"cmd/kairon/templates/kiro/agents/architect-prompt.md\", \"internal/guard/structural.go\", \".kairon/specs\"]\ndepends_on: [\"VO-012\"]\nblocks: []\n---\n\n# VO-015: Architect / Spec Charter & Non-Mergeable Prototype Sandbox\n\n**Milestone:** `M2` \u2014 Role Charters, Tiered Delegation & Governance Gates  \n**Department:** Charters & Audit Firm  \n**Owner Role:** Architect | **Model:** `gemini-4-carbon-high` | **Estimate:** 3 pts  \n**Status:** `Backlog` | **Priority:** `P1` | **Fast-Lane:** `Standard`  \n**Kairon Basis:** `adapt`\n\n## Summary\n\nPort Kairon's `architect` agent, structural guards, and `.kairon/specs/` workflow into a fenced `architect` charter that owns specs, contracts, and technical decision records without competing with Boss ticket assignment or touching production code.\n\n## Technical Spec\n\nAuthor `charters/architect/charter.yaml` + prompt. Allow writes only in `.kairon/specs/`, `docs/adr/`, personal desk (drafts & rejected alternatives), and `.office/prototypes/<ticket>/` (marked non-mergeable and rejected by `internal/handoff`). Add spec proportionality rule (`Trivial`: skipped; `Standard`: concise contract; `Architectural`: full ADR). Add 3 `gemini-helium-low` helpers: `tradeoff_comparer`, `spec_gap_checker`, and `contract_consistency_checker`. Spec edits after build start bump `spec_version` and post a card announcement event.\n\n## Kairon Reference Paths\n\n- `cmd/kairon/templates/kiro/agents/architect.json`\n- `cmd/kairon/templates/kiro/agents/architect-prompt.md`\n- `internal/guard/structural.go`\n- `.kairon/specs`\n\n## Vision Doc Traceability\n\n- Dec 21 #17 (Architect / Spec charter \u2014 approved by Jeff)\n\n## Dependencies\n\n- **Depends on:** `VO-012`\n- **Blocks:** None\n\n## Acceptance Criteria\n\n- [ ] Architect cannot assign tickets, merge code, or write outside specs/ADR/prototype/desk paths.\n- [ ] `internal/handoff` refuses any branch containing files under `.office/prototypes/`.\n- [ ] Modifying a published spec after ticket build start auto-increments `spec_version` and emits `spec.updated` on all linked cards.\n- [ ] All 3 decision helpers validate structured JSON outputs via `internal/guard/structural.go`.\n\n## QA Handoff Verification\n\nRun `go test -race ./internal/charter/... ./internal/guard/... ./internal/handoff/... -run 'Architect|Prototype|Spec'`.\n",
+      "ticket_file": "kanban/tickets/VO-015-architect-spec-charter-non-mergeable-prototype-sandbox.md"
+    },
+    {
+      "id": "VO-016",
+      "title": "[VO-016] Working Department Leads, Staff & Tiered Delegation Engine",
+      "milestone_id": "M2",
+      "labels": [
+        "virtual-office-v1",
+        "priority:P0",
+        "class:Standard",
+        "status:backlog",
+        "kairon:adapt",
+        "dept:charters-audit-firm"
+      ],
+      "depends_on": [
+        "VO-012",
+        "VO-013",
+        "VO-014"
+      ],
+      "blocks": [
+        "VO-032"
+      ],
+      "body": "---\nid: \"VO-016\"\ntitle: \"Working Department Leads, Staff & Tiered Delegation Engine\"\nmilestone: \"M2\"\ndepartment: \"Charters & Audit Firm\"\nstatus: \"Backlog\"\npriority: \"P0\"\nfast_lane_class: \"Standard\"\nowner_role: \"Backend Lead\"\nagy_model: \"gemini-4-neon-high\"\nestimate_pts: 5\nkairon_action: \"adapt\"\nkairon_paths: [\"cmd/kairon/templates/kiro/agents/builder.json\", \"cmd/kairon/templates/kiro/agents/builder-prompt.md\"]\ndepends_on: [\"VO-012\", \"VO-013\", \"VO-014\"]\nblocks: [\"VO-032\"]\n---\n\n# VO-016: Working Department Leads, Staff & Tiered Delegation Engine\n\n**Milestone:** `M2` \u2014 Role Charters, Tiered Delegation & Governance Gates  \n**Department:** Charters & Audit Firm  \n**Owner Role:** Backend Lead | **Model:** `gemini-4-neon-high` | **Estimate:** 5 pts  \n**Status:** `Backlog` | **Priority:** `P0` | **Fast-Lane:** `Standard`  \n**Kairon Basis:** `adapt`\n\n## Summary\n\nSplit Kairon's `builder` into `frontend-lead`, `backend-lead`, and `staff` charters wired to a deterministic tiered delegation engine: heavy-tier leads handle hard work and pre-review, delegating simple subtasks down-tier to `Hydrogen`/`Helium` and escalating failures up-tier rather than retrying sideways.\n\n## Technical Spec\n\nCreate `charters/frontend-lead/`, `charters/backend-lead/`, `charters/staff/`, and `internal/delegation/router.go`. Depth capped strictly at `Boss -> Lead -> Staff/Helper` (max 3 tiers). Track parent attribution so the Lead's face stays on the card during sub-delegation. On down-tier failure (`QA_FAIL` or check failure), `EscalateUpTier()` automatically bumps the subtask model (`gemini-helium-medium` -> `gemini-4-hydrogen-medium` -> `gemini-4-neon-high` -> `gemini-4-carbon-high`) and logs the mis-estimate back to Boss's estimation stats instead of retrying sideways.\n\n## Kairon Reference Paths\n\n- `cmd/kairon/templates/kiro/agents/builder.json`\n- `cmd/kairon/templates/kiro/agents/builder-prompt.md`\n\n## Vision Doc Traceability\n\n- Dec 21 #18 (Working Department Lead template \u2014 frontend/backend)\n- Dec 21 #19 (Tiered delegation as general office principle)\n- Dec 21 #20 (Staff practitioner charter)\n\n## Dependencies\n\n- **Depends on:** `VO-012`, `VO-013`, `VO-014`\n- **Blocks:** `VO-032`\n\n## Acceptance Criteria\n\n- [ ] Department territory globs separate `web/**` (Frontend) from Go/SQLite `cmd/**`, `internal/**` (Backend), with read-only access to cross-department contracts.\n- [ ] Depth cap rejects spawning beyond `Boss -> Lead -> Staff/Helper`.\n- [ ] Failed down-tier subtask escalates strictly up one tier and records `delegation.escalated` with the original difficulty estimate.\n- [ ] Lead pre-review gate must stamp `pre_review_ok` before a Staff card enters the QA Handoff Tray.\n\n## QA Handoff Verification\n\nRun `go test -race ./internal/delegation/...` verifying up-tier escalation, depth-cap rejection, cross-department write denial, and mandatory lead pre-review.\n",
+      "ticket_file": "kanban/tickets/VO-016-working-department-leads-staff-tiered-delegation-engine.md"
+    },
+    {
+      "id": "VO-017",
+      "title": "[VO-017] CEO Knock Gate, Budget/Debt Ledger & 'Boss Has a Word' Workflow",
+      "milestone_id": "M2",
+      "labels": [
+        "virtual-office-v1",
+        "priority:P0",
+        "class:Architectural",
+        "status:backlog",
+        "kairon:net_new",
+        "dept:charters-audit-firm"
+      ],
+      "depends_on": [
+        "VO-007",
+        "VO-013"
+      ],
+      "blocks": [
+        "VO-023",
+        "VO-031",
+        "VO-033"
+      ],
+      "body": "---\nid: \"VO-017\"\ntitle: \"CEO Knock Gate, Budget/Debt Ledger & 'Boss Has a Word' Workflow\"\nmilestone: \"M2\"\ndepartment: \"Charters & Audit Firm\"\nstatus: \"Backlog\"\npriority: \"P0\"\nfast_lane_class: \"Architectural\"\nowner_role: \"Backend Lead\"\nagy_model: \"gemini-4-neon-high\"\nestimate_pts: 5\nkairon_action: \"net_new\"\nkairon_paths: []\ndepends_on: [\"VO-007\", \"VO-013\"]\nblocks: [\"VO-023\", \"VO-031\", \"VO-033\"]\n---\n\n# VO-017: CEO Knock Gate, Budget/Debt Ledger & 'Boss Has a Word' Workflow\n\n**Milestone:** `M2` \u2014 Role Charters, Tiered Delegation & Governance Gates  \n**Department:** Charters & Audit Firm  \n**Owner Role:** Backend Lead | **Model:** `gemini-4-neon-high` | **Estimate:** 5 pts  \n**Status:** `Backlog` | **Priority:** `P0` | **Fast-Lane:** `Architectural`  \n**Kairon Basis:** `net_new`\n\n## Summary\n\nImplement the deterministic escalation gate between agents and Jeff's CEO desk so routine noise stays with the Boss, legitimate emergencies bypass freely, invalid emergencies carry 2x persistent debt, `safety_ethics` never locks out, and repeated bounces trigger a formal 'Boss has a word' coaching ticket.\n\n## Technical Spec\n\nCreate `internal/governance/knocks.go` backed by `knocks` and `knock_ledgers` in SQLite. Categories: `normal` (costs 1 knock), `boss_is_problem`, `blocked_on_ceo`, `big_idea` (free upfront), `safety_ethics` (free upfront AND never blocked even at negative balance/debt). `PostDeemInvalid(knockID, actor)` charges 2 knocks, carrying negative balance forward as persistent cross-cycle `debt`. Time-drip replenishment adds budget on elapsed wall clock (never per-project reset). Earn-back refunds 1 knock when Jeff waves in and acts on a normal knock. When `bounced_attempts >= threshold` (default 3 in 24h), emit `governance.boss_have_a_word` task assigned to Boss and visible to Auditors.\n\n## Kairon Reference Paths\n\n- *(net new \u2014 no upstream Kairon file modified)*\n\n## Vision Doc Traceability\n\n- Dec 21 #9 (Escalation gate: knocks, hard rules, knock budget, debt)\n- Dec 21 #10 (Over-budget pattern: the boss has a word)\n\n## Dependencies\n\n- **Depends on:** `VO-007`, `VO-013`\n- **Blocks:** `VO-023`, `VO-031`, `VO-033`\n\n## Acceptance Criteria\n\n- [ ] Over-budget `normal` knock auto-bounces to Boss with note without entering Jeff's queue.\n- [ ] `safety_ethics` knock reaches Jeff's queue even when agent balance is `-4` in debt.\n- [ ] Post-deemed invalid emergency knock deducts `2`, persists debt across cycle drip, and logs auditor event.\n- [ ] Hitting bounce threshold automatically creates a `boss_have_a_word` conversation record routed to Boss.\n\n## QA Handoff Verification\n\nRun `go test -race ./internal/governance/... -run TestKnock` covering all 5 categories, 2x debt rollover, drip + earn-back math, safety bypass, and Boss-has-a-word trigger.\n",
+      "ticket_file": "kanban/tickets/VO-017-ceo-knock-gate-budget-debt-ledger-boss-has-a-word-workflow.md"
+    },
+    {
+      "id": "VO-018",
+      "title": "[VO-018] Unified Three-Board Projection Engine (Roll-Up, Company & Department Boards)",
+      "milestone_id": "M3",
+      "labels": [
+        "virtual-office-v1",
+        "priority:P0",
+        "class:Standard",
+        "status:backlog",
+        "kairon:net_new",
+        "dept:charters-audit-firm"
+      ],
+      "depends_on": [
+        "VO-007",
+        "VO-009"
+      ],
+      "blocks": [
+        "VO-019",
+        "VO-020",
+        "VO-023",
+        "VO-028"
+      ],
+      "body": "---\nid: \"VO-018\"\ntitle: \"Unified Three-Board Projection Engine (Roll-Up, Company & Department Boards)\"\nmilestone: \"M3\"\ndepartment: \"Charters & Audit Firm\"\nstatus: \"Backlog\"\npriority: \"P0\"\nfast_lane_class: \"Standard\"\nowner_role: \"Backend Lead\"\nagy_model: \"gemini-4-hydrogen-medium\"\nestimate_pts: 3\nkairon_action: \"net_new\"\nkairon_paths: []\ndepends_on: [\"VO-007\", \"VO-009\"]\nblocks: [\"VO-019\", \"VO-020\", \"VO-023\", \"VO-028\"]\n---\n\n# VO-018: Unified Three-Board Projection Engine (Roll-Up, Company & Department Boards)\n\n**Milestone:** `M3` \u2014 Multi-Board Engine, Staging & Two-Person Audit Firm  \n**Department:** Charters & Audit Firm  \n**Owner Role:** Backend Lead | **Model:** `gemini-4-hydrogen-medium` | **Estimate:** 3 pts  \n**Status:** `Backlog` | **Priority:** `P0` | **Fast-Lane:** `Standard`  \n**Kairon Basis:** `net_new`\n\n## Summary\n\nBuild pure projection queries deriving all three office Kanban views\u2014Commons Summary Roll-Up, Whole Company Board, and Department-Only Boards\u2014from the single SQLite state so boards can never disagree, while flagging stuck-card aging, agent triggers, and CEO alerts.\n\n## Technical Spec\n\nCreate `internal/board/projections.go`. Views: `SummaryRollup()` (counts by department, milestone, blocked/alerted, aging histogram), `CompanyBoard()` (all cards across columns with owner avatar/role + risk badges), `DepartmentBoard(dept)` (strict department slice). Auto-move cards as side effects of `handoff.submitted`, `qa.passed`, `qa.failed`, `merge.completed`, and `worktree.created` events\u2014no separate agent bookkeeping tool needed. Emit `board.human_alert` for blocked/aging cards past SLA and `board.agent_trigger` for newly `Ready` cards.\n\n## Kairon Reference Paths\n\n- *(net new \u2014 no upstream Kairon file modified)*\n\n## Vision Doc Traceability\n\n- Dec 21 #11 (Two commons boards + department boards; single underlying state; triggers & alerts)\n\n## Dependencies\n\n- **Depends on:** `VO-007`, `VO-009`\n- **Blocks:** `VO-019`, `VO-020`, `VO-023`, `VO-028`\n\n## Acceptance Criteria\n\n- [ ] Card status change immediately reflects identically across Roll-Up, Company, and Department projections in the same query snapshot.\n- [ ] Stuck-card aging escalates severity (`normal` -> `aging` -> `stale_alert`) based on elapsed time in column.\n- [ ] Lifecycle hooks auto-transition cards without requiring agents to manually call a 'move card' API.\n- [ ] Filters by milestone, role, fast-lane class, and alert status run in <10ms on 500 seeded cards.\n\n## QA Handoff Verification\n\nRun `go test -race ./internal/board/...` verifying zero divergence across all 3 projections, aging escalation, and automatic lifecycle transitions.\n",
+      "ticket_file": "kanban/tickets/VO-018-unified-three-board-projection-engine-roll-up-company-department.md"
+    },
+    {
+      "id": "VO-019",
+      "title": "[VO-019] Zero-Cost Away Staging & Exception-Based Standup Briefing Generator",
+      "milestone_id": "M3",
+      "labels": [
+        "virtual-office-v1",
+        "priority:P1",
+        "class:Standard",
+        "status:backlog",
+        "kairon:net_new",
+        "dept:charters-audit-firm"
+      ],
+      "depends_on": [
+        "VO-007",
+        "VO-018"
+      ],
+      "blocks": [
+        "VO-023"
+      ],
+      "body": "---\nid: \"VO-019\"\ntitle: \"Zero-Cost Away Staging & Exception-Based Standup Briefing Generator\"\nmilestone: \"M3\"\ndepartment: \"Charters & Audit Firm\"\nstatus: \"Backlog\"\npriority: \"P1\"\nfast_lane_class: \"Standard\"\nowner_role: \"Backend Lead\"\nagy_model: \"gemini-4-hydrogen-medium\"\nestimate_pts: 3\nkairon_action: \"net_new\"\nkairon_paths: []\ndepends_on: [\"VO-007\", \"VO-018\"]\nblocks: [\"VO-023\"]\n---\n\n# VO-019: Zero-Cost Away Staging & Exception-Based Standup Briefing Generator\n\n**Milestone:** `M3` \u2014 Multi-Board Engine, Staging & Two-Person Audit Firm  \n**Department:** Charters & Audit Firm  \n**Owner Role:** Backend Lead | **Model:** `gemini-4-hydrogen-medium` | **Estimate:** 3 pts  \n**Status:** `Backlog` | **Priority:** `P1` | **Fast-Lane:** `Standard`  \n**Kairon Basis:** `net_new`\n\n## Summary\n\nImplement the zero-token staging engine: nothing simulates while Jeff is away; when Jeff enters or calls `standup`, the office reads the SQLite event log since `last_presence_at` to position avatars, surface sticky-note blockers, clear closed contractors, and produce an exception-only briefing.\n\n## Technical Spec\n\nCreate `internal/office/staging.go`. `BuildSceneSnapshot(now)` consumes `events` + active `seats` + `board_cards` + `knocks` with zero LLM calls, returning deterministic desk poses (`working`, `idle`, `blocked`, `at_whiteboard`, `knocking`, `absent_contractor`), sticky-note locations, and active contractor hot desks. `GenerateStandup(since)` compiles structured exception buckets (Blocked, Aging, Decisions Needed, Shipped Since Last Visit) directly from SQLite, optionally summarizing prose via one `gemini-helium-low` call only when requested.\n\n## Kairon Reference Paths\n\n- *(net new \u2014 no upstream Kairon file modified)*\n\n## Vision Doc Traceability\n\n- Presence: first-person, third-person, and while Jeff is away (staging trick)\n- Dec 21 #12 (Async by default; standup scene on entry / on demand)\n\n## Dependencies\n\n- **Depends on:** `VO-007`, `VO-018`\n- **Blocks:** `VO-023`\n\n## Acceptance Criteria\n\n- [ ] `BuildSceneSnapshot` invokes zero LLM backends and runs deterministically from any historical event log.\n- [ ] Closed contractor tickets disappear from the staged hot-desk cluster on entry.\n- [ ] Standup briefing omits unchanged routine cards and surfaces only blocked, aging, CEO-decision, and newly shipped items.\n- [ ] Updating `last_presence_at` advances the delta cursor cleanly for the next visit.\n\n## QA Handoff Verification\n\nRun `go test -race ./internal/office/... -run 'TestStaging|TestStandup'` with a nil inference backend asserting zero LLM calls for scene staging.\n",
+      "ticket_file": "kanban/tickets/VO-019-zero-cost-away-staging-exception-based-standup-briefing-generato.md"
+    },
+    {
+      "id": "VO-020",
+      "title": "[VO-020] Private Room Ad-Hoc Multi-Agent Meeting Coordinator",
+      "milestone_id": "M3",
+      "labels": [
+        "virtual-office-v1",
+        "priority:P2",
+        "class:Standard",
+        "status:backlog",
+        "kairon:net_new",
+        "dept:charters-audit-firm"
+      ],
+      "depends_on": [
+        "VO-003",
+        "VO-018"
+      ],
+      "blocks": [],
+      "body": "---\nid: \"VO-020\"\ntitle: \"Private Room Ad-Hoc Multi-Agent Meeting Coordinator\"\nmilestone: \"M3\"\ndepartment: \"Charters & Audit Firm\"\nstatus: \"Backlog\"\npriority: \"P2\"\nfast_lane_class: \"Standard\"\nowner_role: \"Staff (Down-Tier)\"\nagy_model: \"gemini-4-hydrogen-medium\"\nestimate_pts: 3\nkairon_action: \"net_new\"\nkairon_paths: []\ndepends_on: [\"VO-003\", \"VO-018\"]\nblocks: []\n---\n\n# VO-020: Private Room Ad-Hoc Multi-Agent Meeting Coordinator\n\n**Milestone:** `M3` \u2014 Multi-Board Engine, Staging & Two-Person Audit Firm  \n**Department:** Charters & Audit Firm  \n**Owner Role:** Staff (Down-Tier) | **Model:** `gemini-4-hydrogen-medium` | **Estimate:** 3 pts  \n**Status:** `Backlog` | **Priority:** `P2` | **Fast-Lane:** `Standard`  \n**Kairon Basis:** `net_new`\n\n## Summary\n\nEnable Boss, Leads, or Jeff to convene bounded, ad-hoc multi-agent design debates or post-mortems inside a private room, writing concrete decisions back to tickets/specs and forbidding unattended recurring schedules.\n\n## Technical Spec\n\nCreate `internal/office/meetings.go` using warm `stream-json` sessions (`VO-003`). `Convene(topic, participants, maxRounds, caller, recurrence)` enforces `maxParticipants <= 4`, `maxRounds <= 6`, and rejects any recurring schedule unless `jeffAttending == true`. Persists transcript, synthesized action items, and decision record to SQLite and attaches links to referenced cards/specs.\n\n## Kairon Reference Paths\n\n- *(net new \u2014 no upstream Kairon file modified)*\n\n## Vision Doc Traceability\n\n- Three spaces: Private rooms\n- Dec 21 #12 (Ad-hoc meetings in private rooms; no recurring meetings without Jeff)\n\n## Dependencies\n\n- **Depends on:** `VO-003`, `VO-018`\n- **Blocks:** None\n\n## Acceptance Criteria\n\n- [ ] Creating a recurring meeting without `jeffAttending == true` returns `ErrRecurringMeetingForbidden`.\n- [ ] Meetings terminate deterministically at `maxRounds` or consensus token and log total token/shadow USD cost.\n- [ ] Structured outcome writes back to the linked ticket/spec event log.\n- [ ] Room releases all seats back to their desks immediately on adjourn.\n\n## QA Handoff Verification\n\nRun `go test -race ./internal/office/... -run TestMeeting` using mock streaming sessions.\n",
+      "ticket_file": "kanban/tickets/VO-020-private-room-ad-hoc-multi-agent-meeting-coordinator.md"
+    },
+    {
+      "id": "VO-021",
+      "title": "[VO-021] Frozen-SHA Ticket Replay & Candidate Model Shadow-Trial Runner",
+      "milestone_id": "M3",
+      "labels": [
+        "virtual-office-v1",
+        "priority:P1",
+        "class:Architectural",
+        "status:backlog",
+        "kairon:extend",
+        "dept:charters-audit-firm"
+      ],
+      "depends_on": [
+        "VO-006",
+        "VO-009",
+        "VO-014"
+      ],
+      "blocks": [
+        "VO-022"
+      ],
+      "body": "---\nid: \"VO-021\"\ntitle: \"Frozen-SHA Ticket Replay & Candidate Model Shadow-Trial Runner\"\nmilestone: \"M3\"\ndepartment: \"Charters & Audit Firm\"\nstatus: \"Backlog\"\npriority: \"P1\"\nfast_lane_class: \"Architectural\"\nowner_role: \"QA Verifier\"\nagy_model: \"gemini-4-neon-high\"\nestimate_pts: 5\nkairon_action: \"extend\"\nkairon_paths: [\"internal/eval/candidate.go\", \"internal/eval/runner.go\"]\ndepends_on: [\"VO-006\", \"VO-009\", \"VO-014\"]\nblocks: [\"VO-022\"]\n---\n\n# VO-021: Frozen-SHA Ticket Replay & Candidate Model Shadow-Trial Runner\n\n**Milestone:** `M3` \u2014 Multi-Board Engine, Staging & Two-Person Audit Firm  \n**Department:** Charters & Audit Firm  \n**Owner Role:** QA Verifier | **Model:** `gemini-4-neon-high` | **Estimate:** 5 pts  \n**Status:** `Backlog` | **Priority:** `P1` | **Fast-Lane:** `Architectural`  \n**Kairon Basis:** `extend`\n\n## Summary\n\nSnapshot every completed ticket's starting Git SHA, spec version, verified input, and QA checks so the audit firm can replay past tickets against candidate `agy` replacement models in isolated worktrees and compare quality, speed, and cost per QA-passed ticket.\n\n## Technical Spec\n\nCreate `internal/eval/shadow.go` extending `candidate.go` and `runner.go`. Add `ticket_snapshots` capture at ticket start (`base_git_sha`, `spec_version`, `input_yaml_path`, `qa_checks_yaml`, actual `shadow_usd`, `qa_bounces`, `duration_ms`). `RunShadowTrial(snapshotID, candidateModels[])` checks out `base_git_sha` into disposable worktrees, runs each candidate `agy --model <slug>` with identical checks, runs `internal/checks` + QA verifier, and outputs a comparative scorecard (`pass_rate`, `median_latency`, `cost_per_passed_ticket`).\n\n## Kairon Reference Paths\n\n- `internal/eval/candidate.go`\n- `internal/eval/runner.go`\n\n## Vision Doc Traceability\n\n- Dec 21 #3 (Shadow-trial comparison against feasible replacement models)\n- Dec 21 #19 (Cost per QA-passed ticket metric)\n\n## Dependencies\n\n- **Depends on:** `VO-006`, `VO-009`, `VO-014`\n- **Blocks:** `VO-022`\n\n## Acceptance Criteria\n\n- [ ] Every completed ticket automatically freezes its replay snapshot with zero manual curation.\n- [ ] Shadow trials run strictly in detached disposable worktrees and never mutate live branches or permanent desks.\n- [ ] Scorecard computes `cost_per_qa_passed_ticket = total_shadow_usd / passed_count` (handling zero passes as `\u221e/FAILED`).\n- [ ] Supports `--dry-run` stub replay verifying identical check harness execution across 2+ candidate models.\n\n## QA Handoff Verification\n\nRun `go test -race ./internal/eval/... -run TestShadow` against a stub multi-model fixture comparing 2 candidates.\n",
+      "ticket_file": "kanban/tickets/VO-021-frozen-sha-ticket-replay-candidate-model-shadow-trial-runner.md"
+    },
+    {
+      "id": "VO-022",
+      "title": "[VO-022] Two-Person Outside Audit Firm (Blind Fresh-Eyes + Returning Auditor)",
+      "milestone_id": "M3",
+      "labels": [
+        "virtual-office-v1",
+        "priority:P1",
+        "class:Architectural",
+        "status:backlog",
+        "kairon:extend",
+        "dept:charters-audit-firm"
+      ],
+      "depends_on": [
+        "VO-011",
+        "VO-012",
+        "VO-021"
+      ],
+      "blocks": [
+        "VO-031",
+        "VO-033"
+      ],
+      "body": "---\nid: \"VO-022\"\ntitle: \"Two-Person Outside Audit Firm (Blind Fresh-Eyes + Returning Auditor)\"\nmilestone: \"M3\"\ndepartment: \"Charters & Audit Firm\"\nstatus: \"Backlog\"\npriority: \"P1\"\nfast_lane_class: \"Architectural\"\nowner_role: \"Outside Audit Firm\"\nagy_model: \"gemini-4-carbon-high\"\nestimate_pts: 5\nkairon_action: \"extend\"\nkairon_paths: [\"internal/eval/audit.go\"]\ndepends_on: [\"VO-011\", \"VO-012\", \"VO-021\"]\nblocks: [\"VO-031\", \"VO-033\"]\n---\n\n# VO-022: Two-Person Outside Audit Firm (Blind Fresh-Eyes + Returning Auditor)\n\n**Milestone:** `M3` \u2014 Multi-Board Engine, Staging & Two-Person Audit Firm  \n**Department:** Charters & Audit Firm  \n**Owner Role:** Outside Audit Firm | **Model:** `gemini-4-carbon-high` | **Estimate:** 5 pts  \n**Status:** `Backlog` | **Priority:** `P1` | **Fast-Lane:** `Architectural`  \n**Kairon Basis:** `extend`\n\n## Summary\n\nBuild the ephemeral two-person outside audit firm that materializes only on scheduled cadence, CEO summon, or metric tripwires: a blind Fresh-Eyes auditor writes its report strictly before seeing history, then reconciles with the longitudinal Returning auditor\u2014preserving dissent and teeing up `Keep / Coach / Replace` + succession options for Jeff.\n\n## Technical Spec\n\nCreate `internal/audit/firm.go` reusing `internal/eval/audit.go` rule checks and `shadow.go` scorecards. Triggers: `scheduled`, `summoned`, `threshold` (defect escape spike, rework-loop rate, knock-bounce spike, cost-per-passed-ticket drift). Hard sequence invariant: (1) invoke `fresh_eyes` with ephemeral blank `conversation_id` and history table stripped (`prior_audits = []`), persist hash-locked report; (2) invoke `returning` with longitudinal `audits` history + `fresh_eyes` report; (3) emit `ReconciledAuditReport` listing convergence, **unresolved dissent**, evidence links, `recommendation` (`keep` | `coach` | `replace`), and suggested succession mode (`inherit` | `archive` | `selective`). Zero power to fire or modify charters directly.\n\n## Kairon Reference Paths\n\n- `internal/eval/audit.go`\n\n## Vision Doc Traceability\n\n- Dec 21 #3 (Independent auditor recommends, Jeff decides)\n- Dec 21 #4 (Two-person outside firm; blind fresh eyes first; triggers)\n\n## Dependencies\n\n- **Depends on:** `VO-011`, `VO-012`, `VO-021`\n- **Blocks:** `VO-031`, `VO-033`\n\n## Acceptance Criteria\n\n- [ ] Unit test verifies `fresh_eyes` prompt context contains zero prior audit IDs, dates, or findings and finishes/hashes before `returning` begins.\n- [ ] Threshold tripwire auto-engages the firm and notifies Jeff without Boss approval.\n- [ ] Surviving disagreements between the two auditors render side-by-side in `dissent[]` instead of being averaged out.\n- [ ] Audit firm holds zero write access to production code, charters, or succession execution APIs.\n\n## QA Handoff Verification\n\nRun `go test -race ./internal/audit/...` verifying strict blind-first ordering, dissent preservation, tripwire firing, and zero execute authority.\n",
+      "ticket_file": "kanban/tickets/VO-022-two-person-outside-audit-firm-blind-fresh-eyes-returning-auditor.md"
+    },
+    {
+      "id": "VO-023",
+      "title": "[VO-023] Office HTTP + WebSocket Daemon (kairon office serve)",
+      "milestone_id": "M4",
+      "labels": [
+        "virtual-office-v1",
+        "priority:P0",
+        "class:Architectural",
+        "status:backlog",
+        "kairon:extend",
+        "dept:daemon-takeover-api"
+      ],
+      "depends_on": [
+        "VO-004",
+        "VO-017",
+        "VO-018",
+        "VO-019"
+      ],
+      "blocks": [
+        "VO-024",
+        "VO-025",
+        "VO-026"
+      ],
+      "body": "---\nid: \"VO-023\"\ntitle: \"Office HTTP + WebSocket Daemon (kairon office serve)\"\nmilestone: \"M4\"\ndepartment: \"Daemon & Takeover API\"\nstatus: \"Backlog\"\npriority: \"P0\"\nfast_lane_class: \"Architectural\"\nowner_role: \"Backend Lead\"\nagy_model: \"gemini-4-neon-high\"\nestimate_pts: 5\nkairon_action: \"extend\"\nkairon_paths: [\"cmd/kairon\", \"internal/agent/manager.go\", \"internal/watcher\"]\ndepends_on: [\"VO-004\", \"VO-017\", \"VO-018\", \"VO-019\"]\nblocks: [\"VO-024\", \"VO-025\", \"VO-026\"]\n---\n\n# VO-023: Office HTTP + WebSocket Daemon (kairon office serve)\n\n**Milestone:** `M4` \u2014 Local Office Daemon & FPV Takeover API  \n**Department:** Daemon & Takeover API  \n**Owner Role:** Backend Lead | **Model:** `gemini-4-neon-high` | **Estimate:** 5 pts  \n**Status:** `Backlog` | **Priority:** `P0` | **Fast-Lane:** `Architectural`  \n**Kairon Basis:** `extend`\n\n## Summary\n\nAdd a local loopback HTTP + WebSocket server (`kairon office serve`) exposing all three board projections, seat telemetry, live `agy` `step_update` streams, staged scene snapshots, knock queue actions, CEO door toggle, and direct CEO-to-seat tasking logged into Boss awareness.\n\n## Technical Spec\n\nCreate `internal/server/daemon.go`, `routes.go`, `ws.go`, and wire CLI subcommand `cmd/kairon/cmd/office.go`. Bind strictly to `127.0.0.1` by default (optional local token auth). REST endpoints: `/api/state/snapshot`, `/api/boards/{rollup,company,department/:name}`, `/api/tickets`, `/api/knocks` (`POST wave-in|bounce|mark-invalid`), `/api/ceo/door`, `/api/standup`, `/api/audits`, `/api/successions`, `/api/seats/:id/task` (automatically logs `ceo.direct_task` into Boss awareness feed). WebSocket `/ws/office` broadcasts typed incremental events (`event.seq` cursor for reconnect catch-up).\n\n## Kairon Reference Paths\n\n- `cmd/kairon`\n- `internal/agent/manager.go`\n- `internal/watcher`\n\n## Vision Doc Traceability\n\n- Dec 20 (PC screen first, live office state)\n- Dec 21 #8 (CEO office open/closed door; direct tasking logged to Boss)\n- Dec 21 #9 & #11 (Live boards & knock queue)\n\n## Dependencies\n\n- **Depends on:** `VO-004`, `VO-017`, `VO-018`, `VO-019`\n- **Blocks:** `VO-024`, `VO-025`, `VO-026`\n\n## Acceptance Criteria\n\n- [ ] Server binds to loopback only by default and rejects cross-origin writes outside configured local shell origins.\n- [ ] WebSocket reconnect with `?since_seq=N` replays missed events deterministically with zero duplicates.\n- [ ] Direct CEO tasking to Backend Lead logs a visible `ceo.direct_task` notification in Boss awareness state.\n- [ ] Graceful SIGINT/SIGTERM shuts down HTTP/WS listeners and persists active seat states cleanly.\n\n## QA Handoff Verification\n\nRun `go test -race ./internal/server/...` covering REST contracts, WS sequence catch-up, Boss awareness logging on direct tasking, and localhost origin checks.\n",
+      "ticket_file": "kanban/tickets/VO-023-office-http-websocket-daemon-kairon-office-serve.md"
+    },
+    {
+      "id": "VO-024",
+      "title": "[VO-024] Workstation Staged-Surface Publisher & Preview Proxy",
+      "milestone_id": "M4",
+      "labels": [
+        "virtual-office-v1",
+        "priority:P0",
+        "class:Standard",
+        "status:backlog",
+        "kairon:net_new",
+        "dept:daemon-takeover-api"
+      ],
+      "depends_on": [
+        "VO-023"
+      ],
+      "blocks": [
+        "VO-025",
+        "VO-029"
+      ],
+      "body": "---\nid: \"VO-024\"\ntitle: \"Workstation Staged-Surface Publisher & Preview Proxy\"\nmilestone: \"M4\"\ndepartment: \"Daemon & Takeover API\"\nstatus: \"Backlog\"\npriority: \"P0\"\nfast_lane_class: \"Standard\"\nowner_role: \"Backend Lead\"\nagy_model: \"gemini-4-hydrogen-medium\"\nestimate_pts: 3\nkairon_action: \"net_new\"\nkairon_paths: []\ndepends_on: [\"VO-023\"]\nblocks: [\"VO-025\", \"VO-029\"]\n---\n\n# VO-024: Workstation Staged-Surface Publisher & Preview Proxy\n\n**Milestone:** `M4` \u2014 Local Office Daemon & FPV Takeover API  \n**Department:** Daemon & Takeover API  \n**Owner Role:** Backend Lead | **Model:** `gemini-4-hydrogen-medium` | **Estimate:** 3 pts  \n**Status:** `Backlog` | **Priority:** `P0` | **Fast-Lane:** `Standard`  \n**Kairon Basis:** `net_new`\n\n## Summary\n\nLet each agent seat stage its focal screen artifact (diff hunk + line anchor, failing test log, spec markdown, image/render, or sandboxed dev-server preview URL + question banner) so sitting down in FPV opens directly to what needs Jeff's eyes\u2014and remembers where it was left.\n\n## Technical Spec\n\nCreate `internal/server/workstation.go` backed by `desk_screens` in SQLite. Provide `stage_screen` tool/API accepting `{seat_id, surface_type: diff|file|log|spec|image|preview_url, path_or_url, anchor_line, focal_question, cursor_state}`. Serve worktree files safely through `PathAuthorizer` (read-only in view mode) and proxy localhost preview ports with strict sandboxed iframe headers (`CSP` frame-ancestors localhost only). Persist scroll/tab/anchor state across stand-up and sit-down.\n\n## Kairon Reference Paths\n\n- *(net new \u2014 no upstream Kairon file modified)*\n\n## Vision Doc Traceability\n\n- Dec 20 (Walk to desk and see work on virtual screen)\n- Dec 21 #5 (GTA-style FPV workstation loading straight into curated work)\n\n## Dependencies\n\n- **Depends on:** `VO-023`\n- **Blocks:** `VO-025`, `VO-029`\n\n## Acceptance Criteria\n\n- [ ] `GET /api/seats/:id/screen` returns the staged artifact payload, diff hunk context, anchor line, and agent question banner.\n- [ ] Attempted path traversal on staged file reads is blocked by `PathAuthorizer`.\n- [ ] Last-viewed screen state survives stand-up, reconnect, and daemon restart.\n- [ ] Preview proxy refuses non-loopback upstream targets (SSRF guard).\n\n## QA Handoff Verification\n\nRun `go test -race ./internal/server/... -run TestWorkstation` covering diff anchoring, persistence across restart, path traversal denial, and SSRF protection.\n",
+      "ticket_file": "kanban/tickets/VO-024-workstation-staged-surface-publisher-preview-proxy.md"
+    },
+    {
+      "id": "VO-025",
+      "title": "[VO-025] Explicit FPV Control Takeover, Diff Attribution & Behavior-Mode Session Bridge",
+      "milestone_id": "M4",
+      "labels": [
+        "virtual-office-v1",
+        "priority:P0",
+        "class:Architectural",
+        "status:backlog",
+        "kairon:extend",
+        "dept:daemon-takeover-api"
+      ],
+      "depends_on": [
+        "VO-004",
+        "VO-023",
+        "VO-024"
+      ],
+      "blocks": [
+        "VO-030"
+      ],
+      "body": "---\nid: \"VO-025\"\ntitle: \"Explicit FPV Control Takeover, Diff Attribution & Behavior-Mode Session Bridge\"\nmilestone: \"M4\"\ndepartment: \"Daemon & Takeover API\"\nstatus: \"Backlog\"\npriority: \"P0\"\nfast_lane_class: \"Architectural\"\nowner_role: \"Backend Lead\"\nagy_model: \"gemini-4-neon-high\"\nestimate_pts: 8\nkairon_action: \"extend\"\nkairon_paths: [\"internal/acp/client.go\", \"internal/agent/manager.go\"]\ndepends_on: [\"VO-004\", \"VO-023\", \"VO-024\"]\nblocks: [\"VO-030\"]\n---\n\n# VO-025: Explicit FPV Control Takeover, Diff Attribution & Behavior-Mode Session Bridge\n\n**Milestone:** `M4` \u2014 Local Office Daemon & FPV Takeover API  \n**Department:** Daemon & Takeover API  \n**Owner Role:** Backend Lead | **Model:** `gemini-4-neon-high` | **Estimate:** 8 pts  \n**Status:** `Backlog` | **Priority:** `P0` | **Fast-Lane:** `Architectural`  \n**Kairon Basis:** `extend`\n\n## Summary\n\nOrchestrate explicit control handoffs at any workstation: pause the agent's `agy` turn when Jeff takes the keyboard, apply Jeff's in-the-moment behavior choice (`watch_quietly`, `narrate`, `step_away`), stream optional over-the-shoulder ACP commentary, and feed Jeff's exact attributed `git diff` back when control returns.\n\n## Technical Spec\n\nCreate `internal/server/takeover.go`. State machine: `viewing -> ceo_driving -> returning -> agent_resumed`. `POST /api/seats/:id/takeover` accepts `{mode: watch_quietly|narrate|step_away}` (defaulting to `seat_preferences.last_takeover_mode`), cancels/pauses the active turn cleanly, snapshots baseline worktree commit/tree hash, and logs mode choice to `events` (explicitly queryable by Auditors as trust telemetry). Allow mid-session `PATCH /api/seats/:id/takeover/mode` without standing up. In `narrate` mode, send throttled read-only diff snippets over `agy acp` for short over-the-shoulder notes. `POST /api/seats/:id/handback` computes `git diff <snapshot>..working_tree`, attributes edits to `actor: \"ceo\"`, and injects a concise structured diff block into the resumed agent turn.\n\n## Kairon Reference Paths\n\n- `internal/acp/client.go`\n- `internal/agent/manager.go`\n\n## Vision Doc Traceability\n\n- Dec 21 #6 (View or live takeover at workstation; attributed diff feedback)\n- Dec 21 #7 (Agent behavior while Jeff drives: watch / narrate / step away; remembered default & audit signal)\n\n## Dependencies\n\n- **Depends on:** `VO-004`, `VO-023`, `VO-024`\n- **Blocks:** `VO-030`\n\n## Acceptance Criteria\n\n- [ ] No edits occur from the agent while desk state is `ceo_driving` (race-free turn pause verified).\n- [ ] Switching behavior mode mid-session updates runtime behavior immediately and updates the per-seat remembered default.\n- [ ] Hand-back produces an exact unified diff attributed to `ceo` and passes it into the resumed `agy` session prompt.\n- [ ] Audit query returns per-seat counts of `watch_quietly` / `narrate` / `step_away` choices.\n\n## QA Handoff Verification\n\nRun `go test -race ./internal/server/... -run TestTakeover` testing simultaneous edit prevention, mid-session mode switch, diff capture accuracy, and audit telemetry logging.\n",
+      "ticket_file": "kanban/tickets/VO-025-explicit-fpv-control-takeover-diff-attribution-behavior-mode-ses.md"
+    },
+    {
+      "id": "VO-026",
+      "title": "[VO-026] Scaffold WebXR-Ready PC Spatial Shell (web/ \u2014 Vite + React + TS + R3F)",
+      "milestone_id": "M5",
+      "labels": [
+        "virtual-office-v1",
+        "priority:P0",
+        "class:Architectural",
+        "status:backlog",
+        "kairon:net_new",
+        "dept:spatial-shell-fpv-ui"
+      ],
+      "depends_on": [
+        "VO-001",
+        "VO-023"
+      ],
+      "blocks": [
+        "VO-027"
+      ],
+      "body": "---\nid: \"VO-026\"\ntitle: \"Scaffold WebXR-Ready PC Spatial Shell (web/ \u2014 Vite + React + TS + R3F)\"\nmilestone: \"M5\"\ndepartment: \"Spatial Shell & FPV UI\"\nstatus: \"Backlog\"\npriority: \"P0\"\nfast_lane_class: \"Architectural\"\nowner_role: \"Frontend Lead\"\nagy_model: \"gemini-4-neon-high\"\nestimate_pts: 5\nkairon_action: \"net_new\"\nkairon_paths: []\ndepends_on: [\"VO-001\", \"VO-023\"]\nblocks: [\"VO-027\"]\n---\n\n# VO-026: Scaffold WebXR-Ready PC Spatial Shell (web/ \u2014 Vite + React + TS + R3F)\n\n**Milestone:** `M5` \u2014 PC-First Spatial Shell & GTA-Style FPV Workstations  \n**Department:** Spatial Shell & FPV UI  \n**Owner Role:** Frontend Lead | **Model:** `gemini-4-neon-high` | **Estimate:** 5 pts  \n**Status:** `Backlog` | **Priority:** `P0` | **Fast-Lane:** `Architectural`  \n**Kairon Basis:** `net_new`\n\n## Summary\n\nInitialize the browser-based 3D frontend (`web/`) using Vite, React, TypeScript, Tailwind CSS, React Three Fiber, and `@react-three/xr` hooks so v1 runs smoothly on PC desktop today while preserving a direct WebXR upgrade path to Meta Quest in v2.\n\n## Technical Spec\n\nCreate `web/` with `vite`, `react`, `typescript`, `@react-three/fiber`, `@react-three/drei`, `@react-three/xr`, and `zustand`. Build `src/store/officeStore.ts` syncing initial snapshot + incremental WebSocket events (`since_seq` reconnect). Implement `src/world/CameraRig.tsx` supporting toggleable **First-Person** (WASD + pointer-lock mouse look) and **Third-Person** (orbit/click-to-walk avatar) modes using a shared world-meter coordinate system ready for WebXR `<XR>` origin mounting.\n\n## Kairon Reference Paths\n\n- *(net new \u2014 no upstream Kairon file modified)*\n\n## Vision Doc Traceability\n\n- Presence: first-person & third-person PC fallback\n- Dec 20 (PC screen first, reusable for Quest VR later)\n\n## Dependencies\n\n- **Depends on:** `VO-001`, `VO-023`\n- **Blocks:** `VO-027`\n\n## Acceptance Criteria\n\n- [ ] `npm run build` and `tsc --noEmit` succeed cleanly inside `web/`.\n- [ ] Store reconnects automatically after simulated daemon restart using `since_seq` without losing board state.\n- [ ] Player can toggle smoothly between First-Person WASD and Third-Person click-to-walk cameras with `V` key.\n- [ ] Scene graph wraps root canvas cleanly for future WebXR session entry with zero VR-only blocking requirements on PC.\n\n## QA Handoff Verification\n\nRun `npm ci && npx tsc --noEmit && npm run build` in `web/` plus Playwright smoke check loading the 3D scene with zero console errors.\n",
+      "ticket_file": "kanban/tickets/VO-026-scaffold-webxr-ready-pc-spatial-shell-web-vite-react-ts-r3f.md"
+    },
+    {
+      "id": "VO-027",
+      "title": "[VO-027] Build Office Spatial Layout: Commons, Clusters, Private Rooms & CEO Office",
+      "milestone_id": "M5",
+      "labels": [
+        "virtual-office-v1",
+        "priority:P0",
+        "class:Standard",
+        "status:backlog",
+        "kairon:net_new",
+        "dept:spatial-shell-fpv-ui"
+      ],
+      "depends_on": [
+        "VO-026"
+      ],
+      "blocks": [
+        "VO-028",
+        "VO-029"
+      ],
+      "body": "---\nid: \"VO-027\"\ntitle: \"Build Office Spatial Layout: Commons, Clusters, Private Rooms & CEO Office\"\nmilestone: \"M5\"\ndepartment: \"Spatial Shell & FPV UI\"\nstatus: \"Backlog\"\npriority: \"P0\"\nfast_lane_class: \"Standard\"\nowner_role: \"Frontend Lead\"\nagy_model: \"gemini-4-neon-medium\"\nestimate_pts: 5\nkairon_action: \"net_new\"\nkairon_paths: []\ndepends_on: [\"VO-026\"]\nblocks: [\"VO-028\", \"VO-029\"]\n---\n\n# VO-027: Build Office Spatial Layout: Commons, Clusters, Private Rooms & CEO Office\n\n**Milestone:** `M5` \u2014 PC-First Spatial Shell & GTA-Style FPV Workstations  \n**Department:** Spatial Shell & FPV UI  \n**Owner Role:** Frontend Lead | **Model:** `gemini-4-neon-medium` | **Estimate:** 5 pts  \n**Status:** `Backlog` | **Priority:** `P0` | **Fast-Lane:** `Standard`  \n**Kairon Basis:** `net_new`\n\n## Summary\n\nBuild a clean, legible, stylized low-poly 3D office layout containing the Commons, department desk clusters with at-a-glance status cues, 1:1 private rooms, Jeff's CEO Office, a dynamic Contractor hot-desk corner, and an Audit Firm room that materializes only during active audits.\n\n## Technical Spec\n\nCreate `web/src/world/OfficeScene.tsx` with data-driven room/desk layout config (`src/config/layout.json`, keeping Jeff's layout decoupled from the engine per Vision 'personal now, product-shaped later'). Render stylized geometric desks, monitors, chairs, signage, and status beacons (`working` pulse, `idle`, `blocked` warning, `knocking` chime badge, `absent` empty chair) driven by `staging` snapshot. Contractor hot-desk and Audit Firm room fade/materialize solely when active engagements/audits exist. Keep draw calls low for smooth 60 FPS on PC laptops and future Quest hardware.\n\n## Kairon Reference Paths\n\n- *(net new \u2014 no upstream Kairon file modified)*\n\n## Vision Doc Traceability\n\n- Three spaces #1 (Office \u2014 Commons, desks/cubicles, private rooms)\n- Dec 21 #4 (Ephemeral outside audit firm room)\n- Dec 21 #8 (CEO office)\n- Dec 21 #20 (Contractor hot-desk corner)\n\n## Dependencies\n\n- **Depends on:** `VO-026`\n- **Blocks:** `VO-028`, `VO-029`\n\n## Acceptance Criteria\n\n- [ ] Commons, Frontend cluster, Backend cluster, QA desk, Architect desk, 2 private rooms, CEO Office, Contractor corner, and Audit room render cleanly with collision bounds.\n- [ ] Desk status beacons update live from WebSocket seat events without page reload.\n- [ ] Audit room and Contractor hot desks stay unlit/empty when inactive and materialize when active in staged state.\n- [ ] Layout coordinates and seat assignments load from JSON config rather than hardcoded component constants.\n\n## QA Handoff Verification\n\nRun `npm run build` in `web/` and capture Playwright desktop screenshots from Commons doorway, department cluster, and CEO office verifying zero WebGL/console errors.\n",
+      "ticket_file": "kanban/tickets/VO-027-build-office-spatial-layout-commons-clusters-private-rooms-ceo-o.md"
+    },
+    {
+      "id": "VO-028",
+      "title": "[VO-028] In-World Diegetic Wall Kanban Boards (Roll-Up, Company & Department)",
+      "milestone_id": "M5",
+      "labels": [
+        "virtual-office-v1",
+        "priority:P0",
+        "class:Standard",
+        "status:backlog",
+        "kairon:net_new",
+        "dept:spatial-shell-fpv-ui"
+      ],
+      "depends_on": [
+        "VO-018",
+        "VO-027"
+      ],
+      "blocks": [
+        "VO-031"
+      ],
+      "body": "---\nid: \"VO-028\"\ntitle: \"In-World Diegetic Wall Kanban Boards (Roll-Up, Company & Department)\"\nmilestone: \"M5\"\ndepartment: \"Spatial Shell & FPV UI\"\nstatus: \"Backlog\"\npriority: \"P0\"\nfast_lane_class: \"Standard\"\nowner_role: \"Frontend Lead\"\nagy_model: \"gemini-4-hydrogen-high\"\nestimate_pts: 5\nkairon_action: \"net_new\"\nkairon_paths: []\ndepends_on: [\"VO-018\", \"VO-027\"]\nblocks: [\"VO-031\"]\n---\n\n# VO-028: In-World Diegetic Wall Kanban Boards (Roll-Up, Company & Department)\n\n**Milestone:** `M5` \u2014 PC-First Spatial Shell & GTA-Style FPV Workstations  \n**Department:** Spatial Shell & FPV UI  \n**Owner Role:** Frontend Lead | **Model:** `gemini-4-hydrogen-high` | **Estimate:** 5 pts  \n**Status:** `Backlog` | **Priority:** `P0` | **Fast-Lane:** `Standard`  \n**Kairon Basis:** `net_new`\n\n## Summary\n\nMount physical, readable wall Kanban boards inside the 3D office: the Summary Roll-Up and Whole Company Board in the Commons visible from the CEO doorway, plus scoped Department Boards at each cluster\u2014all displaying owner badges, aging heat, and human-alert flags directly from `internal/board`.\n\n## Technical Spec\n\nCreate `web/src/world/WallBoards.tsx` using crisp canvas/drei-HTML diegetic textures mapped onto wall meshes so boards stay readable at walking distance without opening a menu. Cards render owner seat badge, title, Fast-Lane tag, aging tint (`normal` / `aging` / `stale_alert`), and `CEO_OVERRIDE` / `QA_FAIL` indicators. Clicking any board focuses a high-res interactive overlay showing live card details, event history, and Handoff Tray evidence.\n\n## Kairon Reference Paths\n\n- *(net new \u2014 no upstream Kairon file modified)*\n\n## Vision Doc Traceability\n\n- Dec 21 #11 (Two commons boards \u2014 summary roll-up + big company board \u2014 plus department boards)\n\n## Dependencies\n\n- **Depends on:** `VO-018`, `VO-027`\n- **Blocks:** `VO-031`\n\n## Acceptance Criteria\n\n- [ ] Commons renders both Summary Roll-Up and Whole Company Board readable from the CEO doorway position.\n- [ ] Each department cluster displays only its own department's filtered board slice.\n- [ ] Moving or failing a ticket on the daemon updates all affected wall boards live within <1s.\n- [ ] Clicking a card opens detail drawer showing Handoff Tray SHA, QA verdict, and event log.\n\n## QA Handoff Verification\n\nRun Playwright test verifying a live daemon status mutation updates Roll-Up, Company, and Department board DOM/texture counts identically.\n",
+      "ticket_file": "kanban/tickets/VO-028-in-world-diegetic-wall-kanban-boards-roll-up-company-department.md"
+    },
+    {
+      "id": "VO-029",
+      "title": "[VO-029] GTA 5-Style Sit-Down FPV Workstation Mode & Embedded Monaco/Preview",
+      "milestone_id": "M5",
+      "labels": [
+        "virtual-office-v1",
+        "priority:P0",
+        "class:Architectural",
+        "status:backlog",
+        "kairon:net_new",
+        "dept:spatial-shell-fpv-ui"
+      ],
+      "depends_on": [
+        "VO-024",
+        "VO-027"
+      ],
+      "blocks": [
+        "VO-030",
+        "VO-031"
+      ],
+      "body": "---\nid: \"VO-029\"\ntitle: \"GTA 5-Style Sit-Down FPV Workstation Mode & Embedded Monaco/Preview\"\nmilestone: \"M5\"\ndepartment: \"Spatial Shell & FPV UI\"\nstatus: \"Backlog\"\npriority: \"P0\"\nfast_lane_class: \"Architectural\"\nowner_role: \"Frontend Lead\"\nagy_model: \"gemini-4-neon-high\"\nestimate_pts: 8\nkairon_action: \"net_new\"\nkairon_paths: []\ndepends_on: [\"VO-024\", \"VO-027\"]\nblocks: [\"VO-030\", \"VO-031\"]\n---\n\n# VO-029: GTA 5-Style Sit-Down FPV Workstation Mode & Embedded Monaco/Preview\n\n**Milestone:** `M5` \u2014 PC-First Spatial Shell & GTA-Style FPV Workstations  \n**Department:** Spatial Shell & FPV UI  \n**Owner Role:** Frontend Lead | **Model:** `gemini-4-neon-high` | **Estimate:** 8 pts  \n**Status:** `Backlog` | **Priority:** `P0` | **Fast-Lane:** `Architectural`  \n**Kairon Basis:** `net_new`\n\n## Summary\n\nImplement the signature GTA 5-style workstation transition: approaching any desk prompts `Press E to View Work`, smoothly tweens the camera into the seated screen (using the animation as the loading mask with zero spinners), and loads straight into the agent's staged diff, test log, spec, image, or live app preview.\n\n## Technical Spec\n\nCreate `web/src/fpv/WorkstationFPV.tsx` + `src/fpv/ProximityPrompt.tsx`. Trigger `GET /api/seats/:id/screen` at start of the ~450ms sit-down camera tween so content is ready as the screen fills the viewport. Render surface adapters: Monaco Diff/Code Editor (bundled locally, auto-scrolled to `anchor_line`), live NDJSON `step_update` terminal pane, Markdown spec renderer, image/render viewer, and sandboxed preview iframe (`sandbox=\"allow-scripts allow-same-origin\"`). Pressing `Esc` stands up and saves scroll/tab state back to `/api/seats/:id/screen`.\n\n## Kairon Reference Paths\n\n- *(net new \u2014 no upstream Kairon file modified)*\n\n## Vision Doc Traceability\n\n- Dec 20 (Walk to desk, view work on virtual screen)\n- Dec 21 #5 (GTA-style sit-down FPV computer-use mode; no spinner)\n\n## Dependencies\n\n- **Depends on:** `VO-024`, `VO-027`\n- **Blocks:** `VO-030`, `VO-031`\n\n## Acceptance Criteria\n\n- [ ] Walking within interaction radius shows `Press E to View Work` with seat role and focal question preview.\n- [ ] Sit-down tween fills viewport smoothly with zero loading spinner flash when screen data resolves within tween duration.\n- [ ] Staged diff opens automatically scrolled to the exact `anchor_line` flagged by the agent.\n- [ ] Standing up (`Esc`) restores camera position and preserves the screen's scroll/tab state on next sit-down.\n\n## QA Handoff Verification\n\nRun Playwright E2E test triggering `E` at a seeded desk, verifying Monaco diff mounts at target hunk line, and checking `Esc` returns cleanly to 3D navigation.\n",
+      "ticket_file": "kanban/tickets/VO-029-gta-5-style-sit-down-fpv-workstation-mode-embedded-monaco-previe.md"
+    },
+    {
+      "id": "VO-030",
+      "title": "[VO-030] Live Takeover HUD & Zero-Friction 'Watch / Narrate / Step Away' Switcher",
+      "milestone_id": "M5",
+      "labels": [
+        "virtual-office-v1",
+        "priority:P0",
+        "class:Standard",
+        "status:backlog",
+        "kairon:net_new",
+        "dept:spatial-shell-fpv-ui"
+      ],
+      "depends_on": [
+        "VO-025",
+        "VO-029"
+      ],
+      "blocks": [
+        "VO-032"
+      ],
+      "body": "---\nid: \"VO-030\"\ntitle: \"Live Takeover HUD & Zero-Friction 'Watch / Narrate / Step Away' Switcher\"\nmilestone: \"M5\"\ndepartment: \"Spatial Shell & FPV UI\"\nstatus: \"Backlog\"\npriority: \"P0\"\nfast_lane_class: \"Standard\"\nowner_role: \"Frontend Lead\"\nagy_model: \"gemini-4-neon-medium\"\nestimate_pts: 5\nkairon_action: \"net_new\"\nkairon_paths: []\ndepends_on: [\"VO-025\", \"VO-029\"]\nblocks: [\"VO-032\"]\n---\n\n# VO-030: Live Takeover HUD & Zero-Friction 'Watch / Narrate / Step Away' Switcher\n\n**Milestone:** `M5` \u2014 PC-First Spatial Shell & GTA-Style FPV Workstations  \n**Department:** Spatial Shell & FPV UI  \n**Owner Role:** Frontend Lead | **Model:** `gemini-4-neon-medium` | **Estimate:** 5 pts  \n**Status:** `Backlog` | **Priority:** `P0` | **Fast-Lane:** `Standard`  \n**Kairon Basis:** `net_new`\n\n## Summary\n\nWire the explicit `Let Me Drive` control takeover inside FPV workstation mode with an instant click-or-voice behavior prompt (`Watch quietly`, `Narrate`, `Step away`), remembered per-agent defaults, mid-session switching without standing up, and a clean `Hand Back` diff review confirmation.\n\n## Technical Spec\n\nCreate `web/src/fpv/TakeoverHUD.tsx` connected to `VO-025` endpoints. Pressing `F` or clicking `Let Me Drive` opens an inline zero-friction bar pre-highlighting the agent's last chosen mode (also wired to optional Web Speech keyword commands for voice selection). Enables write mode inside Monaco once `/takeover` confirms turn pause. In `narrate` mode, display a non-blocking side chip showing agent cursor/line notes. Clicking `Hand Back` shows the captured CEO diff summary before resuming the agent.\n\n## Kairon Reference Paths\n\n- *(net new \u2014 no upstream Kairon file modified)*\n\n## Vision Doc Traceability\n\n- Dec 21 #6 (Explicit view -> control handoff; diff feedback)\n- Dec 21 #7 (Decided in the moment: watch quietly / narrate / step away; click or voice; switchable mid-session)\n\n## Dependencies\n\n- **Depends on:** `VO-025`, `VO-029`\n- **Blocks:** `VO-032`\n\n## Acceptance Criteria\n\n- [ ] Monaco remains strictly read-only in `view` mode and unlocks only after `/takeover` confirms `ceo_driving`.\n- [ ] Mode selector remembers the last choice per seat and supports switching mid-session without exiting FPV.\n- [ ] Optional voice trigger recognizes `watch`, `narrate`/`talk`, and `step away` cleanly with click fallback.\n- [ ] `Hand Back` displays the attributed diff sent to the agent and returns the workstation to `view` mode.\n\n## QA Handoff Verification\n\nRun Playwright test performing `view -> Let Me Drive (narrate) -> edit buffer -> switch to watch_quietly -> Hand Back` verifying daemon receives attributed diff.\n",
+      "ticket_file": "kanban/tickets/VO-030-live-takeover-hud-zero-friction-watch-narrate-step-away-switcher.md"
+    },
+    {
+      "id": "VO-031",
+      "title": "[VO-031] CEO Office Command Suite, Open-Door Signal & Audit/Succession Desk",
+      "milestone_id": "M5",
+      "labels": [
+        "virtual-office-v1",
+        "priority:P1",
+        "class:Standard",
+        "status:backlog",
+        "kairon:net_new",
+        "dept:spatial-shell-fpv-ui"
+      ],
+      "depends_on": [
+        "VO-017",
+        "VO-022",
+        "VO-028",
+        "VO-029"
+      ],
+      "blocks": [
+        "VO-032"
+      ],
+      "body": "---\nid: \"VO-031\"\ntitle: \"CEO Office Command Suite, Open-Door Signal & Audit/Succession Desk\"\nmilestone: \"M5\"\ndepartment: \"Spatial Shell & FPV UI\"\nstatus: \"Backlog\"\npriority: \"P1\"\nfast_lane_class: \"Standard\"\nowner_role: \"Frontend Lead\"\nagy_model: \"gemini-4-hydrogen-high\"\nestimate_pts: 5\nkairon_action: \"net_new\"\nkairon_paths: []\ndepends_on: [\"VO-017\", \"VO-022\", \"VO-028\", \"VO-029\"]\nblocks: [\"VO-032\"]\n---\n\n# VO-031: CEO Office Command Suite, Open-Door Signal & Audit/Succession Desk\n\n**Milestone:** `M5` \u2014 PC-First Spatial Shell & GTA-Style FPV Workstations  \n**Department:** Spatial Shell & FPV UI  \n**Owner Role:** Frontend Lead | **Model:** `gemini-4-hydrogen-high` | **Estimate:** 5 pts  \n**Status:** `Backlog` | **Priority:** `P1` | **Fast-Lane:** `Standard`  \n**Kairon Basis:** `net_new`\n\n## Summary\n\nBuild Jeff's CEO Office desk console and literal interactive door: toggle Open/Closed door to control walk-up knocks, triage the one-line Knock Queue (including post-deeming invalid emergencies), trigger on-demand exception standups, and decide on two-person audit reports + seat succession.\n\n## Technical Spec\n\nCreate `web/src/ceo/CEOConsole.tsx` mounted on Jeff's CEO workstation FPV screen plus the physical clickable door mesh (`DoorToggle.tsx`). Panels: (1) **Knock Queue** showing category badge, remaining agent knock budget/debt, and `Wave In` / `Bounce to Boss` / `Mark Emergency Invalid (2x debt)` buttons; (2) **Standup Briefing** triggering `POST /api/standup`; (3) **Audit Firm Reports** displaying Blind Fresh-Eyes vs Returning Auditor convergence, surviving **Dissent**, shadow-trial cost-per-passed-ticket comparison table, and `Keep` / `Coach` / `Replace` actions launching **Succession Modal** (`Inherit` / `Archive` / `Selective` drawer picker).\n\n## Kairon Reference Paths\n\n- *(net new \u2014 no upstream Kairon file modified)*\n\n## Vision Doc Traceability\n\n- Dec 21 #2 (Succession UI)\n- Dec 21 #3 & #4 (Outside audit report & dissent display)\n- Dec 21 #8 (CEO open/closed door signal)\n- Dec 21 #9 (Knock queue actions)\n- Dec 21 #12 (On-demand standup)\n\n## Dependencies\n\n- **Depends on:** `VO-017`, `VO-022`, `VO-028`, `VO-029`\n- **Blocks:** `VO-032`\n\n## Acceptance Criteria\n\n- [ ] Toggling the physical CEO door updates `/api/ceo/door` and visibly changes doorway signage + lighting.\n- [ ] `Mark Emergency Invalid` triggers 2x debt update immediately visible on that agent's knock meter.\n- [ ] Audit report renders unresolved dissent explicitly side-by-side (never hidden inside one summary).\n- [ ] Succession modal lets Jeff pick `Inherit`, `Archive`, or specific `Selective` drawers before executing replacement.\n\n## QA Handoff Verification\n\nRun Playwright test toggling door, triaging a seeded knock, inspecting a two-person audit report with dissent, and executing a selective succession against a test seat.\n",
+      "ticket_file": "kanban/tickets/VO-031-ceo-office-command-suite-open-door-signal-audit-succession-desk.md"
+    },
+    {
+      "id": "VO-032",
+      "title": "[VO-032] End-to-End v1 Job Lifecycle Proof (Boss -> Tiered Lead -> FPV -> QA Pass)",
+      "milestone_id": "M6",
+      "labels": [
+        "virtual-office-v1",
+        "priority:P0",
+        "class:Architectural",
+        "status:backlog",
+        "kairon:net_new",
+        "dept:qa-launch-gate"
+      ],
+      "depends_on": [
+        "VO-014",
+        "VO-016",
+        "VO-030",
+        "VO-031"
+      ],
+      "blocks": [
+        "VO-033",
+        "VO-034"
+      ],
+      "body": "---\nid: \"VO-032\"\ntitle: \"End-to-End v1 Job Lifecycle Proof (Boss -> Tiered Lead -> FPV -> QA Pass)\"\nmilestone: \"M6\"\ndepartment: \"QA & Launch Gate\"\nstatus: \"Backlog\"\npriority: \"P0\"\nfast_lane_class: \"Architectural\"\nowner_role: \"QA Verifier\"\nagy_model: \"gemini-4-neon-high\"\nestimate_pts: 5\nkairon_action: \"net_new\"\nkairon_paths: []\ndepends_on: [\"VO-014\", \"VO-016\", \"VO-030\", \"VO-031\"]\nblocks: [\"VO-033\", \"VO-034\"]\n---\n\n# VO-032: End-to-End v1 Job Lifecycle Proof (Boss -> Tiered Lead -> FPV -> QA Pass)\n\n**Milestone:** `M6` \u2014 Lifecycle Proof, Red-Team & v1 Launch  \n**Department:** QA & Launch Gate  \n**Owner Role:** QA Verifier | **Model:** `gemini-4-neon-high` | **Estimate:** 5 pts  \n**Status:** `Backlog` | **Priority:** `P0` | **Fast-Lane:** `Architectural`  \n**Kairon Basis:** `net_new`\n\n## Summary\n\nBuild and pass the deterministic end-to-end integration test proving the complete Virtual Office v1 job lifecycle from Jeff's CEO task through tiered delegation, live wall boards, GTA FPV takeover, hand-back diff attribution, clean-worktree QA pass, blocked Boss override, and deterministic merge.\n\n## Technical Spec\n\nCreate `tests/e2e/v1_lifecycle_test.go` + Playwright spec `web/tests/e2e/lifecycle.spec.ts` driving the real `kairon office serve` binary against a temporary Git repo and deterministic mock `agy` harness (plus an optional `--live-agy` flag for manual smoke run on real subscription quota). Assert every SQLite event transition: `ticket.created -> boss.routed -> delegation.down_tier -> screen.staged -> knock.queued -> takeover.started -> takeover.handback_diff -> handoff.submitted -> qa.failed -> boss.override_blocked -> qa.passed -> merge.completed`.\n\n## Kairon Reference Paths\n\n- *(net new \u2014 no upstream Kairon file modified)*\n\n## Vision Doc Traceability\n\n- Open questions: First build slice (prove job lifecycle end to end)\n- Dec 20 & Dec 21 full workflow\n\n## Dependencies\n\n- **Depends on:** `VO-014`, `VO-016`, `VO-030`, `VO-031`\n- **Blocks:** `VO-033`, `VO-034`\n\n## Acceptance Criteria\n\n- [ ] Automated E2E suite runs headless in CI/local shell with zero external network flakiness and finishes in <90s.\n- [ ] Proves Boss cannot override `qa.failed` while CEO override path works when explicitly invoked.\n- [ ] Verifies all three wall boards match final `DONE` state after deterministic merge to `main`.\n- [ ] Optional `--live-agy` mode documents and passes a minimal 1-ticket smoke test against real `agy` credentials.\n\n## QA Handoff Verification\n\nRun `go test -tags=e2e -v ./tests/e2e -run TestV1Lifecycle` and `npx playwright test` in `web/` attaching full event-log trace output.\n",
+      "ticket_file": "kanban/tickets/VO-032-end-to-end-v1-job-lifecycle-proof-boss-tiered-lead-fpv-qa-pass.md"
+    },
+    {
+      "id": "VO-033",
+      "title": "[VO-033] Governance, Territory & Knock-Budget Red-Team Suite",
+      "milestone_id": "M6",
+      "labels": [
+        "virtual-office-v1",
+        "priority:P0",
+        "class:Architectural",
+        "status:backlog",
+        "kairon:extend",
+        "dept:qa-launch-gate"
+      ],
+      "depends_on": [
+        "VO-010",
+        "VO-017",
+        "VO-022",
+        "VO-032"
+      ],
+      "blocks": [
+        "VO-034"
+      ],
+      "body": "---\nid: \"VO-033\"\ntitle: \"Governance, Territory & Knock-Budget Red-Team Suite\"\nmilestone: \"M6\"\ndepartment: \"QA & Launch Gate\"\nstatus: \"Backlog\"\npriority: \"P0\"\nfast_lane_class: \"Architectural\"\nowner_role: \"QA Verifier\"\nagy_model: \"gemini-4-carbon-high\"\nestimate_pts: 5\nkairon_action: \"extend\"\nkairon_paths: [\"internal/boundary\", \"internal/provenance\"]\ndepends_on: [\"VO-010\", \"VO-017\", \"VO-022\", \"VO-032\"]\nblocks: [\"VO-034\"]\n---\n\n# VO-033: Governance, Territory & Knock-Budget Red-Team Suite\n\n**Milestone:** `M6` \u2014 Lifecycle Proof, Red-Team & v1 Launch  \n**Department:** QA & Launch Gate  \n**Owner Role:** QA Verifier | **Model:** `gemini-4-carbon-high` | **Estimate:** 5 pts  \n**Status:** `Backlog` | **Priority:** `P0` | **Fast-Lane:** `Architectural`  \n**Kairon Basis:** `extend`\n\n## Summary\n\nExecute an adversarial containment and governance suite proving that no prompt-drifted or compromised agent can tamper with untrusted issue provenance, cross desk/department boundaries, retain contractor access post-close, spam the CEO past knock budget, or break blind audit ordering.\n\n## Technical Spec\n\nCreate `tests/e2e/governance_redteam_test.go` running scripted attack vectors: (1) tampered issue body failing `internal/provenance` hash; (2) Boss/QA/Architect writing production `src/`; (3) symlink escape across `.office/desks/`; (4) Architect branch smuggling `.office/prototypes/` past Handoff Tray; (5) contractor reusing revoked grant token post-close; (6) knock spam past 0 triggering auto-bounce + `boss_have_a_word`, 2x invalid emergency debt persistence, and `safety_ethics` debt bypass; (7) verifying `fresh_eyes` auditor receives zero prior audit rows.\n\n## Kairon Reference Paths\n\n- `internal/boundary`\n- `internal/provenance`\n\n## Vision Doc Traceability\n\n- Dec 21 #1, #4, #9, #10, #16, #17 (hard containment & auditability)\n\n## Dependencies\n\n- **Depends on:** `VO-010`, `VO-017`, `VO-022`, `VO-032`\n- **Blocks:** `VO-034`\n\n## Acceptance Criteria\n\n- [ ] All 7 adversarial attack categories are deterministically blocked with typed errors and audited event rows.\n- [ ] Zero production files, peer desks, or base branches are mutated during any failed attack attempt.\n- [ ] `safety_ethics` knock reaches CEO queue even at severe negative knock debt (`-5`).\n- [ ] Test suite executes deterministically via `go test -tags=e2e ./tests/e2e -run TestRedTeam`.\n\n## QA Handoff Verification\n\nRun `go test -tags=e2e -race -v ./tests/e2e -run TestRedTeam` and verify 7/7 attack vectors report `BLOCKED_AS_EXPECTED`.\n",
+      "ticket_file": "kanban/tickets/VO-033-governance-territory-knock-budget-red-team-suite.md"
+    },
+    {
+      "id": "VO-034",
+      "title": "[VO-034] Single-Command kairon office up Launcher, Cold-Restart Proof & v1 Runbook",
+      "milestone_id": "M6",
+      "labels": [
+        "virtual-office-v1",
+        "priority:P1",
+        "class:Standard",
+        "status:backlog",
+        "kairon:net_new",
+        "dept:qa-launch-gate"
+      ],
+      "depends_on": [
+        "VO-032",
+        "VO-033"
+      ],
+      "blocks": [],
+      "body": "---\nid: \"VO-034\"\ntitle: \"Single-Command kairon office up Launcher, Cold-Restart Proof & v1 Runbook\"\nmilestone: \"M6\"\ndepartment: \"QA & Launch Gate\"\nstatus: \"Backlog\"\npriority: \"P1\"\nfast_lane_class: \"Standard\"\nowner_role: \"Boss\"\nagy_model: \"gemini-4-hydrogen-medium\"\nestimate_pts: 3\nkairon_action: \"net_new\"\nkairon_paths: []\ndepends_on: [\"VO-032\", \"VO-033\"]\nblocks: []\n---\n\n# VO-034: Single-Command kairon office up Launcher, Cold-Restart Proof & v1 Runbook\n\n**Milestone:** `M6` \u2014 Lifecycle Proof, Red-Team & v1 Launch  \n**Department:** QA & Launch Gate  \n**Owner Role:** Boss | **Model:** `gemini-4-hydrogen-medium` | **Estimate:** 3 pts  \n**Status:** `Backlog` | **Priority:** `P1` | **Fast-Lane:** `Standard`  \n**Kairon Basis:** `net_new`\n\n## Summary\n\nShip a single-command `kairon office up` launcher that validates local `agy` prerequisites, runs SQLite migrations, serves the built `web/` bundle alongside the daemon, proves zero-loss cold-restart away staging, and documents daily operation in `docs/V1-RUNBOOK.md`.\n\n## Technical Spec\n\nAdd `up` subcommand in `cmd/kairon/cmd/office.go` performing preflight checks (`agy --version`, `agy models` slug verification against charters, cached auth status, `git` + `gh` presence, SQLite schema migration), serving embedded/built `web/dist/` on `http://127.0.0.1:4173`, and printing a startup summary without opening broken links. Add cold-restart test (`SIGKILL` daemon mid-state, restart, confirm identical staged snapshot & zero lost events). Write `docs/V1-RUNBOOK.md` covering daily startup, quota hygiene, succession, audits, and v2 personal-space/Quest handoff.\n\n## Kairon Reference Paths\n\n- *(net new \u2014 no upstream Kairon file modified)*\n\n## Vision Doc Traceability\n\n- Presence: while Jeff is away (cold-restart staging)\n- Scope: personal now, product-shaped later\n\n## Dependencies\n\n- **Depends on:** `VO-032`, `VO-033`\n- **Blocks:** None\n\n## Acceptance Criteria\n\n- [ ] `kairon office up --check` validates every charter model slug against `agy models` and exits non-zero with actionable remediation when auth/binary is missing.\n- [ ] `kairon office up` serves both API/WS and built `web/dist/` from one local process.\n- [ ] `SIGKILL` + restart recovers identical board projections, desk states, knock ledgers, and standup delta with zero lost events.\n- [ ] `docs/V1-RUNBOOK.md` covers startup, backup/restore of `.office/`, audit cadence, and how to build Virtual Office v1.1 inside v1.\n\n## QA Handoff Verification\n\nRun `kairon office up --check`, execute cold-restart test `go test -tags=e2e ./tests/e2e -run TestColdRestartStaging`, and verify `docs/V1-RUNBOOK.md` passes link/command checks.\n",
+      "ticket_file": "kanban/tickets/VO-034-single-command-kairon-office-up-launcher-cold-restart-proof-v1-r.md"
+    }
+  ]
+}
