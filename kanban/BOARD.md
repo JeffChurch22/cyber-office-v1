@@ -50,7 +50,7 @@
 | [CO-003](tickets/CO-003-warm-multi-turn-stream-session-adapter-agy-input-format-stream-j.md) | Warm Multi-Turn Stream Session Adapter (agy --input-format stream-json) | `M0` | Platform & Harness | `P0` | `Architectural` | Backend Lead | `gemini-4-neon-high` | 5 | CO-002 |
 | [CO-004](tickets/CO-004-port-acp-interactive-client-from-kiro-cli-acp-to-agy-acp-interna.md) | Port ACP Interactive Client from kiro-cli acp to agy acp (internal/acp/client.go) | `M0` | Platform & Harness | `P0` | `Architectural` | Backend Lead | `gemini-4-neon-high` | 5 | CO-001 |
 | [CO-005](tickets/CO-005-migrate-worker-manager-unattended-intake-spawners-to-agy.md) | Migrate Worker Manager & Unattended Intake Spawners to agy | `M0` | Platform & Harness | `P0` | `Standard` | Backend Lead | `gemini-4-neon-medium` | 5 | CO-002, CO-003 |
-| [CO-006](tickets/CO-006-subscription-quota-monitor-gemini-4-shadow-pricing-table.md) | Subscription Quota Monitor & Gemini 4 Shadow-Pricing Table | `M0` | Platform & Harness | `P1` | `Standard` | Staff (Down-Tier) | `gemini-4-hydrogen-medium` | 3 | CO-002 |
+| [CO-006](tickets/CO-006-subscription-quota-monitor-dept-budgets-gemini-4-shadow-pricing.md) | Subscription Quota Monitor, Dept Budgets & Gemini 4 Shadow Pricing | `M0` | Platform & Harness | `P1` | `Standard` | Staff (Down-Tier) | `gemini-4-hydrogen-medium` | 3 | CO-002 |
 | [CO-007](tickets/CO-007-sqlite-office-state-store-append-only-event-log-internal-store.md) | SQLite Office State Store & Append-Only Event Log (internal/store/) | `M1` | Governance & State | `P0` | `Architectural` | Architect | `gemini-4-carbon-high` | 5 | CO-001 |
 | [CO-008](tickets/CO-008-three-way-territory-guard-personal-project-handoff-tray.md) | Three-Way Territory Guard (Personal / Project / Handoff Tray) | `M1` | Governance & State | `P0` | `Architectural` | Backend Lead | `gemini-4-neon-high` | 5 | CO-005, CO-007 |
 | [CO-009](tickets/CO-009-git-worktree-handoff-tray-deterministic-qa-gated-merge-service.md) | Git Worktree Handoff Tray & Deterministic QA-Gated Merge Service | `M1` | Governance & State | `P0` | `Standard` | Backend Lead | `gemini-4-neon-medium` | 5 | CO-008 |
@@ -93,7 +93,7 @@ Kairon fork baseline, `agy` headless/stream/ACP adapters, permission scoping, an
 | [CO-003](tickets/CO-003-warm-multi-turn-stream-session-adapter-agy-input-format-stream-j.md) | Warm Multi-Turn Stream Session Adapter (agy --input-format stream-json) | `Backlog` | `P0` | 5 | `gemini-4-neon-high` |
 | [CO-004](tickets/CO-004-port-acp-interactive-client-from-kiro-cli-acp-to-agy-acp-interna.md) | Port ACP Interactive Client from kiro-cli acp to agy acp (internal/acp/client.go) | `Backlog` | `P0` | 5 | `gemini-4-neon-high` |
 | [CO-005](tickets/CO-005-migrate-worker-manager-unattended-intake-spawners-to-agy.md) | Migrate Worker Manager & Unattended Intake Spawners to agy | `Backlog` | `P0` | 5 | `gemini-4-neon-medium` |
-| [CO-006](tickets/CO-006-subscription-quota-monitor-gemini-4-shadow-pricing-table.md) | Subscription Quota Monitor & Gemini 4 Shadow-Pricing Table | `Backlog` | `P1` | 3 | `gemini-4-hydrogen-medium` |
+| [CO-006](tickets/CO-006-subscription-quota-monitor-dept-budgets-gemini-4-shadow-pricing.md) | Subscription Quota Monitor, Dept Budgets & Gemini 4 Shadow Pricing | `Backlog` | `P1` | 3 | `gemini-4-hydrogen-medium` |
 
 ### Governance & State (Lead: Backend Lead)
 

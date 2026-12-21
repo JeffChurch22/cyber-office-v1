@@ -2,7 +2,7 @@
   "project": {
     "name": "Cyber Office Spatial OS v1",
     "version": "1.0.0-plan",
-    "source_vision_doc": "Cyber Life / VIRTUAL-OFFICE-SPATIAL-OS-VISION.md (Dec 19–21, 2026)",
+    "source_vision_doc": "Cyber Life / VIRTUAL-OFFICE-SPATIAL-OS-VISION.md (Dec 19\u201321, 2026)",
     "basis_repo": "https://github.com/jbrinkman/kairon (formerly jbrinkman/kiro-krew)",
     "basis_license": "MIT",
     "runtime_target": "Existing Antigravity plan quota via unmodified `agy` CLI (headless + `agy acp`) on local PC",
@@ -10,11 +10,11 @@
     "created_at": "2026-12-21"
   },
   "v2_non_goals": [
-    "Personal Lounge / personal-life space (calendar, shows, web browsing, food-ordering service agents) — explicitly v2 per Dec 21 #13.",
-    "Game Room (board games, multiplayer chess with brother, game engine hosting) — explicitly excluded from first build per Dec 20.",
-    "Native Meta Quest VR build — v1 ships PC-first on WebXR-ready React Three Fiber so scenes reuse directly in v2.",
-    "Bespoke character personalities, avatars, and voice acting — explicitly deferred until role charters and containment are audited per Dec 21 #14.",
-    "Multi-tenant cloud SaaS or pooling personal Antigravity plan quotas across multiple humans — forbidden by Antigravity ToS; solo local use in v1."
+    "Personal Lounge / personal-life space (calendar, shows, web browsing, food-ordering service agents) \u2014 explicitly v2 per Dec 21 #13.",
+    "Game Room (board games, multiplayer chess with brother, game engine hosting) \u2014 explicitly excluded from first build per Dec 20.",
+    "Native Meta Quest VR build \u2014 v1 ships PC-first on WebXR-ready React Three Fiber so scenes reuse directly in v2.",
+    "Bespoke character personalities, avatars, and voice acting \u2014 explicitly deferred until role charters and containment are audited per Dec 21 #14.",
+    "Multi-tenant cloud SaaS or pooling personal Antigravity plan quotas across multiple humans \u2014 forbidden by Antigravity ToS; solo local use in v1."
   ],
   "milestones": [
     {
@@ -190,7 +190,12 @@
       ],
       "qa_verification": "Run `go test ./... && go build -o /tmp/kairon-bin ./cmd/kairon && /tmp/kairon-bin --version` inside the clean verification worktree and attach exit status 0 log.",
       "depends_on": [],
-      "blocks": ["CO-002", "CO-004", "CO-007", "CO-026"]
+      "blocks": [
+        "CO-002",
+        "CO-004",
+        "CO-007",
+        "CO-026"
+      ]
     },
     {
       "id": "CO-002",
@@ -212,7 +217,7 @@
       },
       "vision_refs": [
         "Ground-up designed agents, Google tooling",
-        "Dec 21 #19 (Tiered delegation — exact model control)"
+        "Dec 21 #19 (Tiered delegation \u2014 exact model control)"
       ],
       "summary": "Add an unmodified Antigravity CLI (`agy`) headless inference backend alongside the stub backend so Kairon can execute on existing Antigravity plan quota with exact model IDs and reasoning effort levels. Replace token-length heuristics with exact token usage reported by `agy --output-format json`.",
       "technical_spec": "Register `NameAgyCLI = \"agy\"` in `internal/inference/inference.go`. Implement `agycli.go` supporting `Available()` (`exec.LookPath(\"agy\")`), `StartupProbe()` (`agy --version`), and `Invoke(ctx, Request)` executing `agy -p <prompt> --output-format json` with optional `--model`, `--effort`, `--agent`, `--json-schema`, and `--conversation`. Extend `Usage` to capture `ThinkingTokens` and `CacheReadTokens` with `Source: UsageReported`. Reuse `setProcessGroup(cmd)` and `WaitDelay` descendant cleanup from `kirocli.go`, map non-SUCCESS `status` fields to typed errors, and fail loudly on unknown model slugs.",
@@ -223,8 +228,14 @@
         "Invalid `--model` responses return non-nil errors containing the CLI's error string rather than silently falling back."
       ],
       "qa_verification": "Run `go test -race ./internal/inference/...` covering mock `agy` success, `--json-schema`, invalid model error, and timeout descendant cleanup.",
-      "depends_on": ["CO-001"],
-      "blocks": ["CO-003", "CO-005", "CO-006"]
+      "depends_on": [
+        "CO-001"
+      ],
+      "blocks": [
+        "CO-003",
+        "CO-005",
+        "CO-006"
+      ]
     },
     {
       "id": "CO-003",
@@ -257,8 +268,13 @@
         "Live `step_update` events broadcast to registered observer channels without blocking stdout draining."
       ],
       "qa_verification": "Run `go test -race ./internal/session/... ./internal/inference/...` verifying warm multi-turn streaming, cumulative counter delta math, and graceful EOF shutdown.",
-      "depends_on": ["CO-002"],
-      "blocks": ["CO-005", "CO-020"]
+      "depends_on": [
+        "CO-002"
+      ],
+      "blocks": [
+        "CO-005",
+        "CO-020"
+      ]
     },
     {
       "id": "CO-004",
@@ -291,8 +307,13 @@
         "Existing ACP streaming update tests pass against `agy acp` framing."
       ],
       "qa_verification": "Run `go test -race ./internal/acp/...` covering fake ACP server handshake, bounded `ReadTextFile`/`WriteTextFile` traversal rejection, and permission denial default.",
-      "depends_on": ["CO-001"],
-      "blocks": ["CO-023", "CO-025"]
+      "depends_on": [
+        "CO-001"
+      ],
+      "blocks": [
+        "CO-023",
+        "CO-025"
+      ]
     },
     {
       "id": "CO-005",
@@ -325,12 +346,18 @@
         "Structured `step_update` events are captured alongside plain logs in `OutputCapture`."
       ],
       "qa_verification": "Run `go test -race ./internal/agent/... ./internal/planner/... ./internal/boundary/...` and `rg 'kiro-cli' internal/agent internal/planner` confirming zero runtime invocations remain.",
-      "depends_on": ["CO-002", "CO-003"],
-      "blocks": ["CO-008", "CO-012"]
+      "depends_on": [
+        "CO-002",
+        "CO-003"
+      ],
+      "blocks": [
+        "CO-008",
+        "CO-012"
+      ]
     },
     {
       "id": "CO-006",
-      "title": "Subscription Quota Monitor & Gemini 4 Shadow-Pricing Table",
+      "title": "Subscription Quota Monitor, Dept Budgets & Gemini 4 Shadow Pricing",
       "milestone": "M0",
       "department": "Platform & Harness",
       "status": "Backlog",
@@ -349,17 +376,23 @@
         "Dec 21 #3 (Cost per ticket comparison)",
         "Dec 21 #18 & #19 (Cost per QA-passed ticket metric)"
       ],
-      "summary": "Extend Kairon's exact-ID pricing table with Dec 2026 Gemini 4 shadow rates (including cached input and thinking tokens) for objective auditor cost-per-passed-ticket comparisons, and add a live `agy` quota monitor that throttles concurrency before hitting 5-hour plan caps.",
-      "technical_spec": "Extend `Price` in `internal/inference/pricing.go` with `CachedInputUSDPerMTok` and `ThinkingCountsAsOutput` (default `true`). Ship default table entries for `gemini-4-carbon-*` ($4/$20, cached $0.20), `gemini-4-neon-*` ($3/$15, cached $0.15), `gemini-4-hydrogen-*` and `gemini-helium-*` ($1.50/$7.50, cached $0.075), `gemini-3.5-flash-lite` ($0.30/$2.50), and `gemini-2.5-flash-lite` ($0.10/$0.40). Add a quota poller running `agy -p /usage` on demand/interval to expose remaining 5-hour/weekly percentages and pause spawning non-urgent workers below a configurable reserve threshold.",
+      "summary": "Extend Kairon's exact-ID pricing table with Dec 2026 Gemini 4 shadow rates (including cached input and thinking tokens) for objective auditor cost-per-passed-ticket comparisons, and add a calibrated `agy usage --json` quota monitor with a 3-layer department budget ledger (office reserve floor, per-department slices, per-ticket caps), runway-vs-reset ETA, and soft down-tier/drain/park brakes.",
+      "technical_spec": "Extend `Price` in `internal/inference/pricing.go` with `CachedInputUSDPerMTok` and `ThinkingCountsAsOutput` (default `true`). Ship default table entries for `gemini-4-carbon-*` ($4/$20, cached $0.20), `gemini-4-neon-*` ($3/$15, cached $0.15), `gemini-4-hydrogen-*` and `gemini-helium-*` ($1.50/$7.50, cached $0.075), `gemini-3.5-flash-lite` ($0.30/$2.50), and `gemini-2.5-flash-lite` ($0.10/$0.40). Add a quota poller running `agy usage --json` (equivalent to `agy -p \"/usage\"`) on demand/interval to expose remaining 5-hour and weekly percentages plus reset timestamps. Calibrate weighted token burn (exact `agy` `usage` JSON multiplied by shadow rates) against observed `%` drops to compute live burn rate and time-to-empty vs. time-to-reset. Enforce a 3-layer budget ledger: (1) global reserve floor (default 15% of 5h / 10% of weekly), (2) configurable per-department `%` slices of the usable pool with a protected QA share (e.g., Backend 30%, Frontend 25%, QA 20%, Charters/Audit 15%, Boss 10%), and (3) per-ticket/seat shadow-cost caps. Apply graduated brakes per department slice: `70%` down-tier routine work (`Neon -> Hydrogen -> Helium`) and cut concurrency by 1; `90%` drain in-flight only; `100%` park new starts until reset or an approved cross-department budget-borrow knock. Keep autonomous AI credit overages off by default.",
       "acceptance_criteria": [
         "`PriceTable.Cost` accurately prices uncached input, 95%-discounted cached input, output, and thinking tokens; unknown models return `Known: false`.",
         "Table validation rejects negative, NaN, infinite, or blank model IDs.",
-        "Quota monitor parses sample `/usage` output and signals `SlotThrottle` when remaining 5-hour quota falls under the configured floor (default 15%).",
-        "Shadow USD cost logs per invocation even when running on flat-rate Antigravity subscription quota."
+        "Quota monitor parses sample `agy usage --json` output for 5-hour/weekly `%` and reset times, and calibrates weighted token burn into live runway ETA (empty-in vs. reset-in).",
+        "3-layer budget ledger enforces the global reserve floor (default 15% 5h / 10% weekly), per-department `%` slices with protected QA allocation, and per-ticket caps.",
+        "Graduated department brakes trigger down-tier at 70%, drain-only at 90%, and park-or-borrow-knock at 100%; autonomous AI credit overages default to disabled.",
+        "Shadow USD/unit cost logs per invocation, seat, ticket, and department even when running on flat-rate Antigravity subscription quota."
       ],
-      "qa_verification": "Run `go test -race ./internal/inference/...` verifying cached-token arithmetic, thinking-token billing, and `/usage` throttle thresholds.",
-      "depends_on": ["CO-002"],
-      "blocks": ["CO-021"]
+      "qa_verification": "Run `go test -race ./internal/inference/...` verifying cached-token arithmetic, thinking-token billing, `agy usage --json` parsing, burn-rate runway calibration, reserve-floor protection, and 70%/90%/100% department brake transitions.",
+      "depends_on": [
+        "CO-002"
+      ],
+      "blocks": [
+        "CO-021"
+      ]
     },
     {
       "id": "CO-007",
@@ -390,8 +423,16 @@
         "`EventsSince(seqOrTimestamp)` returns ordered diffs suitable for away-staging and WebSocket replay."
       ],
       "qa_verification": "Run `go test -race ./internal/store/...` including migration idempotency, transactional rollback checks, and concurrent writer stress test.",
-      "depends_on": ["CO-001"],
-      "blocks": ["CO-008", "CO-011", "CO-017", "CO-018", "CO-019"]
+      "depends_on": [
+        "CO-001"
+      ],
+      "blocks": [
+        "CO-008",
+        "CO-011",
+        "CO-017",
+        "CO-018",
+        "CO-019"
+      ]
     },
     {
       "id": "CO-008",
@@ -415,7 +456,7 @@
         "Dec 21 #1 (Three-way split: personal / project / handoff tray)"
       ],
       "summary": "Enforce deterministic filesystem territory boundaries in Go so permanent staff permanently own their personal desk notes, nobody (including Boss) can modify another agent's desk, project writes stay inside role-scoped worktrees, and QA pulls only from the write-once Handoff Tray.",
-      "technical_spec": "Create `internal/territory/guard.go` implementing `PathAuthorizer` (consumed by both ACP `ReadTextFile`/`WriteTextFile` and pre-tool hooks). Resolve canonical real paths (`filepath.EvalSymlinks` on existing parent) before checking globs. Zones: (1) `.office/desks/<seat>/` — RW by owner, RO by Boss/CEO/Auditor, NONE by peers; (2) `.worktrees/<ticket>/` — RW scoped to seat/department globs; (3) `.office/handoff/<ticket>/` — create/append manifest by submitting Lead/Contractor, RO by QA Verifier, never editable after submission.",
+      "technical_spec": "Create `internal/territory/guard.go` implementing `PathAuthorizer` (consumed by both ACP `ReadTextFile`/`WriteTextFile` and pre-tool hooks). Resolve canonical real paths (`filepath.EvalSymlinks` on existing parent) before checking globs. Zones: (1) `.office/desks/<seat>/` \u2014 RW by owner, RO by Boss/CEO/Auditor, NONE by peers; (2) `.worktrees/<ticket>/` \u2014 RW scoped to seat/department globs; (3) `.office/handoff/<ticket>/` \u2014 create/append manifest by submitting Lead/Contractor, RO by QA Verifier, never editable after submission.",
       "acceptance_criteria": [
         "Boss writing to `.office/desks/backend-lead/notes.md` returns a typed `ErrTerritoryDenied` error while reading succeeds.",
         "Symlink escape pointing from inside a worktree to `/etc/passwd` or a peer's desk is resolved and blocked.",
@@ -423,8 +464,16 @@
         "Modifying an already-submitted `.office/handoff/<ticket>/handoff.yaml` fails immutability check."
       ],
       "qa_verification": "Run `go test -race ./internal/territory/...` covering symlink traversal, cross-desk writes, Boss read-only desk check, and Handoff Tray immutability.",
-      "depends_on": ["CO-005", "CO-007"],
-      "blocks": ["CO-009", "CO-010", "CO-011", "CO-012"]
+      "depends_on": [
+        "CO-005",
+        "CO-007"
+      ],
+      "blocks": [
+        "CO-009",
+        "CO-010",
+        "CO-011",
+        "CO-012"
+      ]
     },
     {
       "id": "CO-009",
@@ -459,8 +508,14 @@
         "Orphaned crashed-PID worktrees are cleaned up safely while keeping `handoff.yaml` history."
       ],
       "qa_verification": "Run `go test -race ./internal/handoff/...` against a temporary local bare Git remote verifying stale-SHA rejection, QA `PASS` merge, and CEO override audit trail.",
-      "depends_on": ["CO-008"],
-      "blocks": ["CO-014", "CO-018", "CO-021"]
+      "depends_on": [
+        "CO-008"
+      ],
+      "blocks": [
+        "CO-014",
+        "CO-018",
+        "CO-021"
+      ]
     },
     {
       "id": "CO-010",
@@ -482,7 +537,7 @@
         "Dec 21 #1 (Per-ticket access revoked on close)",
         "Dec 21 #20 (Contractor / on-call specialist charter)"
       ],
-      "summary": "Implement the contractor engagement lifecycle so returning specialist characters (media, 3D, audio, niche) retain identity metadata but only receive a scoped hot-desk, worktree, and tool grant during an active approved ticket—and lose all access automatically when the ticket closes.",
+      "summary": "Implement the contractor engagement lifecycle so returning specialist characters (media, 3D, audio, niche) retain identity metadata but only receive a scoped hot-desk, worktree, and tool grant during an active approved ticket\u2014and lose all access automatically when the ticket closes.",
       "technical_spec": "Create `internal/territory/contractor.go` backed by `contractor_grants` in SQLite. `Engage(contractorID, ticketID, scopeGlobs, budgetCeilingUSD, approvedBy)` enforces Boss spending ceiling (escalating above-ceiling requests to CEO knock queue), provisions `.worktrees/contractor-<ticket>/`, and issues a scoped time/ticket-bound grant token checked by `PathAuthorizer`. `RevokeOnClose(ticketID)` expires the grant immediately, archives the workspace tarball into `.office/archives/tickets/<ticket>/`, removes the active worktree, and logs `contractor.access_revoked`.",
       "acceptance_criteria": [
         "Unengaged contractor cannot read or write any project file via `PathAuthorizer`.",
@@ -491,8 +546,12 @@
         "Re-engaging the same contractor on a second ticket creates a fresh grant without leaking prior ticket workspace files."
       ],
       "qa_verification": "Run `go test -race ./internal/territory/... -run TestContractor` verifying pre-engagement denial, ceiling enforcement, immediate revocation on close, and zero cross-ticket leak.",
-      "depends_on": ["CO-008"],
-      "blocks": ["CO-033"]
+      "depends_on": [
+        "CO-008"
+      ],
+      "blocks": [
+        "CO-033"
+      ]
     },
     {
       "id": "CO-011",
@@ -510,7 +569,7 @@
         "paths": []
       },
       "vision_refs": [
-        "Dec 21 #2 (Succession: replacing a permanent agent — Inherit / Archive / Selective)"
+        "Dec 21 #2 (Succession: replacing a permanent agent \u2014 Inherit / Archive / Selective)"
       ],
       "summary": "Implement the staged succession ceremony when Jeff replaces a permanent agent: choose per replacement whether the successor inherits the desk intact, starts clean with the predecessor boxed into retrievable storage plus a handover brief, or selectively inherits chosen drawers.",
       "technical_spec": "Create `internal/office/succession.go`. Require `decisionBy == \"ceo\"` (reject Boss/Auditor autonomous execution). Support modes: `inherit` (preserve `.office/desks/<seat>/` + `conversation_id`, optionally prepend handover note), `archive` (move desk + conversation metadata into `.office/archives/desks/<seat>-<timestamp>/`, create clean desk + `HANDOVER.md`, generate fresh `conversation_id`), and `selective` (copy explicitly selected subdirs like `references/` while archiving `scratch/` and `notes/`). Expose `GrantArchiveRead(seatID, archiveID, reason)` logging every read to `events`.",
@@ -521,8 +580,13 @@
         "Successor accessing an archived desk succeeds only after explicit logged permission grant."
       ],
       "qa_verification": "Run `go test -race ./internal/office/... -run TestSuccession` verifying all 3 modes, non-CEO refusal, and logged archive read-back.",
-      "depends_on": ["CO-007", "CO-008"],
-      "blocks": ["CO-022"]
+      "depends_on": [
+        "CO-007",
+        "CO-008"
+      ],
+      "blocks": [
+        "CO-022"
+      ]
     },
     {
       "id": "CO-012",
@@ -556,8 +620,17 @@
         "Personality/skin fields live in an optional separate overlay file so swapping personality never alters permissions."
       ],
       "qa_verification": "Run `go test -race ./internal/charter/...` verifying schema rejection on missing fields/typos, deterministic compilation output, and personality-overlay isolation.",
-      "depends_on": ["CO-005", "CO-008"],
-      "blocks": ["CO-013", "CO-014", "CO-015", "CO-016", "CO-022"]
+      "depends_on": [
+        "CO-005",
+        "CO-008"
+      ],
+      "blocks": [
+        "CO-013",
+        "CO-014",
+        "CO-015",
+        "CO-016",
+        "CO-022"
+      ]
     },
     {
       "id": "CO-013",
@@ -590,8 +663,13 @@
         "Helper unit tests pass using stub inference backend with deterministic routing fixtures."
       ],
       "qa_verification": "Run `go test -race ./internal/boss/... ./internal/charter/...` verifying forbidden-write enforcement and all 6 JSON-Schema helper contracts.",
-      "depends_on": ["CO-012"],
-      "blocks": ["CO-016", "CO-017"]
+      "depends_on": [
+        "CO-012"
+      ],
+      "blocks": [
+        "CO-016",
+        "CO-017"
+      ]
     },
     {
       "id": "CO-014",
@@ -613,7 +691,7 @@
         ]
       },
       "vision_refs": [
-        "Dec 21 #16 (QA Verifier charter — approved by Jeff; boss cannot overrule QA fail)"
+        "Dec 21 #16 (QA Verifier charter \u2014 approved by Jeff; boss cannot overrule QA fail)"
       ],
       "summary": "Port Kairon's `validator` and deterministic `internal/checks` into the `qa-verifier` charter with fresh-context clean-worktree execution, write access strictly limited to `tests/` and card verdicts, and a hard SQLite state invariant preventing Boss or Leads from overruling a QA `FAIL`.",
       "technical_spec": "Author `charters/qa-verifier/charter.yaml` + prompt + `internal/qa/verifier.go`. Pull target `head_sha` solely via `handoff.PrepareQAWorktree`. Allow writes only to `tests/**`, fixtures, and `.office/verdicts/`. Deny all `src/**` edits so QA never fixes what it finds. Run `internal/checks` YAML checks first (cheap deterministic gate) before launching LLM review, plus `flaky_vs_real` and `regression_risk` `gemini-helium-low` helpers. Enforce board transition guard: `QA_FAIL -> DONE` returns `ErrQAVetoImmutable` unless actor is `ceo` with non-empty logged reason.",
@@ -624,8 +702,15 @@
         "CEO override succeeds with mandatory reason and stamps a visible `CEO_OVERRIDE` badge on the card event log."
       ],
       "qa_verification": "Run `go test -race ./internal/qa/...` covering evidence-less PASS rejection, Boss override refusal, CEO override logging, and `src/` write denial.",
-      "depends_on": ["CO-009", "CO-012"],
-      "blocks": ["CO-016", "CO-021", "CO-032"]
+      "depends_on": [
+        "CO-009",
+        "CO-012"
+      ],
+      "blocks": [
+        "CO-016",
+        "CO-021",
+        "CO-032"
+      ]
     },
     {
       "id": "CO-015",
@@ -648,7 +733,7 @@
         ]
       },
       "vision_refs": [
-        "Dec 21 #17 (Architect / Spec charter — approved by Jeff)"
+        "Dec 21 #17 (Architect / Spec charter \u2014 approved by Jeff)"
       ],
       "summary": "Port Kairon's `architect` agent, structural guards, and `.kairon/specs/` workflow into a fenced `architect` charter that owns specs, contracts, and technical decision records without competing with Boss ticket assignment or touching production code.",
       "technical_spec": "Author `charters/architect/charter.yaml` + prompt. Allow writes only in `.kairon/specs/`, `docs/adr/`, personal desk (drafts & rejected alternatives), and `.office/prototypes/<ticket>/` (marked non-mergeable and rejected by `internal/handoff`). Add spec proportionality rule (`Trivial`: skipped; `Standard`: concise contract; `Architectural`: full ADR). Add 3 `gemini-helium-low` helpers: `tradeoff_comparer`, `spec_gap_checker`, and `contract_consistency_checker`. Spec edits after build start bump `spec_version` and post a card announcement event.",
@@ -659,7 +744,9 @@
         "All 3 decision helpers validate structured JSON outputs via `internal/guard/structural.go`."
       ],
       "qa_verification": "Run `go test -race ./internal/charter/... ./internal/guard/... ./internal/handoff/... -run 'Architect|Prototype|Spec'`.",
-      "depends_on": ["CO-012"],
+      "depends_on": [
+        "CO-012"
+      ],
       "blocks": []
     },
     {
@@ -681,7 +768,7 @@
         ]
       },
       "vision_refs": [
-        "Dec 21 #18 (Working Department Lead template — frontend/backend)",
+        "Dec 21 #18 (Working Department Lead template \u2014 frontend/backend)",
         "Dec 21 #19 (Tiered delegation as general office principle)",
         "Dec 21 #20 (Staff practitioner charter)"
       ],
@@ -694,8 +781,14 @@
         "Lead pre-review gate must stamp `pre_review_ok` before a Staff card enters the QA Handoff Tray."
       ],
       "qa_verification": "Run `go test -race ./internal/delegation/...` verifying up-tier escalation, depth-cap rejection, cross-department write denial, and mandatory lead pre-review.",
-      "depends_on": ["CO-012", "CO-013", "CO-014"],
-      "blocks": ["CO-032"]
+      "depends_on": [
+        "CO-012",
+        "CO-013",
+        "CO-014"
+      ],
+      "blocks": [
+        "CO-032"
+      ]
     },
     {
       "id": "CO-017",
@@ -725,8 +818,15 @@
         "Hitting bounce threshold automatically creates a `boss_have_a_word` conversation record routed to Boss."
       ],
       "qa_verification": "Run `go test -race ./internal/governance/... -run TestKnock` covering all 5 categories, 2x debt rollover, drip + earn-back math, safety bypass, and Boss-has-a-word trigger.",
-      "depends_on": ["CO-007", "CO-013"],
-      "blocks": ["CO-023", "CO-031", "CO-033"]
+      "depends_on": [
+        "CO-007",
+        "CO-013"
+      ],
+      "blocks": [
+        "CO-023",
+        "CO-031",
+        "CO-033"
+      ]
     },
     {
       "id": "CO-018",
@@ -746,8 +846,8 @@
       "vision_refs": [
         "Dec 21 #11 (Two commons boards + department boards; single underlying state; triggers & alerts)"
       ],
-      "summary": "Build pure projection queries deriving all three office Kanban views—Commons Summary Roll-Up, Whole Company Board, and Department-Only Boards—from the single SQLite state so boards can never disagree, while flagging stuck-card aging, agent triggers, and CEO alerts.",
-      "technical_spec": "Create `internal/board/projections.go`. Views: `SummaryRollup()` (counts by department, milestone, blocked/alerted, aging histogram), `CompanyBoard()` (all cards across columns with owner avatar/role + risk badges), `DepartmentBoard(dept)` (strict department slice). Auto-move cards as side effects of `handoff.submitted`, `qa.passed`, `qa.failed`, `merge.completed`, and `worktree.created` events—no separate agent bookkeeping tool needed. Emit `board.human_alert` for blocked/aging cards past SLA and `board.agent_trigger` for newly `Ready` cards.",
+      "summary": "Build pure projection queries deriving all three office Kanban views\u2014Commons Summary Roll-Up, Whole Company Board, and Department-Only Boards\u2014from the single SQLite state so boards can never disagree, while flagging stuck-card aging, agent triggers, and CEO alerts.",
+      "technical_spec": "Create `internal/board/projections.go`. Views: `SummaryRollup()` (counts by department, milestone, blocked/alerted, aging histogram), `CompanyBoard()` (all cards across columns with owner avatar/role + risk badges), `DepartmentBoard(dept)` (strict department slice). Auto-move cards as side effects of `handoff.submitted`, `qa.passed`, `qa.failed`, `merge.completed`, and `worktree.created` events\u2014no separate agent bookkeeping tool needed. Emit `board.human_alert` for blocked/aging cards past SLA and `board.agent_trigger` for newly `Ready` cards.",
       "acceptance_criteria": [
         "Card status change immediately reflects identically across Roll-Up, Company, and Department projections in the same query snapshot.",
         "Stuck-card aging escalates severity (`normal` -> `aging` -> `stale_alert`) based on elapsed time in column.",
@@ -755,8 +855,16 @@
         "Filters by milestone, role, fast-lane class, and alert status run in <10ms on 500 seeded cards."
       ],
       "qa_verification": "Run `go test -race ./internal/board/...` verifying zero divergence across all 3 projections, aging escalation, and automatic lifecycle transitions.",
-      "depends_on": ["CO-007", "CO-009"],
-      "blocks": ["CO-019", "CO-020", "CO-023", "CO-028"]
+      "depends_on": [
+        "CO-007",
+        "CO-009"
+      ],
+      "blocks": [
+        "CO-019",
+        "CO-020",
+        "CO-023",
+        "CO-028"
+      ]
     },
     {
       "id": "CO-019",
@@ -786,8 +894,13 @@
         "Updating `last_presence_at` advances the delta cursor cleanly for the next visit."
       ],
       "qa_verification": "Run `go test -race ./internal/office/... -run 'TestStaging|TestStandup'` with a nil inference backend asserting zero LLM calls for scene staging.",
-      "depends_on": ["CO-007", "CO-018"],
-      "blocks": ["CO-023"]
+      "depends_on": [
+        "CO-007",
+        "CO-018"
+      ],
+      "blocks": [
+        "CO-023"
+      ]
     },
     {
       "id": "CO-020",
@@ -817,7 +930,10 @@
         "Room releases all seats back to their desks immediately on adjourn."
       ],
       "qa_verification": "Run `go test -race ./internal/office/... -run TestMeeting` using mock streaming sessions.",
-      "depends_on": ["CO-003", "CO-018"],
+      "depends_on": [
+        "CO-003",
+        "CO-018"
+      ],
       "blocks": []
     },
     {
@@ -847,12 +963,18 @@
       "acceptance_criteria": [
         "Every completed ticket automatically freezes its replay snapshot with zero manual curation.",
         "Shadow trials run strictly in detached disposable worktrees and never mutate live branches or permanent desks.",
-        "Scorecard computes `cost_per_qa_passed_ticket = total_shadow_usd / passed_count` (handling zero passes as `∞/FAILED`).",
+        "Scorecard computes `cost_per_qa_passed_ticket = total_shadow_usd / passed_count` (handling zero passes as `\u221e/FAILED`).",
         "Supports `--dry-run` stub replay verifying identical check harness execution across 2+ candidate models."
       ],
       "qa_verification": "Run `go test -race ./internal/eval/... -run TestShadow` against a stub multi-model fixture comparing 2 candidates.",
-      "depends_on": ["CO-006", "CO-009", "CO-014"],
-      "blocks": ["CO-022"]
+      "depends_on": [
+        "CO-006",
+        "CO-009",
+        "CO-014"
+      ],
+      "blocks": [
+        "CO-022"
+      ]
     },
     {
       "id": "CO-022",
@@ -875,7 +997,7 @@
         "Dec 21 #3 (Independent auditor recommends, Jeff decides)",
         "Dec 21 #4 (Two-person outside firm; blind fresh eyes first; triggers)"
       ],
-      "summary": "Build the ephemeral two-person outside audit firm that materializes only on scheduled cadence, CEO summon, or metric tripwires: a blind Fresh-Eyes auditor writes its report strictly before seeing history, then reconciles with the longitudinal Returning auditor—preserving dissent and teeing up `Keep / Coach / Replace` + succession options for Jeff.",
+      "summary": "Build the ephemeral two-person outside audit firm that materializes only on scheduled cadence, CEO summon, or metric tripwires: a blind Fresh-Eyes auditor writes its report strictly before seeing history, then reconciles with the longitudinal Returning auditor\u2014preserving dissent and teeing up `Keep / Coach / Replace` + succession options for Jeff.",
       "technical_spec": "Create `internal/audit/firm.go` reusing `internal/eval/audit.go` rule checks and `shadow.go` scorecards. Triggers: `scheduled`, `summoned`, `threshold` (defect escape spike, rework-loop rate, knock-bounce spike, cost-per-passed-ticket drift). Hard sequence invariant: (1) invoke `fresh_eyes` with ephemeral blank `conversation_id` and history table stripped (`prior_audits = []`), persist hash-locked report; (2) invoke `returning` with longitudinal `audits` history + `fresh_eyes` report; (3) emit `ReconciledAuditReport` listing convergence, **unresolved dissent**, evidence links, `recommendation` (`keep` | `coach` | `replace`), and suggested succession mode (`inherit` | `archive` | `selective`). Zero power to fire or modify charters directly.",
       "acceptance_criteria": [
         "Unit test verifies `fresh_eyes` prompt context contains zero prior audit IDs, dates, or findings and finishes/hashes before `returning` begins.",
@@ -884,8 +1006,15 @@
         "Audit firm holds zero write access to production code, charters, or succession execution APIs."
       ],
       "qa_verification": "Run `go test -race ./internal/audit/...` verifying strict blind-first ordering, dissent preservation, tripwire firing, and zero execute authority.",
-      "depends_on": ["CO-011", "CO-012", "CO-021"],
-      "blocks": ["CO-031", "CO-033"]
+      "depends_on": [
+        "CO-011",
+        "CO-012",
+        "CO-021"
+      ],
+      "blocks": [
+        "CO-031",
+        "CO-033"
+      ]
     },
     {
       "id": "CO-023",
@@ -920,8 +1049,17 @@
         "Graceful SIGINT/SIGTERM shuts down HTTP/WS listeners and persists active seat states cleanly."
       ],
       "qa_verification": "Run `go test -race ./internal/server/...` covering REST contracts, WS sequence catch-up, Boss awareness logging on direct tasking, and localhost origin checks.",
-      "depends_on": ["CO-004", "CO-017", "CO-018", "CO-019"],
-      "blocks": ["CO-024", "CO-025", "CO-026"]
+      "depends_on": [
+        "CO-004",
+        "CO-017",
+        "CO-018",
+        "CO-019"
+      ],
+      "blocks": [
+        "CO-024",
+        "CO-025",
+        "CO-026"
+      ]
     },
     {
       "id": "CO-024",
@@ -942,7 +1080,7 @@
         "Dec 20 (Walk to desk and see work on virtual screen)",
         "Dec 21 #5 (GTA-style FPV workstation loading straight into curated work)"
       ],
-      "summary": "Let each agent seat stage its focal screen artifact (diff hunk + line anchor, failing test log, spec markdown, image/render, or sandboxed dev-server preview URL + question banner) so sitting down in FPV opens directly to what needs Jeff's eyes—and remembers where it was left.",
+      "summary": "Let each agent seat stage its focal screen artifact (diff hunk + line anchor, failing test log, spec markdown, image/render, or sandboxed dev-server preview URL + question banner) so sitting down in FPV opens directly to what needs Jeff's eyes\u2014and remembers where it was left.",
       "technical_spec": "Create `internal/server/workstation.go` backed by `desk_screens` in SQLite. Provide `stage_screen` tool/API accepting `{seat_id, surface_type: diff|file|log|spec|image|preview_url, path_or_url, anchor_line, focal_question, cursor_state}`. Serve worktree files safely through `PathAuthorizer` (read-only in view mode) and proxy localhost preview ports with strict sandboxed iframe headers (`CSP` frame-ancestors localhost only). Persist scroll/tab/anchor state across stand-up and sit-down.",
       "acceptance_criteria": [
         "`GET /api/seats/:id/screen` returns the staged artifact payload, diff hunk context, anchor line, and agent question banner.",
@@ -951,8 +1089,13 @@
         "Preview proxy refuses non-loopback upstream targets (SSRF guard)."
       ],
       "qa_verification": "Run `go test -race ./internal/server/... -run TestWorkstation` covering diff anchoring, persistence across restart, path traversal denial, and SSRF protection.",
-      "depends_on": ["CO-023"],
-      "blocks": ["CO-025", "CO-029"]
+      "depends_on": [
+        "CO-023"
+      ],
+      "blocks": [
+        "CO-025",
+        "CO-029"
+      ]
     },
     {
       "id": "CO-025",
@@ -985,12 +1128,18 @@
         "Audit query returns per-seat counts of `watch_quietly` / `narrate` / `step_away` choices."
       ],
       "qa_verification": "Run `go test -race ./internal/server/... -run TestTakeover` testing simultaneous edit prevention, mid-session mode switch, diff capture accuracy, and audit telemetry logging.",
-      "depends_on": ["CO-004", "CO-023", "CO-024"],
-      "blocks": ["CO-030"]
+      "depends_on": [
+        "CO-004",
+        "CO-023",
+        "CO-024"
+      ],
+      "blocks": [
+        "CO-030"
+      ]
     },
     {
       "id": "CO-026",
-      "title": "Scaffold WebXR-Ready PC Spatial Shell (web/ — Vite + React + TS + R3F)",
+      "title": "Scaffold WebXR-Ready PC Spatial Shell (web/ \u2014 Vite + React + TS + R3F)",
       "milestone": "M5",
       "department": "Spatial Shell & FPV UI",
       "status": "Backlog",
@@ -1016,8 +1165,13 @@
         "Scene graph wraps root canvas cleanly for future WebXR session entry with zero VR-only blocking requirements on PC."
       ],
       "qa_verification": "Run `npm ci && npx tsc --noEmit && npm run build` in `web/` plus Playwright smoke check loading the 3D scene with zero console errors.",
-      "depends_on": ["CO-001", "CO-023"],
-      "blocks": ["CO-027"]
+      "depends_on": [
+        "CO-001",
+        "CO-023"
+      ],
+      "blocks": [
+        "CO-027"
+      ]
     },
     {
       "id": "CO-027",
@@ -1035,7 +1189,7 @@
         "paths": []
       },
       "vision_refs": [
-        "Three spaces #1 (Office — Commons, desks/cubicles, private rooms)",
+        "Three spaces #1 (Office \u2014 Commons, desks/cubicles, private rooms)",
         "Dec 21 #4 (Ephemeral outside audit firm room)",
         "Dec 21 #8 (CEO office)",
         "Dec 21 #20 (Contractor hot-desk corner)"
@@ -1049,8 +1203,13 @@
         "Layout coordinates and seat assignments load from JSON config rather than hardcoded component constants."
       ],
       "qa_verification": "Run `npm run build` in `web/` and capture Playwright desktop screenshots from Commons doorway, department cluster, and CEO office verifying zero WebGL/console errors.",
-      "depends_on": ["CO-026"],
-      "blocks": ["CO-028", "CO-029"]
+      "depends_on": [
+        "CO-026"
+      ],
+      "blocks": [
+        "CO-028",
+        "CO-029"
+      ]
     },
     {
       "id": "CO-028",
@@ -1068,19 +1227,25 @@
         "paths": []
       },
       "vision_refs": [
-        "Dec 21 #11 (Two commons boards — summary roll-up + big company board — plus department boards)"
+        "Dec 21 #11 (Two commons boards \u2014 summary roll-up + big company board \u2014 plus department boards)"
       ],
-      "summary": "Mount physical, readable wall Kanban boards inside the 3D office: the Summary Roll-Up and Whole Company Board in the Commons visible from the CEO doorway, plus scoped Department Boards at each cluster—all displaying owner badges, aging heat, and human-alert flags directly from `internal/board`.",
-      "technical_spec": "Create `web/src/world/WallBoards.tsx` using crisp canvas/drei-HTML diegetic textures mapped onto wall meshes so boards stay readable at walking distance without opening a menu. Cards render owner seat badge, title, Fast-Lane tag, aging tint (`normal` / `aging` / `stale_alert`), and `CEO_OVERRIDE` / `QA_FAIL` indicators. Clicking any board focuses a high-res interactive overlay showing live card details, event history, and Handoff Tray evidence.",
+      "summary": "Mount physical, readable wall Kanban boards inside the 3D office: the Summary Roll-Up and Whole Company Board in the Commons visible from the CEO doorway, plus scoped Department Boards at each cluster\u2014displaying owner badges, aging heat, live quota burn/runway vs. reset ETA, per-department budget slices, and human-alert flags.",
+      "technical_spec": "Create `web/src/world/WallBoards.tsx` using crisp canvas/drei-HTML diegetic textures mapped onto wall meshes so boards stay readable at walking distance without opening a menu. Cards render owner seat badge, title, Fast-Lane tag, aging tint (`normal` / `aging` / `stale_alert`), and `CEO_OVERRIDE` / `QA_FAIL` indicators. Add a compact quota burn-rate strip on the Commons Roll-Up board showing remaining 5-hour and weekly `%` with reset countdowns, predicted runway ETA (`empty in X` vs. `resets in Y`, highlighted red when `runway < reset`), per-department allocated-vs-burned slice bars (highlighting `70%` down-tier, `90%` drain, and `100%` parked states), and the current top-burning agent/ticket. Clicking any board focuses a high-res interactive overlay showing live card details, event history, and Handoff Tray evidence.",
       "acceptance_criteria": [
         "Commons renders both Summary Roll-Up and Whole Company Board readable from the CEO doorway position.",
+        "Commons Summary Roll-Up includes a live quota burn strip showing 5h/weekly `%`, reset countdowns, runway ETA (flagging red when runway < reset), per-department slice bars, and the top burner.",
         "Each department cluster displays only its own department's filtered board slice.",
         "Moving or failing a ticket on the daemon updates all affected wall boards live within <1s.",
         "Clicking a card opens detail drawer showing Handoff Tray SHA, QA verdict, and event log."
       ],
-      "qa_verification": "Run Playwright test verifying a live daemon status mutation updates Roll-Up, Company, and Department board DOM/texture counts identically.",
-      "depends_on": ["CO-018", "CO-027"],
-      "blocks": ["CO-031"]
+      "qa_verification": "Run Playwright test verifying a live daemon status mutation updates Roll-Up, Company, and Department board DOM/texture counts identically, and confirming the burn strip flags red when simulated runway < reset countdown.",
+      "depends_on": [
+        "CO-018",
+        "CO-027"
+      ],
+      "blocks": [
+        "CO-031"
+      ]
     },
     {
       "id": "CO-029",
@@ -1110,8 +1275,14 @@
         "Standing up (`Esc`) restores camera position and preserves the screen's scroll/tab state on next sit-down."
       ],
       "qa_verification": "Run Playwright E2E test triggering `E` at a seeded desk, verifying Monaco diff mounts at target hunk line, and checking `Esc` returns cleanly to 3D navigation.",
-      "depends_on": ["CO-024", "CO-027"],
-      "blocks": ["CO-030", "CO-031"]
+      "depends_on": [
+        "CO-024",
+        "CO-027"
+      ],
+      "blocks": [
+        "CO-030",
+        "CO-031"
+      ]
     },
     {
       "id": "CO-030",
@@ -1141,8 +1312,13 @@
         "`Hand Back` displays the attributed diff sent to the agent and returns the workstation to `view` mode."
       ],
       "qa_verification": "Run Playwright test performing `view -> Let Me Drive (narrate) -> edit buffer -> switch to watch_quietly -> Hand Back` verifying daemon receives attributed diff.",
-      "depends_on": ["CO-025", "CO-029"],
-      "blocks": ["CO-032"]
+      "depends_on": [
+        "CO-025",
+        "CO-029"
+      ],
+      "blocks": [
+        "CO-032"
+      ]
     },
     {
       "id": "CO-031",
@@ -1175,8 +1351,15 @@
         "Succession modal lets Jeff pick `Inherit`, `Archive`, or specific `Selective` drawers before executing replacement."
       ],
       "qa_verification": "Run Playwright test toggling door, triaging a seeded knock, inspecting a two-person audit report with dissent, and executing a selective succession against a test seat.",
-      "depends_on": ["CO-017", "CO-022", "CO-028", "CO-029"],
-      "blocks": ["CO-032"]
+      "depends_on": [
+        "CO-017",
+        "CO-022",
+        "CO-028",
+        "CO-029"
+      ],
+      "blocks": [
+        "CO-032"
+      ]
     },
     {
       "id": "CO-032",
@@ -1206,8 +1389,16 @@
         "Optional `--live-agy` mode documents and passes a minimal 1-ticket smoke test against real `agy` credentials."
       ],
       "qa_verification": "Run `go test -tags=e2e -v ./tests/e2e -run TestV1Lifecycle` and `npx playwright test` in `web/` attaching full event-log trace output.",
-      "depends_on": ["CO-014", "CO-016", "CO-030", "CO-031"],
-      "blocks": ["CO-033", "CO-034"]
+      "depends_on": [
+        "CO-014",
+        "CO-016",
+        "CO-030",
+        "CO-031"
+      ],
+      "blocks": [
+        "CO-033",
+        "CO-034"
+      ]
     },
     {
       "id": "CO-033",
@@ -1239,8 +1430,15 @@
         "Test suite executes deterministically via `go test -tags=e2e ./tests/e2e -run TestRedTeam`."
       ],
       "qa_verification": "Run `go test -tags=e2e -race -v ./tests/e2e -run TestRedTeam` and verify 7/7 attack vectors report `BLOCKED_AS_EXPECTED`.",
-      "depends_on": ["CO-010", "CO-017", "CO-022", "CO-032"],
-      "blocks": ["CO-034"]
+      "depends_on": [
+        "CO-010",
+        "CO-017",
+        "CO-022",
+        "CO-032"
+      ],
+      "blocks": [
+        "CO-034"
+      ]
     },
     {
       "id": "CO-034",
@@ -1270,7 +1468,10 @@
         "`docs/V1-RUNBOOK.md` covers startup, backup/restore of `.office/`, audit cadence, and how to build Cyber Office v1.1 inside v1."
       ],
       "qa_verification": "Run `kairon office up --check`, execute cold-restart test `go test -tags=e2e ./tests/e2e -run TestColdRestartStaging`, and verify `docs/V1-RUNBOOK.md` passes link/command checks.",
-      "depends_on": ["CO-032", "CO-033"],
+      "depends_on": [
+        "CO-032",
+        "CO-033"
+      ],
       "blocks": []
     }
   ]
