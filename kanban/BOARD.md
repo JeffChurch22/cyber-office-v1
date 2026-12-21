@@ -3,7 +3,7 @@
 > Generated deterministically from `kanban/project.json`. Do not edit by hand.
 
 **Basis:** https://github.com/jbrinkman/kairon (formerly jbrinkman/kiro-krew) (MIT)  
-**Runtime:** Existing Antigravity plan quota via unmodified `agy` CLI (headless + `agy acp`) on local PC  
+**Runtime:** Existing Antigravity plan quota via unmodified `agy` CLI (headless + `agy acp`) on local PC (Linux / WSL2)  
 **Total Scope:** 34 tickets · 155 pts · 7 milestones · 6 departments
 
 ## 1. Commons Summary Roll-Up

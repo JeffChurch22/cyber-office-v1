@@ -1,6 +1,6 @@
 # Cyber Office Spatial OS v1 — Kanban Project
 
-A self-contained, single-source-of-truth Kanban project breaking down **Cyber Office Spatial OS v1** (from `VIRTUAL-OFFICE-SPATIAL-OS-VISION.md`, Dec 19–21, 2026) on top of **`jbrinkman/kairon`** (formerly `jbrinkman/kiro-krew`, MIT License), running on existing Antigravity plan quota via unmodified `agy` CLI (`agy -p`, `stream-json`, and `agy acp`).
+A self-contained, single-source-of-truth Kanban project breaking down **Cyber Office Spatial OS v1** (from `CYBER-OFFICE-SPATIAL-OS-VISION.md`, Dec 19–21, 2026) on top of **`jbrinkman/kairon`** (formerly `jbrinkman/kiro-krew`, MIT License), running on existing Antigravity plan quota via unmodified `agy` CLI (`agy -p`, `stream-json`, and `agy acp`).
 
 ## v1 Definition of Done
 
