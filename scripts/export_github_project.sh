@@ -80,46 +80,96 @@ fi
 echo "Checking GitHub auth..."
 gh auth status >/dev/null
 
-echo "Creating/updating ${LABEL_COUNT} labels in ${REPO}..."
-jq -c '.labels[]' "$SEED_FILE" | while IFS= read -r row; do
+echo "Creating/updating ${LABEL_COUNT} labels in ${REPO} via REST..."
+declare -A EXISTING_LABELS
+while IFS= read -r existing_name; do
+  [[ -n "$existing_name" ]] && EXISTING_LABELS["$existing_name"]=1
+done < <(gh api "repos/${REPO}/labels?per_page=100" --paginate --jq '.[].name')
+
+while IFS= read -r row; do
   name=$(echo "$row" | jq -r '.name')
   color=$(echo "$row" | jq -r '.color')
   desc=$(echo "$row" | jq -r '.description')
-  gh label create "$name" -R "$REPO" --color "$color" --description "$desc" --force
-done
+  if [[ ${#desc} -gt 100 ]]; then
+    desc="${desc:0:97}..."
+  fi
+  if [[ -n "${EXISTING_LABELS[$name]:-}" ]]; then
+    encoded_name=$(jq -rn --arg v "$name" '$v | @uri')
+    jq -n --arg new_name "$name" --arg color "$color" --arg description "$desc" \
+      '{new_name: $new_name, color: $color, description: $description}' \
+      | gh api -X PATCH "repos/${REPO}/labels/${encoded_name}" --input - >/dev/null
+    echo "  updated label: ${name}"
+  else
+    jq -n --arg name "$name" --arg color "$color" --arg description "$desc" \
+      '{name: $name, color: $color, description: $description}' \
+      | gh api -X POST "repos/${REPO}/labels" --input - >/dev/null
+    EXISTING_LABELS["$name"]=1
+    echo "  created label: ${name}"
+  fi
+done < <(jq -c '.labels[]' "$SEED_FILE")
 
-echo "Creating ${MS_COUNT} milestones in ${REPO}..."
-declare -A MS_TITLE_BY_ID
+echo "Creating ${MS_COUNT} milestones in ${REPO} via REST..."
+declare -A EXISTING_MILESTONES
+while IFS=$'\t' read -r ms_num ms_title; do
+  [[ -n "$ms_num" ]] && EXISTING_MILESTONES["$ms_title"]="$ms_num"
+done < <(gh api "repos/${REPO}/milestones?state=all&per_page=100" --paginate --jq '.[] | "\(.number)\t\(.title)"')
+
+declare -A MS_NUM_BY_ID
 while IFS= read -r row; do
   mid=$(echo "$row" | jq -r '.id')
   mtitle=$(echo "$row" | jq -r '.title')
   mdesc=$(echo "$row" | jq -r '.description')
-  MS_TITLE_BY_ID["$mid"]="$mtitle"
-  existing=$(gh api "repos/${REPO}/milestones?state=all&per_page=100" --jq ".[] | select(.title == \"${mtitle}\") | .number" || true)
-  if [[ -z "$existing" ]]; then
-    gh api -X POST "repos/${REPO}/milestones" -f title="$mtitle" -f description="$mdesc" >/dev/null
-    echo "  created milestone: ${mtitle}"
+  if [[ -n "${EXISTING_MILESTONES[$mtitle]:-}" ]]; then
+    ms_num="${EXISTING_MILESTONES[$mtitle]}"
+    echo "  milestone exists (#${ms_num}): ${mtitle}"
   else
-    echo "  milestone exists (#${existing}): ${mtitle}"
+    ms_num=$(jq -n --arg title "$mtitle" --arg description "$mdesc" \
+      '{title: $title, description: $description}' \
+      | gh api -X POST "repos/${REPO}/milestones" --input - --jq '.number')
+    EXISTING_MILESTONES["$mtitle"]="$ms_num"
+    echo "  created milestone (#${ms_num}): ${mtitle}"
   fi
+  MS_NUM_BY_ID["$mid"]="$ms_num"
 done < <(jq -c '.milestones[]' "$SEED_FILE")
 
-echo "Creating ${ISSUE_COUNT} issues in ${REPO}..."
+echo "Creating ${ISSUE_COUNT} issues in ${REPO} via REST..."
+declare -A EXISTING_ISSUES
+while IFS= read -r existing_title; do
+  [[ -n "$existing_title" ]] && EXISTING_ISSUES["$existing_title"]=1
+done < <(gh api "repos/${REPO}/issues?state=all&per_page=100" --paginate --jq '.[].title')
+
 while IFS= read -r row; do
   title=$(echo "$row" | jq -r '.title')
   mid=$(echo "$row" | jq -r '.milestone_id')
   body=$(echo "$row" | jq -r '.body')
-  mtitle="${MS_TITLE_BY_ID[$mid]}"
-  label_args=()
-  while IFS= read -r lbl; do
-    label_args+=(--label "$lbl")
-  done < <(echo "$row" | jq -r '.labels[]')
+  labels_json=$(echo "$row" | jq -c '.labels')
+  ms_num="${MS_NUM_BY_ID[$mid]}"
 
-  body_file=$(mktemp)
-  printf '%s' "$body" > "$body_file"
-  url=$(gh issue create -R "$REPO" --title "$title" --body-file "$body_file" --milestone "$mtitle" "${label_args[@]}")
-  rm -f "$body_file"
+  if [[ -n "${EXISTING_ISSUES[$title]:-}" ]]; then
+    echo "  exists: ${title}"
+    continue
+  fi
+
+  payload=$(jq -n \
+    --arg title "$title" \
+    --arg body "$body" \
+    --argjson milestone "$ms_num" \
+    --argjson labels "$labels_json" \
+    '{title: $title, body: $body, milestone: $milestone, labels: $labels}')
+
+  if ! url=$(printf '%s' "$payload" | gh api -X POST "repos/${REPO}/issues" --input - --jq '.html_url' 2>&1); then
+    if [[ "$url" == *"403"* || "$url" == *"secondary rate limit"* ]]; then
+      echo "  rate-limit hint for ${title}; retrying in 5s..." >&2
+      sleep 5
+      url=$(printf '%s' "$payload" | gh api -X POST "repos/${REPO}/issues" --input - --jq '.html_url')
+    else
+      echo "  failed creating ${title}: ${url}" >&2
+      exit 1
+    fi
+  fi
+  EXISTING_ISSUES["$title"]=1
   echo "  created: ${url}"
+  sleep 0.35
 done < <(jq -c '.issues[]' "$SEED_FILE")
 
 echo "Done. All ${LABEL_COUNT} labels, ${MS_COUNT} milestones, and ${ISSUE_COUNT} issues seeded in ${REPO}."

@@ -207,21 +207,27 @@ def render_board_md(data: dict, ticket_files: dict[str, str]) -> str:
     return "\n".join(lines)
 
 
+def gh_label_desc(text: str, limit: int = 100) -> str:
+    if len(text) <= limit:
+        return text
+    return text[: limit - 3].rstrip(" ,;.") + "..."
+
+
 def build_github_seed(data: dict, ticket_files: dict[str, str]) -> dict:
     labels = [
-        {"name": "virtual-office-v1", "color": "1D76DB", "description": "Virtual Office Spatial OS v1 scope"},
-        {"name": "priority:P0", "color": "B60205", "description": "Critical path / blocker for v1"},
-        {"name": "priority:P1", "color": "D93F0B", "description": "Important v1 capability"},
-        {"name": "priority:P2", "color": "FBCA04", "description": "Deferrable v1 enhancement"},
-        {"name": "class:Trivial", "color": "C2E0C6", "description": "Fast-lane trivial ticket"},
-        {"name": "class:Standard", "color": "BFD4F2", "description": "Standard ticket"},
-        {"name": "class:Architectural", "color": "5319E7", "description": "Requires Architect spec / ADR"},
-        {"name": "status:ready", "color": "0E8A16", "description": "Unblocked and ready to start"},
-        {"name": "status:backlog", "color": "EDEDED", "description": "Blocked by upstream dependencies"},
-        {"name": "kairon:reuse", "color": "006B75", "description": "Reuses jbrinkman/kairon directly"},
-        {"name": "kairon:adapt", "color": "0052CC", "description": "Adapts jbrinkman/kairon seam to agy"},
-        {"name": "kairon:extend", "color": "1D76DB", "description": "Extends jbrinkman/kairon module"},
-        {"name": "kairon:net_new", "color": "6F42C1", "description": "Net-new Virtual Office module"},
+        {"name": "virtual-office-v1", "color": "1D76DB", "description": gh_label_desc("Virtual Office Spatial OS v1 scope")},
+        {"name": "priority:P0", "color": "B60205", "description": gh_label_desc("Critical path / blocker for v1")},
+        {"name": "priority:P1", "color": "D93F0B", "description": gh_label_desc("Important v1 capability")},
+        {"name": "priority:P2", "color": "FBCA04", "description": gh_label_desc("Deferrable v1 enhancement")},
+        {"name": "class:Trivial", "color": "C2E0C6", "description": gh_label_desc("Fast-lane trivial ticket")},
+        {"name": "class:Standard", "color": "BFD4F2", "description": gh_label_desc("Standard ticket")},
+        {"name": "class:Architectural", "color": "5319E7", "description": gh_label_desc("Requires Architect spec / ADR")},
+        {"name": "status:ready", "color": "0E8A16", "description": gh_label_desc("Unblocked and ready to start")},
+        {"name": "status:backlog", "color": "EDEDED", "description": gh_label_desc("Blocked by upstream dependencies")},
+        {"name": "kairon:reuse", "color": "006B75", "description": gh_label_desc("Reuses jbrinkman/kairon directly")},
+        {"name": "kairon:adapt", "color": "0052CC", "description": gh_label_desc("Adapts jbrinkman/kairon seam to agy")},
+        {"name": "kairon:extend", "color": "1D76DB", "description": gh_label_desc("Extends jbrinkman/kairon module")},
+        {"name": "kairon:net_new", "color": "6F42C1", "description": gh_label_desc("Net-new Virtual Office module")},
     ]
     dept_colors = {
         "Platform & Harness": "0E8A16",
@@ -235,7 +241,7 @@ def build_github_seed(data: dict, ticket_files: dict[str, str]) -> dict:
         labels.append({
             "name": f'dept:{slugify(d["name"])}',
             "color": dept_colors.get(d["name"], "BFDADC"),
-            "description": d["description"],
+            "description": gh_label_desc(d["description"]),
         })
 
     milestones = [

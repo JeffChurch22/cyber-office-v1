@@ -70,32 +70,32 @@
     {
       "name": "dept:platform-harness",
       "color": "0E8A16",
-      "description": "Kairon fork baseline, `agy` headless/stream/ACP adapters, permission scoping, and quota/shadow pricing."
+      "description": "Kairon fork baseline, `agy` headless/stream/ACP adapters, permission scoping, and quota/shadow pr..."
     },
     {
       "name": "dept:governance-state",
       "color": "D93F0B",
-      "description": "SQLite event log, three-way territory guards, Git worktree Handoff Tray, contractor revocation, and seat succession."
+      "description": "SQLite event log, three-way territory guards, Git worktree Handoff Tray, contractor revocation, a..."
     },
     {
       "name": "dept:charters-audit-firm",
       "color": "5319E7",
-      "description": "Machine-enforced role charters, tiered delegation, knock gate/debt ledger, multi-board projections, away staging, and two-person outside audits."
+      "description": "Machine-enforced role charters, tiered delegation, knock gate/debt ledger, multi-board projection..."
     },
     {
       "name": "dept:daemon-takeover-api",
       "color": "1D76DB",
-      "description": "Local HTTP/WebSocket daemon, workstation screen staging, and live FPV takeover/diff-attribution bridge."
+      "description": "Local HTTP/WebSocket daemon, workstation screen staging, and live FPV takeover/diff-attribution b..."
     },
     {
       "name": "dept:spatial-shell-fpv-ui",
       "color": "E99695",
-      "description": "WebXR-ready React Three Fiber 3D office, diegetic wall Kanban boards, GTA-style FPV workstation mode, takeover HUD, and CEO office UI."
+      "description": "WebXR-ready React Three Fiber 3D office, diegetic wall Kanban boards, GTA-style FPV workstation m..."
     },
     {
       "name": "dept:qa-launch-gate",
       "color": "006B75",
-      "description": "End-to-end lifecycle proof, governance red-team suite, single-command launcher, cold-restart staging verification, and v1 runbook."
+      "description": "End-to-end lifecycle proof, governance red-team suite, single-command launcher, cold-restart stag..."
     }
   ],
   "milestones": [

@@ -222,6 +222,12 @@ def validate_generated_views(data: dict, errors: list[str]) -> None:
         fail(errors, "Missing kanban/exports/github_seed.json")
     else:
         seed = json.loads(GH_SEED_PATH.read_text(encoding="utf-8"))
+        if len(seed["labels"]) != 19:
+            fail(errors, f"github_seed.json label count wrong: labels={len(seed['labels'])} expected=19")
+        for lbl in seed["labels"]:
+            desc = lbl.get("description", "")
+            if len(desc) > 100:
+                fail(errors, f"github_seed.json label '{lbl.get('name')}' description exceeds 100 chars ({len(desc)})")
         if len(seed["milestones"]) != 7 or len(seed["issues"]) != 34:
             fail(errors, f"github_seed.json counts wrong: milestones={len(seed['milestones'])} issues={len(seed['issues'])}")
     if not any("markdown" in e or "BOARD" in e or "CSV" in e or "github_seed" in e for e in errors):
