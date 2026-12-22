@@ -21,3 +21,12 @@ func setProcessGroup(cmd *exec.Cmd) {
 		return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
 	}
 }
+
+// killProcessGroupID sends SIGKILL to the process group leader pid's group.
+// Calling this with the captured immutable PID avoids racing with cmd.Wait on
+// cmd.Process and ensures descendants are reaped even if the leader exited.
+func killProcessGroupID(pid int) {
+	if pid > 0 {
+		_ = syscall.Kill(-pid, syscall.SIGKILL)
+	}
+}

@@ -1,6 +1,9 @@
+//go:build !windows
+
 package inference
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -8,6 +11,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 // installFakeAgy places an executable fake `agy` script on a temp PATH and
@@ -22,8 +26,22 @@ mode="` + mode + `"
 rec="` + recDir + `"
 
 if [ "$1" = "--version" ]; then
-  echo "agy 1.5.22-fake"
-  exit 0
+  case "$mode" in
+    probe_fail)
+      echo "agy probe failure" >&2
+      exit 1
+      ;;
+    probe_hang)
+      sleep 5 &
+      echo $! > "$rec/child.pid"
+      sleep 5
+      exit 0
+      ;;
+    *)
+      echo "agy 1.5.22-fake"
+      exit 0
+      ;;
+  esac
 fi
 
 printf '%s\n' "$@" > "$rec/argv"
@@ -64,12 +82,72 @@ JSON
     sleep 5
     exit 0
     ;;
+  orphan_after_leader_exit)
+    sleep 5 &
+    echo $! > "$rec/child.pid"
+    exit 0
+    ;;
+  envelope_then_hang)
+    sleep 5 &
+    echo $! > "$rec/child.pid"
+    cat <<'JSON'
+{"conversation_id":"conv-before-timeout","status":"SUCCESS","response":"done before hang","duration_seconds":0.1,"num_turns":1,"usage":{"input_tokens":77,"output_tokens":13,"thinking_tokens":4,"cache_read_tokens":50,"total_tokens":90}}
+JSON
+    sleep 5
+    exit 0
+    ;;
+  hang)
+    sleep 5
+    exit 0
+    ;;
   leftover)
     sleep 5 &
     echo $! > "$rec/child.pid"
     cat <<'JSON'
 {"conversation_id":"conv-leftover","status":"SUCCESS","response":"ok","duration_seconds":0.1,"num_turns":1,"usage":{"input_tokens":100,"output_tokens":5,"thinking_tokens":0,"cache_read_tokens":0,"total_tokens":105}}
 JSON
+    exit 0
+    ;;
+  multi_turn)
+    n=0
+    if [ -f "$rec/count" ]; then
+      n=$(cat "$rec/count")
+    fi
+    n=$((n + 1))
+    echo "$n" > "$rec/count"
+    printf '%s\n' "$@" > "$rec/argv.$n"
+    if [ -f "$rec/fail_next" ]; then
+      rm -f "$rec/fail_next"
+      echo '{"conversation_id":"","status":"ERROR","error":"boom"}'
+      exit 1
+    fi
+    cat <<JSON
+{"conversation_id":"conv-turn-0","status":"SUCCESS","response":"reply-$n","duration_seconds":0.1,"num_turns":$n,"usage":{"input_tokens":10,"output_tokens":5,"thinking_tokens":0,"cache_read_tokens":0,"total_tokens":15}}
+JSON
+    exit 0
+    ;;
+  missing_usage)
+    echo '{"conversation_id":"conv-1","status":"SUCCESS","response":"ok","duration_seconds":0.1,"num_turns":1}'
+    exit 0
+    ;;
+  negative_tokens)
+    echo '{"conversation_id":"conv-1","status":"SUCCESS","response":"ok","usage":{"input_tokens":-1,"output_tokens":5,"total_tokens":4}}'
+    exit 0
+    ;;
+  inconsistent_total)
+    echo '{"conversation_id":"conv-1","status":"SUCCESS","response":"ok","usage":{"input_tokens":10,"output_tokens":5,"total_tokens":999}}'
+    exit 0
+    ;;
+  missing_conv_id)
+    echo '{"conversation_id":"","status":"SUCCESS","response":"ok","usage":{"input_tokens":10,"output_tokens":5,"total_tokens":15}}'
+    exit 0
+    ;;
+  missing_structured)
+    echo '{"conversation_id":"conv-1","status":"SUCCESS","response":"ok","usage":{"input_tokens":10,"output_tokens":5,"total_tokens":15}}'
+    exit 0
+    ;;
+  null_structured)
+    echo '{"conversation_id":"conv-1","status":"SUCCESS","response":"ok","structured_output":null,"usage":{"input_tokens":10,"output_tokens":5,"total_tokens":15}}'
     exit 0
     ;;
   *)
@@ -115,7 +193,6 @@ func TestAgyCLI_SuccessAndFlags(t *testing.T) {
 		Prompt:       "What is rebase?",
 		Model:        "gemini-4-neon-high",
 		Effort:       "high",
-		JSONSchema:   `{"type":"object"}`,
 		Conversation: "conv-prev",
 		WorkDir:      workDir,
 	})
@@ -150,7 +227,6 @@ func TestAgyCLI_SuccessAndFlags(t *testing.T) {
 		"--model", "gemini-4-neon-high",
 		"--effort", "high",
 		"--agent", "backend-lead",
-		"--json-schema", `{"type":"object"}`,
 		"--conversation", "conv-prev",
 	} {
 		if !strings.Contains(argv, want+"\n") {
@@ -169,7 +245,7 @@ func TestAgyCLI_SuccessAndFlags(t *testing.T) {
 }
 
 func TestAgyCLI_StructuredOutput(t *testing.T) {
-	installFakeAgy(t, "schema")
+	rec := installFakeAgy(t, "schema")
 	resp, err := newAgy(t).Invoke(context.Background(), Request{
 		Role:       RoleJudge,
 		Agent:      "ignored-for-judge",
@@ -178,6 +254,16 @@ func TestAgyCLI_StructuredOutput(t *testing.T) {
 	})
 	if err != nil {
 		t.Fatalf("Invoke() unexpected error: %v", err)
+	}
+	argvBytes, err := os.ReadFile(filepath.Join(rec, "argv"))
+	if err != nil {
+		t.Fatalf("read argv: %v", err)
+	}
+	argv := string(argvBytes)
+	for _, want := range []string{"--json-schema", `{"type":"object"}`} {
+		if !strings.Contains(argv, want+"\n") {
+			t.Errorf("argv missing %q; got:\n%s", want, argv)
+		}
 	}
 	var parsed struct {
 		Major int `json:"major"`
@@ -196,6 +282,7 @@ func TestAgyCLI_InvalidModelFailsLoudly(t *testing.T) {
 	installFakeAgy(t, "invalid_model")
 	resp, err := newAgy(t).Invoke(context.Background(), Request{
 		Role:   RoleAgent,
+		Agent:  "backend-lead",
 		Prompt: "hi",
 		Model:  "does-not-exist",
 	})
@@ -219,7 +306,7 @@ func TestAgyCLI_InvalidModelFailsLoudly(t *testing.T) {
 
 func TestAgyCLI_NonSuccessStatusOnExitZero(t *testing.T) {
 	installFakeAgy(t, "status_canceled")
-	_, err := newAgy(t).Invoke(context.Background(), Request{Role: RoleAgent, Prompt: "hi"})
+	_, err := newAgy(t).Invoke(context.Background(), Request{Role: RoleAgent, Agent: "backend-lead", Prompt: "hi"})
 	var statusErr *AgyStatusError
 	if !errors.As(err, &statusErr) {
 		t.Fatalf("expected *AgyStatusError, got %T: %v", err, err)
@@ -231,7 +318,7 @@ func TestAgyCLI_NonSuccessStatusOnExitZero(t *testing.T) {
 
 func TestAgyCLI_MalformedJSON(t *testing.T) {
 	installFakeAgy(t, "bad_json")
-	_, err := newAgy(t).Invoke(context.Background(), Request{Role: RoleAgent, Prompt: "hi"})
+	_, err := newAgy(t).Invoke(context.Background(), Request{Role: RoleAgent, Agent: "backend-lead", Prompt: "hi"})
 	if err == nil || !strings.Contains(err.Error(), "parse failed") {
 		t.Errorf("err = %v, want parse failed", err)
 	}
@@ -241,5 +328,360 @@ func TestAgyCLI_UnsupportedRole(t *testing.T) {
 	_, err := newAgy(t).Invoke(context.Background(), Request{Role: "bogus", Prompt: "hi"})
 	if err == nil || !strings.Contains(err.Error(), "unsupported role") {
 		t.Errorf("err = %v, want unsupported role", err)
+	}
+}
+
+func assertNoSpawn(t *testing.T, rec string) {
+	t.Helper()
+	if _, err := os.Stat(filepath.Join(rec, "argv")); err == nil {
+		t.Fatalf("expected agy not to be spawned, but %s exists", filepath.Join(rec, "argv"))
+	}
+}
+
+func TestAgyCLI_RejectsToolTrust(t *testing.T) {
+	cases := map[string]*ToolTrust{
+		"empty_trust_set":     NewToolTrust(nil),
+		"populated_trust_set": NewToolTrust([]string{"read", "shell"}),
+	}
+	for name, trust := range cases {
+		t.Run(name, func(t *testing.T) {
+			rec := installFakeAgy(t, "success")
+			_, err := newAgy(t).Invoke(context.Background(), Request{
+				Role:      RoleAgent,
+				Agent:     "backend-lead",
+				Prompt:    "hi",
+				ToolTrust: trust,
+			})
+			if err == nil {
+				t.Fatal("expected error when ToolTrust is non-nil, got nil")
+			}
+			if !strings.Contains(err.Error(), "#5") && !strings.Contains(err.Error(), "#12") {
+				t.Errorf("error = %q, want reference to #5/#12", err.Error())
+			}
+			assertNoSpawn(t, rec)
+		})
+	}
+}
+
+func TestAgyCLI_RejectsEmptyAgent(t *testing.T) {
+	for name, agent := range map[string]string{
+		"empty":      "",
+		"whitespace": "   ",
+	} {
+		t.Run(name, func(t *testing.T) {
+			rec := installFakeAgy(t, "success")
+			_, err := newAgy(t).Invoke(context.Background(), Request{
+				Role:   RoleAgent,
+				Agent:  agent,
+				Prompt: "hi",
+			})
+			if err == nil {
+				t.Fatal("expected error for empty Agent on RoleAgent, got nil")
+			}
+			assertNoSpawn(t, rec)
+		})
+	}
+}
+
+func TestAgyCLI_RejectsAgentConfigDir(t *testing.T) {
+	rec := installFakeAgy(t, "success")
+	_, err := newAgy(t).Invoke(context.Background(), Request{
+		Role:           RoleAgent,
+		Agent:          "backend-lead",
+		Prompt:         "hi",
+		AgentConfigDir: t.TempDir(),
+	})
+	if err == nil {
+		t.Fatal("expected error for non-empty AgentConfigDir, got nil")
+	}
+	if !strings.Contains(err.Error(), "#12") {
+		t.Errorf("error = %q, want reference to #12", err.Error())
+	}
+	assertNoSpawn(t, rec)
+}
+
+func TestAgyCLI_RejectsOversizedPrompt(t *testing.T) {
+	rec := installFakeAgy(t, "success")
+	_, err := newAgy(t).Invoke(context.Background(), Request{
+		Role:   RoleAgent,
+		Agent:  "backend-lead",
+		Prompt: strings.Repeat("a", MaxAgyArgvPromptBytes+1),
+	})
+	if !errors.Is(err, ErrPromptTooLarge) {
+		t.Fatalf("errors.Is(err, ErrPromptTooLarge) = false; err = %v", err)
+	}
+	assertNoSpawn(t, rec)
+}
+
+func TestAgyCLI_MultiTurnContinuity(t *testing.T) {
+	rec := installFakeAgy(t, "multi_turn")
+	b := newAgy(t)
+	wd1 := t.TempDir()
+	wd2 := t.TempDir()
+
+	// Negative Turn fails loudly.
+	if _, err := b.Invoke(context.Background(), Request{
+		Role: RoleAgent, Agent: "backend-lead", Prompt: "bad", WorkDir: wd1, Turn: -1,
+	}); err == nil {
+		t.Fatal("expected error for Turn < 0, got nil")
+	}
+
+	// Turn > 0 without prior Turn 0 fails loudly without spawning.
+	if _, err := b.Invoke(context.Background(), Request{
+		Role: RoleAgent, Agent: "backend-lead", Prompt: "orphan turn", WorkDir: wd1, Turn: 1,
+	}); err == nil {
+		t.Fatal("expected error for Turn 1 without prior Turn 0, got nil")
+	}
+	assertNoSpawn(t, rec)
+
+	// Turn 0 succeeds and records conversation ID.
+	resp0, err := b.Invoke(context.Background(), Request{
+		Role: RoleAgent, Agent: "backend-lead", Prompt: "first", WorkDir: wd1, Turn: 0,
+	})
+	if err != nil {
+		t.Fatalf("Turn 0 error: %v", err)
+	}
+	if resp0.ConversationID != "conv-turn-0" {
+		t.Fatalf("Turn 0 ConversationID = %q, want conv-turn-0", resp0.ConversationID)
+	}
+	argv1, err := os.ReadFile(filepath.Join(rec, "argv.1"))
+	if err != nil {
+		t.Fatalf("read argv.1: %v", err)
+	}
+	if strings.Contains(string(argv1), "--conversation\n") || strings.Contains(string(argv1), "--continue\n") {
+		t.Errorf("Turn 0 should not pass --conversation or --continue; got:\n%s", argv1)
+	}
+
+	// Separate WorkDir must not inherit wd1's conversation ID.
+	if _, err := b.Invoke(context.Background(), Request{
+		Role: RoleAgent, Agent: "backend-lead", Prompt: "other wd", WorkDir: wd2, Turn: 1,
+	}); err == nil {
+		t.Fatal("expected error for Turn 1 on separate WorkDir, got nil")
+	}
+
+	// Turn 1 on wd1 resumes conv-turn-0 via --conversation and never --continue.
+	if _, err := b.Invoke(context.Background(), Request{
+		Role: RoleAgent, Agent: "backend-lead", Prompt: "second", WorkDir: wd1, Turn: 1,
+	}); err != nil {
+		t.Fatalf("Turn 1 error: %v", err)
+	}
+	argv2, err := os.ReadFile(filepath.Join(rec, "argv.2"))
+	if err != nil {
+		t.Fatalf("read argv.2: %v", err)
+	}
+	if !strings.Contains(string(argv2), "--conversation\nconv-turn-0\n") {
+		t.Errorf("Turn 1 missing --conversation conv-turn-0; got:\n%s", argv2)
+	}
+	if strings.Contains(string(argv2), "--continue\n") {
+		t.Errorf("Turn 1 must not use --continue; got:\n%s", argv2)
+	}
+
+	// Failed Turn 0 clears any stale stored ID so a later Turn 1 fails loudly.
+	if err := os.WriteFile(filepath.Join(rec, "fail_next"), []byte("1"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := b.Invoke(context.Background(), Request{
+		Role: RoleAgent, Agent: "backend-lead", Prompt: "restart", WorkDir: wd1, Turn: 0,
+	}); err == nil {
+		t.Fatal("expected error from failing Turn 0, got nil")
+	}
+	if _, err := b.Invoke(context.Background(), Request{
+		Role: RoleAgent, Agent: "backend-lead", Prompt: "after fail", WorkDir: wd1, Turn: 1,
+	}); err == nil {
+		t.Fatal("expected error for Turn 1 after failed Turn 0, got nil")
+	}
+}
+
+func TestAgyCLI_EnvelopeValidation(t *testing.T) {
+	cases := []struct {
+		name   string
+		mode   string
+		schema string
+	}{
+		{"missing_usage", "missing_usage", ""},
+		{"negative_tokens", "negative_tokens", ""},
+		{"inconsistent_total", "inconsistent_total", ""},
+		{"missing_conv_id", "missing_conv_id", ""},
+		{"missing_structured_output", "missing_structured", `{"type":"object"}`},
+		{"null_structured_output", "null_structured", `{"type":"object"}`},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			installFakeAgy(t, tc.mode)
+			_, err := newAgy(t).Invoke(context.Background(), Request{
+				Role:       RoleAgent,
+				Agent:      "backend-lead",
+				Prompt:     "hi",
+				JSONSchema: tc.schema,
+			})
+			if err == nil {
+				t.Fatalf("expected validation error for mode %s, got nil", tc.mode)
+			}
+		})
+	}
+}
+
+func TestAgyCLI_StartupProbeFailureReturnsZero(t *testing.T) {
+	installFakeAgy(t, "probe_fail")
+	if d := newAgy(t).StartupProbe(); d != 0 {
+		t.Errorf("StartupProbe() = %v, want 0 on failure", d)
+	}
+}
+
+func TestAgyCLI_ParentCancelUnwrapsContextCanceled(t *testing.T) {
+	installFakeAgy(t, "hang")
+	ctx, cancel := context.WithCancel(context.Background())
+	go func() {
+		time.Sleep(100 * time.Millisecond)
+		cancel()
+	}()
+	start := time.Now()
+	_, err := newAgy(t).Invoke(ctx, Request{
+		Role:    RoleAgent,
+		Agent:   "backend-lead",
+		Prompt:  "hi",
+		Timeout: 5 * time.Second,
+	})
+	elapsed := time.Since(start)
+	if elapsed >= 2*time.Second {
+		t.Errorf("canceled call took %v, want prompt cancel", elapsed)
+	}
+	if !errors.Is(err, context.Canceled) {
+		t.Errorf("errors.Is(err, context.Canceled) = false; err = %v", err)
+	}
+	if errors.Is(err, ErrTimeout) {
+		t.Errorf("errors.Is(err, ErrTimeout) = true on parent cancel; err = %v", err)
+	}
+}
+
+func TestAgyCLI_ParentDeadlineEarlierThanRequestTimeout(t *testing.T) {
+	installFakeAgy(t, "hang")
+	ctx, cancel := context.WithTimeout(context.Background(), 150*time.Millisecond)
+	defer cancel()
+	start := time.Now()
+	_, err := newAgy(t).Invoke(ctx, Request{
+		Role:    RoleAgent,
+		Agent:   "backend-lead",
+		Prompt:  "hi",
+		Timeout: 5 * time.Second,
+	})
+	elapsed := time.Since(start)
+	if elapsed >= timeoutReturnBound {
+		t.Errorf("timed-out call took %v, want < %v", elapsed, timeoutReturnBound)
+	}
+	if !errors.Is(err, ErrTimeout) {
+		t.Errorf("errors.Is(err, ErrTimeout) = false; err = %v", err)
+	}
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Errorf("errors.Is(err, context.DeadlineExceeded) = false; err = %v", err)
+	}
+	if err != nil && strings.Contains(err.Error(), "5s") {
+		t.Errorf("timeout error inaccurately claimed request timeout 5s: %v", err)
+	}
+}
+
+func TestAgyCLI_TimeoutPreservesCompleteEnvelope(t *testing.T) {
+	rec := installFakeAgy(t, "envelope_then_hang")
+	resp, err := newAgy(t).Invoke(context.Background(), Request{
+		Role:    RoleAgent,
+		Agent:   "backend-lead",
+		Prompt:  "hi",
+		Timeout: 250 * time.Millisecond,
+	})
+	pid := readChildPID(t, rec)
+	if !errors.Is(err, ErrTimeout) {
+		t.Fatalf("errors.Is(err, ErrTimeout) = false; err = %v", err)
+	}
+	if resp.ConversationID != "conv-before-timeout" {
+		t.Errorf("ConversationID = %q, want conv-before-timeout", resp.ConversationID)
+	}
+	if resp.Usage.InputTokens != 77 || resp.Usage.OutputTokens != 13 ||
+		resp.Usage.ThinkingTokens != 4 || resp.Usage.CacheReadTokens != 50 ||
+		resp.Usage.Source != UsageReported {
+		t.Errorf("Usage = %+v, want {77 13 4 50 reported}", resp.Usage)
+	}
+	waitGone(t, pid)
+}
+
+func TestServeExec_PreservesAgyStatusError(t *testing.T) {
+	installFakeAgy(t, "invalid_model")
+	in, err := json.Marshal(Request{
+		Role:   RoleAgent,
+		Agent:  "backend-lead",
+		Prompt: "hi",
+		Model:  "does-not-exist",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var out bytes.Buffer
+	if err := ServeExec(context.Background(), NameAgyCLI, bytes.NewReader(in), &out); err != nil {
+		t.Fatalf("ServeExec: %v", err)
+	}
+	resp, derr := DecodeExecResult(out.Bytes())
+	if derr == nil {
+		t.Fatal("DecodeExecResult returned nil error, want *AgyStatusError")
+	}
+	var statusErr *AgyStatusError
+	if !errors.As(derr, &statusErr) {
+		t.Fatalf("expected *AgyStatusError across ServeExec, got %T: %v", derr, derr)
+	}
+	if statusErr.Status != "ERROR" || statusErr.ExitCode != 1 || !strings.Contains(statusErr.Message, "does-not-exist") {
+		t.Errorf("unexpected statusErr: %+v", statusErr)
+	}
+	if resp.Status != "ERROR" {
+		t.Errorf("resp.Status = %q, want ERROR", resp.Status)
+	}
+}
+
+func TestServeExec_AgyMultiTurnContinuity(t *testing.T) {
+	orig := agyConversationStateDir
+	agyConversationStateDir = t.TempDir()
+	t.Cleanup(func() { agyConversationStateDir = orig })
+
+	rec := installFakeAgy(t, "multi_turn")
+	wd := t.TempDir()
+
+	run := func(req Request) (Response, error) {
+		t.Helper()
+		in, err := json.Marshal(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var out bytes.Buffer
+		if err := ServeExec(context.Background(), NameAgyCLI, bytes.NewReader(in), &out); err != nil {
+			t.Fatalf("ServeExec: %v", err)
+		}
+		return DecodeExecResult(out.Bytes())
+	}
+
+	resp0, err := run(Request{Role: RoleAgent, Agent: "backend-lead", Prompt: "first", WorkDir: wd, Turn: 0})
+	if err != nil {
+		t.Fatalf("Turn 0 error: %v", err)
+	}
+	if resp0.ConversationID != "conv-turn-0" {
+		t.Fatalf("Turn 0 ConversationID = %q, want conv-turn-0", resp0.ConversationID)
+	}
+
+	if _, err := run(Request{Role: RoleAgent, Agent: "backend-lead", Prompt: "second", WorkDir: wd, Turn: 1}); err != nil {
+		t.Fatalf("Turn 1 error: %v", err)
+	}
+	argv2, err := os.ReadFile(filepath.Join(rec, "argv.2"))
+	if err != nil {
+		t.Fatalf("read argv.2: %v", err)
+	}
+	if !strings.Contains(string(argv2), "--conversation\nconv-turn-0\n") {
+		t.Errorf("Turn 1 missing --conversation conv-turn-0; got:\n%s", argv2)
+	}
+	if strings.Contains(string(argv2), "--continue\n") {
+		t.Errorf("Turn 1 must not use --continue; got:\n%s", argv2)
+	}
+
+	entries, err := os.ReadDir(wd)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 0 {
+		t.Errorf("WorkDir polluted with conversation state files: %v", entries)
 	}
 }

@@ -42,7 +42,7 @@ func TestAgyCLI_LeftoverChildNotAFailure(t *testing.T) {
 		Prompt: "p",
 	})
 	elapsed := time.Since(start)
-	readChildPID(t, rec)
+	pid := readChildPID(t, rec)
 
 	if elapsed >= timeoutReturnBound {
 		t.Errorf("call took %v, want < %v", elapsed, timeoutReturnBound)
@@ -56,4 +56,46 @@ func TestAgyCLI_LeftoverChildNotAFailure(t *testing.T) {
 	if resp.ExitCode != 0 {
 		t.Errorf("ExitCode = %d, want 0", resp.ExitCode)
 	}
+	waitGone(t, pid)
+}
+
+func TestAgyCLI_TimeoutKillsOrphanAfterLeaderExit(t *testing.T) {
+	rec := installFakeAgy(t, "orphan_after_leader_exit")
+	start := time.Now()
+	_, err := newAgy(t).Invoke(context.Background(), Request{
+		Role:    RoleAgent,
+		Agent:   "backend-lead",
+		Prompt:  "p",
+		Timeout: 250 * time.Millisecond,
+	})
+	elapsed := time.Since(start)
+	pid := readChildPID(t, rec)
+
+	if elapsed >= timeoutReturnBound {
+		t.Errorf("timed-out call took %v, want < %v", elapsed, timeoutReturnBound)
+	}
+	if !errors.Is(err, ErrTimeout) {
+		t.Errorf("errors.Is(err, ErrTimeout) = false; err = %v", err)
+	}
+	waitGone(t, pid)
+}
+
+func TestAgyCLI_StartupProbeTimeoutKillsChild(t *testing.T) {
+	orig := agyProbeTimeout
+	agyProbeTimeout = 150 * time.Millisecond
+	t.Cleanup(func() { agyProbeTimeout = orig })
+
+	rec := installFakeAgy(t, "probe_hang")
+	start := time.Now()
+	d := newAgy(t).StartupProbe()
+	elapsed := time.Since(start)
+	pid := readChildPID(t, rec)
+
+	if d != 0 {
+		t.Errorf("StartupProbe() = %v, want 0 on timeout", d)
+	}
+	if elapsed >= timeoutReturnBound {
+		t.Errorf("StartupProbe() took %v, want < %v", elapsed, timeoutReturnBound)
+	}
+	waitGone(t, pid)
 }

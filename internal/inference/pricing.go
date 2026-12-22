@@ -32,8 +32,11 @@ type Cost struct {
 // is Known with USD 0 whatever the model. Otherwise the model must be listed
 // (exact id) for the cost to be Known; an unlisted model, including the empty
 // model, yields {USD: 0, Known: false}. A nil or empty table prices nothing.
+// Note: pricing multipliers for thinking and cache-read tokens are tracked in
+// CO-006 (#6); until configured, calls with only those token classes must not
+// be reported as a known zero cost on unlisted models.
 func (t PriceTable) Cost(model string, u Usage) Cost {
-	if u.InputTokens == 0 && u.OutputTokens == 0 {
+	if u.InputTokens == 0 && u.OutputTokens == 0 && u.ThinkingTokens == 0 && u.CacheReadTokens == 0 {
 		return Cost{USD: 0, Known: true}
 	}
 	p, ok := t[model]

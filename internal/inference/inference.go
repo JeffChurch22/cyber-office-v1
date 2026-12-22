@@ -175,6 +175,8 @@ type Request struct {
 	//
 	//   - kiro-cli: adds --resume (continues the previous conversation in the
 	//     same working directory).
+	//   - agy: stores conversation_id per workspace/role/agent on Turn 0 and
+	//     passes --conversation <id> on Turn > 0 (fails loudly if absent).
 	//   - stub: answers with Stub.Turns[Turn].
 	//   - a future direct-API backend: keeps a message list keyed by the
 	//     conversation (e.g. WorkDir), starts a new list at Turn 0 and appends

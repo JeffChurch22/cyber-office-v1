@@ -76,6 +76,8 @@ type ExecEnvelope struct {
 	Error    string   `json:"error,omitempty"`
 	// Timeout is true when the backend error satisfied errors.Is(err, ErrTimeout).
 	Timeout bool `json:"timeout,omitempty"`
+	// StatusError preserves a typed *AgyStatusError across the helper boundary.
+	StatusError *AgyStatusError `json:"status_error,omitempty"`
 }
 
 // ServeExec reads one JSON Request from r, runs it on the backend registered
@@ -99,6 +101,11 @@ func ServeExec(ctx context.Context, name string, r io.Reader, w io.Writer) error
 	if invokeErr != nil {
 		env.Error = invokeErr.Error()
 		env.Timeout = errors.Is(invokeErr, ErrTimeout)
+		var agyErr *AgyStatusError
+		if errors.As(invokeErr, &agyErr) {
+			cp := *agyErr
+			env.StatusError = &cp
+		}
 	}
 
 	if err := json.NewEncoder(w).Encode(env); err != nil {
@@ -123,6 +130,8 @@ func DecodeExecResult(stdout []byte) (Response, error) {
 			msg = ErrTimeout.Error()
 		}
 		return env.Response, &invokeError{msg: msg, errs: []error{ErrTimeout}}
+	case env.StatusError != nil:
+		return env.Response, env.StatusError
 	case env.Error != "":
 		return env.Response, errors.New(env.Error)
 	}

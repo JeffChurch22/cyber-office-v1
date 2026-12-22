@@ -22,10 +22,12 @@ type CallRecord struct {
 	Step string `json:"step,omitempty"`
 	// Source says who wrote the record: SourceWorkspace for records imported
 	// from the agent workspace, empty (omitted) for records the harness made.
-	Source       string  `json:"source,omitempty"`
-	InputTokens  int     `json:"input_tokens"`
-	OutputTokens int     `json:"output_tokens"`
-	CostUSD      float64 `json:"cost_usd"`
+	Source          string  `json:"source,omitempty"`
+	InputTokens     int     `json:"input_tokens"`
+	OutputTokens    int     `json:"output_tokens"`
+	ThinkingTokens  int     `json:"thinking_tokens,omitempty"`
+	CacheReadTokens int     `json:"cache_read_tokens,omitempty"`
+	CostUSD         float64 `json:"cost_usd"`
 	// CostUnknown is true when CostUSD is 0 only because the model has no
 	// configured price. Such a CostUSD must not be summed as a real price.
 	// Omitted when false, so records written before this field read as known.
