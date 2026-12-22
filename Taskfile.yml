@@ -1,0 +1,169 @@
+version: '3'
+
+vars:
+  BINARY_NAME: kairon
+  BUILD_DIR: ./dist
+  VERSION_FILE: internal/version/version.json
+
+tasks:
+  update:
+    desc: Switch to main, pull latest, and build
+    cmds:
+      - git checkout main
+      - git pull
+      - task: build
+
+  build:
+    desc: Build the application with version metadata
+    cmds:
+      - mkdir -p {{.BUILD_DIR}}
+      - go build -ldflags "-X github.com/jbrinkman/kairon/internal/version.BuildDate={{.BUILD_TIME}} -X github.com/jbrinkman/kairon/internal/version.CommitHash={{.COMMIT_HASH}}" -o {{.BUILD_DIR}}/{{.BINARY_NAME}} ./cmd/kairon
+    vars:
+      BUILD_TIME:
+        sh: date -u +%Y-%m-%dT%H:%M:%SZ
+      COMMIT_HASH:
+        sh: git rev-parse --short HEAD 2>/dev/null || echo "dev"
+
+  test:
+    desc: Run all tests with coverage
+    cmds:
+      - go test -v -race -coverprofile=coverage.out ./...
+      - go tool cover -html=coverage.out -o coverage.html
+
+  dev:
+    desc: Development build (faster, no optimization)
+    cmds:
+      - go build -o {{.BINARY_NAME}} ./cmd/kairon
+
+  lint:
+    desc: Run linters and static analysis
+    cmds:
+      - go vet ./...
+
+  fmt:
+    desc: Format code
+    cmds:
+      - go fmt ./...
+
+  fmt:check:
+    desc: Check code formatting (fails if unformatted)
+    cmds:
+      - test -z "$(gofmt -l .)"
+
+  eval:selftest:
+    desc: Run the eval harness self-test with the deterministic stub backend (no model calls)
+    cmds:
+      - go run ./cmd/kairon eval --backend stub --evals-dir internal/eval/testdata/evals selftest
+
+  eval:selftest:sandbox:
+    desc: Run the eval self-test and the base-image/workspace checks natively and in a container sandbox and compare the results (needs Podman or Docker; skips with a message when no daemon is reachable)
+    cmds:
+      - KAIRON_EVAL_SANDBOX_SELFTEST=1 go test ./internal/eval/sandbox -run '^(TestBaseImage_ToolsOnlyNoMounts|TestEnsureBaseImage_ReusesExistingImage)$' -count=1 -v
+      - KAIRON_EVAL_SANDBOX_SELFTEST=1 go test ./internal/eval -run '^(TestSelftestSandbox|TestSandboxWorkspace|TestContainmentSandbox|TestContainmentContainerGH|TestProvenanceParitySandbox)$' -count=1 -v
+
+  eval:planner:
+    desc: Run the planner eval suite against both agents in the sandbox (interactive cases on planner, automated cases on planner-automated); needs kairon on PATH, a model backend and a container runtime. Pass -- --dry-run to print the commands only
+    cmds:
+      - bash scripts/eval-planner.sh {{.CLI_ARGS}}
+
+  sync:check:
+    desc: Verify template-synchronized files match their live counterparts
+    cmds:
+      - |
+        error=0
+        diff -rq .kiro/agents/ cmd/kairon/templates/kiro/agents/ || error=1
+        diff -rq .kairon/scripts/ cmd/kairon/templates/kairon/scripts/ || error=1
+        diff -rq .kairon/themes/ cmd/kairon/templates/kairon/themes/ || error=1
+        # fixtures/workspaces (per-case workspace fixtures) and fixtures/hidden are
+        # excluded from this bulk comparison; workspaces that ship in the templates
+        # are diffed one by one in the loop below. hidden/ stays live-only.
+        diff -rq --exclude=results --exclude=.DS_Store --exclude=tmp --exclude=workspaces --exclude=hidden .kairon/evals/ cmd/kairon/templates/kairon/evals/ || error=1
+        diff -rq .kiro/skills/sentinel-protocol/ cmd/kairon/templates/kiro/skills/sentinel-protocol/ || error=1
+        diff -rq .kiro/skills/planner-shared/ cmd/kairon/templates/kiro/skills/planner-shared/ || error=1
+        # Workspace fixtures that ship with the templates must match the live ones:
+        # a shipped case that sets `workspace:` fails to load without its fixture.
+        # A workspace absent from the templates stays live-only.
+        for d in cmd/kairon/templates/kairon/evals/fixtures/workspaces/*/; do
+          [ -d "$d" ] || continue
+          diff -rq ".kairon/evals/fixtures/workspaces/$(basename "$d")" "$d" || error=1
+        done
+
+        if [ $error -eq 0 ]; then
+          echo "✅ All template-synchronized files match"
+        else
+          echo ""
+          echo "❌ Template sync check failed"
+          echo "Run the sync commands from .kiro/skills/builder-conventions/SKILL.md to fix."
+          exit 1
+        fi
+
+  clean:
+    desc: Clean build artifacts
+    cmds:
+      - rm -rf {{.BUILD_DIR}}
+      - rm -f {{.BINARY_NAME}}
+      - rm -f coverage.out coverage.html
+
+  version:update:
+    desc: Update version number in version.json
+    prompt: This will update the version number. Continue?
+    cmds:
+      - |
+        echo "Current version: $(jq -r '.version' {{.VERSION_FILE}} 2>/dev/null || echo 'dev')"
+        read -p "Enter new version: " NEW_VERSION
+        if command -v jq >/dev/null 2>&1; then
+          jq --arg version "$NEW_VERSION" '.version = $version' {{.VERSION_FILE}} > {{.VERSION_FILE}}.tmp
+          mv {{.VERSION_FILE}}.tmp {{.VERSION_FILE}}
+          echo "Updated to version: $NEW_VERSION"
+        else
+          echo "Error: jq is required for version updates"
+          exit 1
+        fi
+
+  version:set:
+    desc: Set new version number
+    requires:
+      vars: [VERSION]
+    cmds:
+      - |
+        BUILD_TIME=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+        COMMIT_HASH=$(git rev-parse --short HEAD 2>/dev/null || echo "dev")
+        jq --arg version "{{.VERSION}}" \
+           --arg timestamp "$BUILD_TIME" \
+           --arg hash "$COMMIT_HASH" \
+           '.version = $version | .build_timestamp = $timestamp | .commit_hash = $hash' \
+           {{.VERSION_FILE}} > {{.VERSION_FILE}}.tmp
+        mv {{.VERSION_FILE}}.tmp {{.VERSION_FILE}}
+        echo "Updated to version: {{.VERSION}}"
+
+  build:release:
+    desc: Build release artifacts for all platforms
+    cmds:
+      - mkdir -p {{.BUILD_DIR}}/release
+      - task: build:macos
+      - task: build:linux:amd64
+      - task: build:linux:arm64
+
+  build:macos:
+    desc: Build for macOS arm64
+    cmds:
+      - GOOS=darwin GOARCH=arm64 go build -ldflags "-s -w -X github.com/jbrinkman/kairon/internal/version.BuildDate={{.BUILD_TIME}}" -o {{.BUILD_DIR}}/release/kairon ./cmd/kairon
+    vars:
+      BUILD_TIME:
+        sh: date -u +%Y-%m-%dT%H:%M:%SZ
+
+  build:linux:amd64:
+    desc: Build for Linux amd64
+    cmds:
+      - CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -ldflags "-s -w -X github.com/jbrinkman/kairon/internal/version.BuildDate={{.BUILD_TIME}}" -o {{.BUILD_DIR}}/release/kairon-linux-amd64 ./cmd/kairon
+    vars:
+      BUILD_TIME:
+        sh: date -u +%Y-%m-%dT%H:%M:%SZ
+
+  build:linux:arm64:
+    desc: Build for Linux arm64
+    cmds:
+      - CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -ldflags "-s -w -X github.com/jbrinkman/kairon/internal/version.BuildDate={{.BUILD_TIME}}" -o {{.BUILD_DIR}}/release/kairon-linux-arm64 ./cmd/kairon
+    vars:
+      BUILD_TIME:
+        sh: date -u +%Y-%m-%dT%H:%M:%SZ
