@@ -3,10 +3,12 @@ package inference
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -32,9 +34,10 @@ var ErrPromptTooLarge = errors.New("agy prompt exceeds argv size limit")
 // startup indefinitely. It is a package variable so tests can shorten it.
 var agyProbeTimeout = 5 * time.Second
 
-// agyConversationStateDir holds per-key conversation IDs for cross-process
-// ServeExec calls without polluting Request.WorkDir. Empty defaults to
-// filepath.Join(os.TempDir(), "kairon-agy-conversations").
+// agyConversationStateDir overrides the per-user directory holding conversation
+// IDs for cross-process ServeExec continuity without polluting Request.WorkDir.
+// When empty, resolveAgyConversationStateDir selects a per-user cache/config
+// directory (never an unverified shared os.TempDir path).
 var agyConversationStateDir string
 
 // AgyStatusError is returned when `agy --output-format json` reports a
@@ -117,28 +120,41 @@ func newAgyCLICommand(ctx context.Context, args []string) *exec.Cmd {
 }
 
 // runCommandWithGroupCleanup starts cmd in its process group, kills the entire
-// group if ctx finishes (even if the leader already exited while a descendant
-// holds stdout/stderr open), waits for exit, and kills any surviving members of
-// the group before returning so no descendant outlives the turn.
+// group if ctx finishes while cmd.Wait is still running (including when the
+// leader already exited while a descendant holds stdout/stderr open), and kills
+// any surviving pipe-holding members if Wait returns exec.ErrWaitDelay. Avoiding
+// an unconditional post-Wait SIGKILL after clean exits prevents signaling a
+// recycled PID after the group has already ceased to exist.
 func runCommandWithGroupCleanup(ctx context.Context, cmd *exec.Cmd) error {
 	if err := cmd.Start(); err != nil {
 		return err
 	}
 	pid := cmd.Process.Pid
+	var procMu sync.Mutex
+	waitReturned := false
 	waitDone := make(chan struct{})
 	watcherDone := make(chan struct{})
 	go func() {
 		defer close(watcherDone)
 		select {
 		case <-ctx.Done():
-			killProcessGroupID(pid)
+			procMu.Lock()
+			if !waitReturned {
+				killProcessGroupID(pid)
+			}
+			procMu.Unlock()
 		case <-waitDone:
 		}
 	}()
 	runErr := cmd.Wait()
+	procMu.Lock()
+	waitReturned = true
+	if errors.Is(runErr, exec.ErrWaitDelay) {
+		killProcessGroupID(pid)
+	}
+	procMu.Unlock()
 	close(waitDone)
 	<-watcherDone
-	killProcessGroupID(pid)
 	return runErr
 }
 
@@ -178,27 +194,259 @@ func AgyCLIArgs(req Request) ([]string, string) {
 	return args, strings.Join(display, " ")
 }
 
-func conversationKey(req Request) string {
-	wd := req.WorkDir
-	if wd != "" {
-		wd = filepath.Clean(wd)
+// canonicalWorkDir resolves workDir (or os.Getwd when empty) to an absolute,
+// symlink-resolved directory path so relative, absolute, and symlinked
+// spellings of the same workspace share one continuity key while identical
+// relative spellings in different process directories never collide.
+func canonicalWorkDir(workDir string) (string, error) {
+	var target string
+	var err error
+	if workDir == "" {
+		target, err = os.Getwd()
+		if err != nil {
+			return "", fmt.Errorf("agy backend: resolving working directory: %w", err)
+		}
+	} else {
+		target, err = filepath.Abs(workDir)
+		if err != nil {
+			return "", fmt.Errorf("agy backend: resolving WorkDir %q: %w", workDir, err)
+		}
 	}
-	return wd + "\x00" + string(req.Role) + "\x00" + req.Agent
+	canon, err := filepath.EvalSymlinks(target)
+	if err != nil {
+		return "", fmt.Errorf("agy backend: resolving WorkDir %q: %w", workDir, err)
+	}
+	fi, err := os.Stat(canon)
+	if err != nil {
+		return "", fmt.Errorf("agy backend: checking WorkDir %q: %w", workDir, err)
+	}
+	if !fi.IsDir() {
+		return "", fmt.Errorf("agy backend: WorkDir %q is not a directory", workDir)
+	}
+	return filepath.Clean(canon), nil
 }
 
-// agyConversationStatePath returns a deterministic state file path for
-// cross-process ServeExec continuity when req.WorkDir is set, keeping
-// empty-WorkDir invocations strictly in-memory to avoid collisions.
-func agyConversationStatePath(req Request, key string) string {
-	if strings.TrimSpace(req.WorkDir) == "" {
-		return ""
+func conversationKeyForDir(canonWD string, role Role, agent string) string {
+	return canonWD + "\x00" + string(role) + "\x00" + agent
+}
+
+func resolveAgyConversationStateDir() (string, error) {
+	if agyConversationStateDir != "" {
+		return filepath.Clean(agyConversationStateDir), nil
 	}
-	dir := agyConversationStateDir
-	if dir == "" {
-		dir = filepath.Join(os.TempDir(), "kairon-agy-conversations")
+	if cacheDir, err := os.UserCacheDir(); err == nil && cacheDir != "" {
+		return filepath.Join(cacheDir, "kairon", "agy-conversations"), nil
 	}
+	if cfgDir, err := os.UserConfigDir(); err == nil && cfgDir != "" {
+		return filepath.Join(cfgDir, "kairon", "agy-conversations"), nil
+	}
+	return fallbackAgyConversationStateDir()
+}
+
+func agyConversationStateFileName(key string) string {
 	sum := sha256.Sum256([]byte(key))
-	return filepath.Join(dir, fmt.Sprintf("%x.id", sum))
+	return fmt.Sprintf("%x.id", sum)
+}
+
+func openSafeStateRoot(create bool) (*os.Root, error) {
+	dir, err := resolveAgyConversationStateDir()
+	if err != nil {
+		return nil, err
+	}
+	fi, lerr := os.Lstat(dir)
+	if errors.Is(lerr, os.ErrNotExist) {
+		if !create {
+			return nil, os.ErrNotExist
+		}
+		if err := os.MkdirAll(filepath.Dir(dir), 0o700); err != nil {
+			return nil, fmt.Errorf("creating conversation state parent dir: %w", err)
+		}
+		if err := os.Mkdir(dir, 0o700); err != nil && !errors.Is(err, os.ErrExist) {
+			return nil, fmt.Errorf("creating conversation state dir: %w", err)
+		}
+		fi, lerr = os.Lstat(dir)
+	}
+	if lerr != nil {
+		return nil, lerr
+	}
+	if fi.Mode()&os.ModeSymlink != 0 {
+		return nil, fmt.Errorf("agy conversation state directory %q is a symlink", dir)
+	}
+	if !fi.IsDir() {
+		return nil, fmt.Errorf("agy conversation state path %q is not a directory", dir)
+	}
+	if err := checkSafeStateOwnerAndPerm(fi, dir, true); err != nil {
+		return nil, err
+	}
+
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		return nil, err
+	}
+	rfi, err := root.Stat(".")
+	if err != nil {
+		_ = root.Close()
+		return nil, err
+	}
+	if !os.SameFile(fi, rfi) {
+		_ = root.Close()
+		return nil, fmt.Errorf("agy conversation state directory %q changed while opening", dir)
+	}
+	if err := checkSafeStateOwnerAndPerm(rfi, dir, true); err != nil {
+		_ = root.Close()
+		return nil, err
+	}
+	return root, nil
+}
+
+func inspectSafeStateEntry(root *os.Root, fileName string) (bool, error) {
+	fi, err := root.Lstat(fileName)
+	if errors.Is(err, os.ErrNotExist) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	if fi.Mode()&os.ModeSymlink != 0 {
+		return false, fmt.Errorf("agy conversation state file %q is a symlink", fileName)
+	}
+	if !fi.Mode().IsRegular() {
+		return false, fmt.Errorf("agy conversation state file %q is not a regular file", fileName)
+	}
+	if err := checkSafeStateOwnerAndPerm(fi, fileName, false); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+func checkSafeStateSlot(key string) error {
+	root, err := openSafeStateRoot(true)
+	if err != nil {
+		return err
+	}
+	defer root.Close()
+	_, err = inspectSafeStateEntry(root, agyConversationStateFileName(key))
+	return err
+}
+
+func readSafeStateFile(key string) (string, error) {
+	root, err := openSafeStateRoot(false)
+	if errors.Is(err, os.ErrNotExist) {
+		return "", nil
+	}
+	if err != nil {
+		return "", err
+	}
+	defer root.Close()
+
+	fileName := agyConversationStateFileName(key)
+	exists, err := inspectSafeStateEntry(root, fileName)
+	if err != nil || !exists {
+		return "", err
+	}
+	f, err := root.OpenFile(fileName, os.O_RDONLY|stateOpenNoFollow, 0)
+	if err != nil {
+		return "", err
+	}
+	defer f.Close()
+
+	ffi, err := f.Stat()
+	if err != nil {
+		return "", err
+	}
+	if !ffi.Mode().IsRegular() {
+		return "", fmt.Errorf("agy conversation state file %q is not a regular file", fileName)
+	}
+	if err := checkSafeStateOwnerAndPerm(ffi, fileName, false); err != nil {
+		return "", err
+	}
+	data, err := io.ReadAll(io.LimitReader(f, 4096))
+	if err != nil {
+		return "", err
+	}
+	return strings.TrimSpace(string(data)), nil
+}
+
+func writeSafeStateFile(key, convID string) error {
+	root, err := openSafeStateRoot(true)
+	if err != nil {
+		return err
+	}
+	defer root.Close()
+
+	fileName := agyConversationStateFileName(key)
+	if _, err := inspectSafeStateEntry(root, fileName); err != nil {
+		return err
+	}
+
+	var rnd [8]byte
+	if _, err := rand.Read(rnd[:]); err != nil {
+		return err
+	}
+	tmpName := fmt.Sprintf(".%s.tmp.%x", fileName, rnd[:])
+	f, err := root.OpenFile(tmpName, os.O_WRONLY|os.O_CREATE|os.O_EXCL|stateOpenNoFollow, 0o600)
+	if err != nil {
+		return err
+	}
+	ffi, statErr := f.Stat()
+	var permErr error
+	if statErr == nil {
+		permErr = checkSafeStateOwnerAndPerm(ffi, tmpName, false)
+	}
+	_, writeErr := f.Write([]byte(convID))
+	closeErr := f.Close()
+	for _, e := range []error{statErr, permErr, writeErr, closeErr} {
+		if e != nil {
+			_ = root.Remove(tmpName)
+			return e
+		}
+	}
+
+	if _, err := inspectSafeStateEntry(root, fileName); err != nil {
+		_ = root.Remove(tmpName)
+		return err
+	}
+	if err := root.Rename(tmpName, fileName); err != nil {
+		_ = root.Remove(tmpName)
+		return err
+	}
+	return nil
+}
+
+func removeSafeStateFile(key string) error {
+	root, err := openSafeStateRoot(false)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	defer root.Close()
+
+	fileName := agyConversationStateFileName(key)
+	exists, err := inspectSafeStateEntry(root, fileName)
+	if err != nil {
+		return err
+	}
+	if !exists {
+		return nil
+	}
+	return root.Remove(fileName)
+}
+
+func (b *agyCLIBackend) clearConversationMemory(key string) {
+	b.mu.Lock()
+	delete(b.conversations, key)
+	b.mu.Unlock()
+}
+
+func (b *agyCLIBackend) storeConversationMemory(key, convID string) {
+	b.mu.Lock()
+	if b.conversations == nil {
+		b.conversations = make(map[string]string)
+	}
+	b.conversations[key] = convID
+	b.mu.Unlock()
 }
 
 func (b *agyCLIBackend) Invoke(ctx context.Context, req Request) (Response, error) {
@@ -296,19 +544,39 @@ func validateAgySuccessEnvelope(req Request, env agyJSONEnvelope) error {
 
 func (b *agyCLIBackend) invokeHeadless(parent context.Context, req Request) (Response, error) {
 	if err := validateAgyRequest(req); err != nil {
+		if req.Turn == 0 && req.Conversation == "" {
+			if canonWD, wdErr := canonicalWorkDir(req.WorkDir); wdErr == nil {
+				key := conversationKeyForDir(canonWD, req.Role, req.Agent)
+				b.clearConversationMemory(key)
+				_ = removeSafeStateFile(key)
+			}
+		}
 		return Response{}, err
 	}
 
-	key := conversationKey(req)
-	statePath := agyConversationStatePath(req, key)
+	canonWD, err := canonicalWorkDir(req.WorkDir)
+	if err != nil {
+		return Response{}, err
+	}
+	key := conversationKeyForDir(canonWD, req.Role, req.Agent)
+
+	// Validate state directory and destination slot before launching agy so
+	// permissive directories/files or symlinks fail closed even when an
+	// explicit Conversation is supplied.
+	if err := checkSafeStateSlot(key); err != nil {
+		return Response{}, fmt.Errorf("agy backend: conversation state validation failed: %w", err)
+	}
+
 	if req.Conversation == "" {
-		b.mu.Lock()
 		if req.Turn > 0 {
+			b.mu.Lock()
 			storedID := b.conversations[key]
 			b.mu.Unlock()
-			if storedID == "" && statePath != "" {
-				if data, err := os.ReadFile(statePath); err == nil {
-					storedID = strings.TrimSpace(string(data))
+			if storedID == "" {
+				var readErr error
+				storedID, readErr = readSafeStateFile(key)
+				if readErr != nil {
+					return Response{}, fmt.Errorf("agy backend: reading conversation state: %w", readErr)
 				}
 			}
 			if storedID == "" {
@@ -316,12 +584,9 @@ func (b *agyCLIBackend) invokeHeadless(parent context.Context, req Request) (Res
 			}
 			req.Conversation = storedID
 		} else {
-			delete(b.conversations, key)
-			b.mu.Unlock()
-			if statePath != "" {
-				if err := os.Remove(statePath); err != nil && !errors.Is(err, os.ErrNotExist) {
-					return Response{}, fmt.Errorf("agy backend: clearing stale conversation state: %w", err)
-				}
+			b.clearConversationMemory(key)
+			if err := removeSafeStateFile(key); err != nil {
+				return Response{}, fmt.Errorf("agy backend: clearing stale conversation state: %w", err)
 			}
 		}
 	}
@@ -345,7 +610,7 @@ func (b *agyCLIBackend) invokeHeadless(parent context.Context, req Request) (Res
 	args, command := AgyCLIArgs(req)
 	cmd := newAgyCLICommand(ctx, args)
 	if req.WorkDir != "" {
-		cmd.Dir = req.WorkDir
+		cmd.Dir = canonWD
 	}
 
 	resp := Response{Command: command, Model: req.Model}
@@ -379,7 +644,13 @@ func (b *agyCLIBackend) invokeHeadless(parent context.Context, req Request) (Res
 	// Check context termination first so parent cancellation unwraps to
 	// context.Canceled (not ErrTimeout), and timeouts preserve any complete
 	// envelope already written to stdout before a lingering child held it open.
+	// If that complete envelope was a semantically valid SUCCESS, also persist
+	// its conversation ID so backend-managed Turn > 0 continuity is not lost.
 	if ctxErr := ctx.Err(); ctxErr != nil {
+		if hasEnvelope && env.Status == "SUCCESS" && validateAgySuccessEnvelope(req, env) == nil {
+			b.storeConversationMemory(key, env.ConversationID)
+			_ = writeSafeStateFile(key, env.ConversationID)
+		}
 		if errors.Is(ctxErr, context.Canceled) {
 			return resp, &invokeError{
 				msg:  "agy invocation canceled",
@@ -400,7 +671,7 @@ func (b *agyCLIBackend) invokeHeadless(parent context.Context, req Request) (Res
 
 	// Normal exit with a lingering descendant holding stdout/stderr open is
 	// not a failure (mirrors kirocli.go); runCommandWithGroupCleanup already
-	// killed the process group before returning here.
+	// killed the process group when Wait returned exec.ErrWaitDelay.
 	if errors.Is(runErr, exec.ErrWaitDelay) && ctx.Err() == nil {
 		runErr = nil
 	}
@@ -419,19 +690,9 @@ func (b *agyCLIBackend) invokeHeadless(parent context.Context, req Request) (Res
 		if runErr != nil {
 			return resp, fmt.Errorf("agy invocation failed: %w", runErr)
 		}
-		b.mu.Lock()
-		if b.conversations == nil {
-			b.conversations = make(map[string]string)
-		}
-		b.conversations[key] = env.ConversationID
-		b.mu.Unlock()
-		if statePath != "" {
-			if err := os.MkdirAll(filepath.Dir(statePath), 0o700); err != nil {
-				return resp, fmt.Errorf("agy backend: creating conversation state dir: %w", err)
-			}
-			if err := os.WriteFile(statePath, []byte(env.ConversationID), 0o600); err != nil {
-				return resp, fmt.Errorf("agy backend: writing conversation state: %w", err)
-			}
+		b.storeConversationMemory(key, env.ConversationID)
+		if err := writeSafeStateFile(key, env.ConversationID); err != nil {
+			return resp, fmt.Errorf("agy backend: writing conversation state: %w", err)
 		}
 		return resp, nil
 	}

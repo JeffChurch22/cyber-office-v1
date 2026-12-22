@@ -3,9 +3,14 @@
 package inference
 
 import (
+	"fmt"
+	"os"
 	"os/exec"
+	"path/filepath"
 	"syscall"
 )
+
+const stateOpenNoFollow = syscall.O_NOFOLLOW
 
 // setProcessGroup runs cmd in its own process group and makes context
 // cancellation kill the whole group. Without this, killing only the `sh -c`
@@ -29,4 +34,24 @@ func killProcessGroupID(pid int) {
 	if pid > 0 {
 		_ = syscall.Kill(-pid, syscall.SIGKILL)
 	}
+}
+
+func fallbackAgyConversationStateDir() (string, error) {
+	return filepath.Join(os.TempDir(), fmt.Sprintf("kairon-agy-conversations-%d", os.Getuid())), nil
+}
+
+func checkSafeStateOwnerAndPerm(fi os.FileInfo, label string, isDir bool) error {
+	kind := "file"
+	if isDir {
+		kind = "directory"
+	}
+	if st, ok := fi.Sys().(*syscall.Stat_t); ok {
+		if int(st.Uid) != os.Getuid() {
+			return fmt.Errorf("agy conversation state %s %q is owned by uid %d (want %d)", kind, label, st.Uid, os.Getuid())
+		}
+	}
+	if perm := fi.Mode().Perm(); perm&0o077 != 0 {
+		return fmt.Errorf("agy conversation state %s %q has unsafe permissions %04o (group/other access prohibited)", kind, label, perm)
+	}
+	return nil
 }

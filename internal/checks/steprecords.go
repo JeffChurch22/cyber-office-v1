@@ -125,6 +125,10 @@ func parseStepRecord(line []byte) (inference.CallRecord, error) {
 		return rec, fmt.Errorf("negative input_tokens (%d)", rec.InputTokens)
 	case rec.OutputTokens < 0:
 		return rec, fmt.Errorf("negative output_tokens (%d)", rec.OutputTokens)
+	case rec.ThinkingTokens < 0:
+		return rec, fmt.Errorf("negative thinking_tokens (%d)", rec.ThinkingTokens)
+	case rec.CacheReadTokens < 0:
+		return rec, fmt.Errorf("negative cache_read_tokens (%d)", rec.CacheReadTokens)
 	case rec.CostUSD < 0:
 		return rec, fmt.Errorf("negative cost_usd (%v)", rec.CostUSD)
 	case rec.DurationMS < 0:

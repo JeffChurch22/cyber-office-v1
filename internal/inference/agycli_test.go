@@ -20,6 +20,10 @@ func installFakeAgy(t *testing.T, mode string) string {
 	t.Helper()
 	binDir := t.TempDir()
 	recDir := t.TempDir()
+	stateDir := filepath.Join(t.TempDir(), "agy-state")
+	origStateDir := agyConversationStateDir
+	agyConversationStateDir = stateDir
+	t.Cleanup(func() { agyConversationStateDir = origStateDir })
 
 	script := `#!/bin/sh
 mode="` + mode + `"
@@ -582,10 +586,16 @@ func TestAgyCLI_ParentDeadlineEarlierThanRequestTimeout(t *testing.T) {
 
 func TestAgyCLI_TimeoutPreservesCompleteEnvelope(t *testing.T) {
 	rec := installFakeAgy(t, "envelope_then_hang")
-	resp, err := newAgy(t).Invoke(context.Background(), Request{
+	sharedStateDir := agyConversationStateDir
+	wd := t.TempDir()
+	b := newAgy(t)
+
+	resp, err := b.Invoke(context.Background(), Request{
 		Role:    RoleAgent,
 		Agent:   "backend-lead",
 		Prompt:  "hi",
+		WorkDir: wd,
+		Turn:    0,
 		Timeout: 250 * time.Millisecond,
 	})
 	pid := readChildPID(t, rec)
@@ -601,16 +611,32 @@ func TestAgyCLI_TimeoutPreservesCompleteEnvelope(t *testing.T) {
 		t.Errorf("Usage = %+v, want {77 13 4 50 reported}", resp.Usage)
 	}
 	waitGone(t, pid)
+
+	// Because Turn 0 emitted a valid SUCCESS envelope before hanging, both
+	// in-memory and cross-process Turn 1 continuity must preserve that ID.
+	rec2 := installFakeAgy(t, "multi_turn")
+	agyConversationStateDir = sharedStateDir
+	if _, err := b.Invoke(context.Background(), Request{
+		Role:    RoleAgent,
+		Agent:   "backend-lead",
+		Prompt:  "follow-up in-process",
+		WorkDir: wd,
+		Turn:    1,
+	}); err != nil {
+		t.Fatalf("Turn 1 after timeout-with-envelope error: %v", err)
+	}
+	argv1, err := os.ReadFile(filepath.Join(rec2, "argv.1"))
+	if err != nil {
+		t.Fatalf("read argv.1: %v", err)
+	}
+	if !strings.Contains(string(argv1), "--conversation\nconv-before-timeout\n") {
+		t.Errorf("Turn 1 did not resume conv-before-timeout; got:\n%s", argv1)
+	}
 }
 
-func TestServeExec_PreservesAgyStatusError(t *testing.T) {
-	installFakeAgy(t, "invalid_model")
-	in, err := json.Marshal(Request{
-		Role:   RoleAgent,
-		Agent:  "backend-lead",
-		Prompt: "hi",
-		Model:  "does-not-exist",
-	})
+func runServeExecAgy(t *testing.T, req Request) (Response, error) {
+	t.Helper()
+	in, err := json.Marshal(req)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -618,7 +644,17 @@ func TestServeExec_PreservesAgyStatusError(t *testing.T) {
 	if err := ServeExec(context.Background(), NameAgyCLI, bytes.NewReader(in), &out); err != nil {
 		t.Fatalf("ServeExec: %v", err)
 	}
-	resp, derr := DecodeExecResult(out.Bytes())
+	return DecodeExecResult(out.Bytes())
+}
+
+func TestServeExec_PreservesAgyStatusError(t *testing.T) {
+	installFakeAgy(t, "invalid_model")
+	resp, derr := runServeExecAgy(t, Request{
+		Role:   RoleAgent,
+		Agent:  "backend-lead",
+		Prompt: "hi",
+		Model:  "does-not-exist",
+	})
 	if derr == nil {
 		t.Fatal("DecodeExecResult returned nil error, want *AgyStatusError")
 	}
@@ -635,27 +671,10 @@ func TestServeExec_PreservesAgyStatusError(t *testing.T) {
 }
 
 func TestServeExec_AgyMultiTurnContinuity(t *testing.T) {
-	orig := agyConversationStateDir
-	agyConversationStateDir = t.TempDir()
-	t.Cleanup(func() { agyConversationStateDir = orig })
-
 	rec := installFakeAgy(t, "multi_turn")
 	wd := t.TempDir()
 
-	run := func(req Request) (Response, error) {
-		t.Helper()
-		in, err := json.Marshal(req)
-		if err != nil {
-			t.Fatal(err)
-		}
-		var out bytes.Buffer
-		if err := ServeExec(context.Background(), NameAgyCLI, bytes.NewReader(in), &out); err != nil {
-			t.Fatalf("ServeExec: %v", err)
-		}
-		return DecodeExecResult(out.Bytes())
-	}
-
-	resp0, err := run(Request{Role: RoleAgent, Agent: "backend-lead", Prompt: "first", WorkDir: wd, Turn: 0})
+	resp0, err := runServeExecAgy(t, Request{Role: RoleAgent, Agent: "backend-lead", Prompt: "first", WorkDir: wd, Turn: 0})
 	if err != nil {
 		t.Fatalf("Turn 0 error: %v", err)
 	}
@@ -663,7 +682,7 @@ func TestServeExec_AgyMultiTurnContinuity(t *testing.T) {
 		t.Fatalf("Turn 0 ConversationID = %q, want conv-turn-0", resp0.ConversationID)
 	}
 
-	if _, err := run(Request{Role: RoleAgent, Agent: "backend-lead", Prompt: "second", WorkDir: wd, Turn: 1}); err != nil {
+	if _, err := runServeExecAgy(t, Request{Role: RoleAgent, Agent: "backend-lead", Prompt: "second", WorkDir: wd, Turn: 1}); err != nil {
 		t.Fatalf("Turn 1 error: %v", err)
 	}
 	argv2, err := os.ReadFile(filepath.Join(rec, "argv.2"))
@@ -684,4 +703,302 @@ func TestServeExec_AgyMultiTurnContinuity(t *testing.T) {
 	if len(entries) != 0 {
 		t.Errorf("WorkDir polluted with conversation state files: %v", entries)
 	}
+}
+
+func TestServeExec_AgyMultiTurnEmptyWorkDir(t *testing.T) {
+	rec := installFakeAgy(t, "multi_turn")
+	cwd := t.TempDir()
+	t.Chdir(cwd)
+
+	resp0, err := runServeExecAgy(t, Request{Role: RoleAgent, Agent: "backend-lead", Prompt: "first", Turn: 0})
+	if err != nil {
+		t.Fatalf("Turn 0 error: %v", err)
+	}
+	if resp0.ConversationID != "conv-turn-0" {
+		t.Fatalf("Turn 0 ConversationID = %q, want conv-turn-0", resp0.ConversationID)
+	}
+
+	if _, err := runServeExecAgy(t, Request{Role: RoleAgent, Agent: "backend-lead", Prompt: "second", Turn: 1}); err != nil {
+		t.Fatalf("Turn 1 with empty WorkDir error: %v", err)
+	}
+	argv2, err := os.ReadFile(filepath.Join(rec, "argv.2"))
+	if err != nil {
+		t.Fatalf("read argv.2: %v", err)
+	}
+	if !strings.Contains(string(argv2), "--conversation\nconv-turn-0\n") {
+		t.Errorf("Turn 1 missing --conversation conv-turn-0; got:\n%s", argv2)
+	}
+	entries, err := os.ReadDir(cwd)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 0 {
+		t.Errorf("cwd polluted with conversation state files: %v", entries)
+	}
+}
+
+func TestAgyCLI_WorkDirCanonicalization(t *testing.T) {
+	t.Run("relative_absolute_and_symlink_share_continuity", func(t *testing.T) {
+		rec := installFakeAgy(t, "multi_turn")
+		parent := t.TempDir()
+		realWD := filepath.Join(parent, "real-ws")
+		if err := os.MkdirAll(realWD, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		linkWD := filepath.Join(parent, "link-ws")
+		if err := os.Symlink(realWD, linkWD); err != nil {
+			t.Skipf("symlinks unavailable: %v", err)
+		}
+		t.Chdir(parent)
+
+		// Turn 0 via relative spelling.
+		if _, err := runServeExecAgy(t, Request{
+			Role: RoleAgent, Agent: "backend-lead", Prompt: "t0", WorkDir: "real-ws", Turn: 0,
+		}); err != nil {
+			t.Fatalf("Turn 0 (relative) error: %v", err)
+		}
+		// Turn 1 via absolute spelling.
+		if _, err := runServeExecAgy(t, Request{
+			Role: RoleAgent, Agent: "backend-lead", Prompt: "t1", WorkDir: realWD, Turn: 1,
+		}); err != nil {
+			t.Fatalf("Turn 1 (absolute) error: %v", err)
+		}
+		// Turn 2 via symlinked spelling.
+		if _, err := runServeExecAgy(t, Request{
+			Role: RoleAgent, Agent: "backend-lead", Prompt: "t2", WorkDir: linkWD, Turn: 2,
+		}); err != nil {
+			t.Fatalf("Turn 2 (symlink) error: %v", err)
+		}
+
+		for _, file := range []string{"argv.2", "argv.3"} {
+			argv, err := os.ReadFile(filepath.Join(rec, file))
+			if err != nil {
+				t.Fatalf("read %s: %v", file, err)
+			}
+			if !strings.Contains(string(argv), "--conversation\nconv-turn-0\n") {
+				t.Errorf("%s missing --conversation conv-turn-0; got:\n%s", file, argv)
+			}
+		}
+	})
+
+	t.Run("same_relative_workdir_in_different_cwds_do_not_collide", func(t *testing.T) {
+		installFakeAgy(t, "multi_turn")
+		dirA := t.TempDir()
+		dirB := t.TempDir()
+		if err := os.MkdirAll(filepath.Join(dirA, "workspace"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(filepath.Join(dirB, "workspace"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+
+		t.Chdir(dirA)
+		if _, err := runServeExecAgy(t, Request{
+			Role: RoleAgent, Agent: "backend-lead", Prompt: "in A", WorkDir: "workspace", Turn: 0,
+		}); err != nil {
+			t.Fatalf("Turn 0 in dirA error: %v", err)
+		}
+
+		t.Chdir(dirB)
+		if _, err := runServeExecAgy(t, Request{
+			Role: RoleAgent, Agent: "backend-lead", Prompt: "in B", WorkDir: "workspace", Turn: 1,
+		}); err == nil {
+			t.Fatal("expected Turn 1 in dirB with relative WorkDir 'workspace' to fail, but it inherited dirA's conversation")
+		}
+	})
+}
+
+func TestAgyCLI_RejectedTurnZeroClearsPriorConversation(t *testing.T) {
+	cases := []struct {
+		name string
+		bad  func(wd string) Request
+	}{
+		{
+			name: "oversized_prompt",
+			bad: func(wd string) Request {
+				return Request{
+					Role:    RoleAgent,
+					Agent:   "backend-lead",
+					Prompt:  strings.Repeat("x", MaxAgyArgvPromptBytes+1),
+					WorkDir: wd,
+					Turn:    0,
+				}
+			},
+		},
+		{
+			name: "non_nil_tool_trust",
+			bad: func(wd string) Request {
+				return Request{
+					Role:      RoleAgent,
+					Agent:     "backend-lead",
+					Prompt:    "reset",
+					WorkDir:   wd,
+					Turn:      0,
+					ToolTrust: NewToolTrust(nil),
+				}
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			installFakeAgy(t, "multi_turn")
+			wd := t.TempDir()
+			b := newAgy(t)
+
+			if _, err := b.Invoke(context.Background(), Request{
+				Role: RoleAgent, Agent: "backend-lead", Prompt: "first", WorkDir: wd, Turn: 0,
+			}); err != nil {
+				t.Fatalf("initial Turn 0 error: %v", err)
+			}
+
+			if _, err := b.Invoke(context.Background(), tc.bad(wd)); err == nil {
+				t.Fatal("expected validation error on rejected Turn 0, got nil")
+			}
+
+			// In-process Turn 1 must fail loudly rather than resuming the old conversation.
+			if _, err := b.Invoke(context.Background(), Request{
+				Role: RoleAgent, Agent: "backend-lead", Prompt: "after rejected turn 0", WorkDir: wd, Turn: 1,
+			}); err == nil {
+				t.Fatal("expected in-process Turn 1 after rejected Turn 0 to fail, got nil")
+			}
+
+			// Cross-process ServeExec Turn 1 must also fail loudly.
+			if _, err := runServeExecAgy(t, Request{
+				Role: RoleAgent, Agent: "backend-lead", Prompt: "after rejected turn 0 via helper", WorkDir: wd, Turn: 1,
+			}); err == nil {
+				t.Fatal("expected ServeExec Turn 1 after rejected Turn 0 to fail, got nil")
+			}
+		})
+	}
+}
+
+func TestAgyCLI_StateHardening(t *testing.T) {
+	t.Run("default_state_dir_uses_per_user_cache", func(t *testing.T) {
+		orig := agyConversationStateDir
+		agyConversationStateDir = ""
+		t.Cleanup(func() { agyConversationStateDir = orig })
+
+		fakeCache := t.TempDir()
+		t.Setenv("XDG_CACHE_HOME", fakeCache)
+
+		got, err := resolveAgyConversationStateDir()
+		if err != nil {
+			t.Fatalf("resolveAgyConversationStateDir() error: %v", err)
+		}
+		wantPrefix := filepath.Join(fakeCache, "kairon")
+		if !strings.HasPrefix(got, wantPrefix+string(filepath.Separator)) {
+			t.Errorf("state dir = %q, want under %q (not shared os.TempDir)", got, wantPrefix)
+		}
+	})
+
+	t.Run("rejects_permissive_state_directory", func(t *testing.T) {
+		rec := installFakeAgy(t, "success")
+		if err := os.MkdirAll(agyConversationStateDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(agyConversationStateDir, 0o777); err != nil {
+			t.Fatal(err)
+		}
+		_, err := newAgy(t).Invoke(context.Background(), Request{
+			Role:    RoleAgent,
+			Agent:   "backend-lead",
+			Prompt:  "hi",
+			WorkDir: t.TempDir(),
+		})
+		if err == nil {
+			t.Fatal("expected error for world-writable state directory, got nil")
+		}
+		assertNoSpawn(t, rec)
+	})
+
+	t.Run("rejects_permissive_state_file", func(t *testing.T) {
+		rec := installFakeAgy(t, "success")
+		wd := t.TempDir()
+		canonWD, err := canonicalWorkDir(wd)
+		if err != nil {
+			t.Fatal(err)
+		}
+		key := conversationKeyForDir(canonWD, RoleAgent, "backend-lead")
+		if err := os.MkdirAll(agyConversationStateDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		sf := filepath.Join(agyConversationStateDir, agyConversationStateFileName(key))
+		if err := os.WriteFile(sf, []byte("planted-id"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(sf, 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		for _, turn := range []int{0, 1} {
+			if _, err := runServeExecAgy(t, Request{
+				Role: RoleAgent, Agent: "backend-lead", Prompt: "hi", WorkDir: wd, Turn: turn,
+			}); err == nil {
+				t.Fatalf("Turn %d: expected error for permissive state file, got nil", turn)
+			}
+		}
+		assertNoSpawn(t, rec)
+	})
+
+	t.Run("rejects_symlinked_state_directory", func(t *testing.T) {
+		rec := installFakeAgy(t, "success")
+		realDir := t.TempDir()
+		if err := os.Chmod(realDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		linkDir := filepath.Join(t.TempDir(), "state-link")
+		if err := os.Symlink(realDir, linkDir); err != nil {
+			t.Skipf("symlinks unavailable: %v", err)
+		}
+		agyConversationStateDir = linkDir
+
+		if _, err := newAgy(t).Invoke(context.Background(), Request{
+			Role: RoleAgent, Agent: "backend-lead", Prompt: "hi", WorkDir: t.TempDir(),
+		}); err == nil {
+			t.Fatal("expected error for symlinked state directory, got nil")
+		}
+		assertNoSpawn(t, rec)
+	})
+
+	t.Run("rejects_symlinked_state_file_without_clobbering_target", func(t *testing.T) {
+		rec := installFakeAgy(t, "success")
+		wd := t.TempDir()
+		canonWD, err := canonicalWorkDir(wd)
+		if err != nil {
+			t.Fatal(err)
+		}
+		key := conversationKeyForDir(canonWD, RoleAgent, "backend-lead")
+		if err := os.MkdirAll(agyConversationStateDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+
+		victim := filepath.Join(t.TempDir(), "victim.txt")
+		if err := os.WriteFile(victim, []byte("keep-me"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		sf := filepath.Join(agyConversationStateDir, agyConversationStateFileName(key))
+		if err := os.Symlink(victim, sf); err != nil {
+			t.Skipf("symlinks unavailable: %v", err)
+		}
+
+		for _, req := range []Request{
+			{Role: RoleAgent, Agent: "backend-lead", Prompt: "t0", WorkDir: wd, Turn: 0},
+			{Role: RoleAgent, Agent: "backend-lead", Prompt: "t1", WorkDir: wd, Turn: 1},
+			{Role: RoleAgent, Agent: "backend-lead", Prompt: "explicit", WorkDir: wd, Conversation: "conv-explicit"},
+		} {
+			if _, err := runServeExecAgy(t, req); err == nil {
+				t.Fatalf("expected symlinked state file to fail for req (Turn=%d Conversation=%q), got nil", req.Turn, req.Conversation)
+			}
+		}
+		assertNoSpawn(t, rec)
+
+		gotVictim, err := os.ReadFile(victim)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if string(gotVictim) != "keep-me" {
+			t.Fatalf("symlink target was modified: got %q, want %q", string(gotVictim), "keep-me")
+		}
+	})
 }
