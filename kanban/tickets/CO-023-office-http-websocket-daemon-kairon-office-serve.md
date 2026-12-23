@@ -25,11 +25,11 @@ blocks: ["CO-024", "CO-025", "CO-026"]
 
 ## Summary
 
-Add a local loopback HTTP + WebSocket server (`kairon office serve`) exposing all three board projections, seat telemetry, live `agy` `step_update` streams, staged scene snapshots, knock queue actions, CEO door toggle, and direct CEO-to-seat tasking logged into Boss awareness.
+Add a local loopback HTTP + WebSocket server (`kairon office serve`) exposing all three board projections, seat telemetry, live `agy` `step_update` streams, staged scene snapshots, knock queue actions, CEO door toggle, and direct CEO-to-seat tasking logged into Boss awareness. Also exposes a lightweight Hermes3D `custom` HTTP runtime adapter so an unmodified `iamlukethedev/Hermes3D` frontend can visually inspect live `agy` agents immediately after M4.
 
 ## Technical Spec
 
-Create `internal/server/daemon.go`, `routes.go`, `ws.go`, and wire CLI subcommand `cmd/kairon/cmd/office.go`. Bind strictly to `127.0.0.1` by default (optional local token auth). REST endpoints: `/api/state/snapshot`, `/api/boards/{rollup,company,department/:name}`, `/api/tickets`, `/api/knocks` (`POST wave-in|bounce|mark-invalid`), `/api/ceo/door`, `/api/standup`, `/api/audits`, `/api/successions`, `/api/seats/:id/task` (automatically logs `ceo.direct_task` into Boss awareness feed). WebSocket `/ws/office` broadcasts typed incremental events (`event.seq` cursor for reconnect catch-up).
+Create `internal/server/daemon.go`, `routes.go`, `ws.go`, and wire CLI subcommand `cmd/kairon/cmd/office.go`. Bind strictly to `127.0.0.1` by default (optional local token auth). REST endpoints: `/api/state/snapshot`, `/api/boards/{rollup,company,department/:name}`, `/api/tickets`, `/api/knocks` (`POST wave-in|bounce|mark-invalid`), `/api/ceo/door`, `/api/standup`, `/api/audits`, `/api/successions`, `/api/seats/:id/task` (automatically logs `ceo.direct_task` into Boss awareness feed). WebSocket `/ws/office` broadcasts typed incremental events (`event.seq` cursor for reconnect catch-up). Add a thin Hermes3D `custom` runtime adapter (`internal/server/hermes3d.go`) exposing `GET /health`, `GET /state`, `GET /registry`, `POST /v1/chat/completions`, plus `agents.message` / `agents.handoff` bridging backed strictly by Cyber Office's SQLite event store and `agy` runtime (no Next.js server or `~/.hermes` state).
 
 ## Kairon Reference Paths
 
@@ -42,6 +42,7 @@ Create `internal/server/daemon.go`, `routes.go`, `ws.go`, and wire CLI subcomman
 - Dec 20 (PC screen first, live office state)
 - Dec 21 #8 (CEO office open/closed door; direct tasking logged to Boss)
 - Dec 21 #9 & #11 (Live boards & knock queue)
+- Dec 23 (Hybrid Hermes3D MIT visual adapter; Go daemon stays source of truth)
 
 ## Dependencies
 
@@ -54,7 +55,8 @@ Create `internal/server/daemon.go`, `routes.go`, `ws.go`, and wire CLI subcomman
 - [ ] WebSocket reconnect with `?since_seq=N` replays missed events deterministically with zero duplicates.
 - [ ] Direct CEO tasking to Backend Lead logs a visible `ceo.direct_task` notification in Boss awareness state.
 - [ ] Graceful SIGINT/SIGTERM shuts down HTTP/WS listeners and persists active seat states cleanly.
+- [ ] Hermes3D `custom` runtime adapter endpoints (`GET /health`, `GET /state`, `GET /registry`, `POST /v1/chat/completions`, `agents.message`/`agents.handoff`) return live seat/state projections from the SQLite event store with the Go daemon as the sole source of truth.
 
 ## QA Handoff Verification
 
-Run `go test -race ./internal/server/...` covering REST contracts, WS sequence catch-up, Boss awareness logging on direct tasking, and localhost origin checks.
+Run `go test -race ./internal/server/...` covering REST contracts, WS sequence catch-up, Boss awareness logging on direct tasking, localhost origin checks, and Hermes3D `custom` runtime adapter routes.
