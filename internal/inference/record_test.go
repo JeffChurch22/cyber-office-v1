@@ -188,3 +188,48 @@ func TestCallRecord_LegacyJSONDecodesAsKnown(t *testing.T) {
 		t.Error("JSON without cost_unknown must decode as known cost")
 	}
 }
+
+func TestCallRecord_ThinkingAndCacheTokensJSON(t *testing.T) {
+	// Zero values must be omitted for backwards compatibility.
+	b, err := json.Marshal(CallRecord{Role: "agent", Model: "m", InputTokens: 10, OutputTokens: 5})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var m map[string]any
+	if err := json.Unmarshal(b, &m); err != nil {
+		t.Fatal(err)
+	}
+	for _, k := range []string{"thinking_tokens", "cache_read_tokens"} {
+		if _, ok := m[k]; ok {
+			t.Errorf("%s must be omitted when zero: %s", k, b)
+		}
+	}
+
+	// Non-zero values must marshal under expected keys and round-trip.
+	in := CallRecord{
+		Role:            "agent",
+		Model:           "m",
+		InputTokens:     100,
+		OutputTokens:    20,
+		ThinkingTokens:  12,
+		CacheReadTokens: 80,
+	}
+	b, err = json.Marshal(in)
+	if err != nil {
+		t.Fatal(err)
+	}
+	m = nil
+	if err := json.Unmarshal(b, &m); err != nil {
+		t.Fatal(err)
+	}
+	if m["thinking_tokens"] != float64(12) || m["cache_read_tokens"] != float64(80) {
+		t.Errorf("unexpected token fields in %s", b)
+	}
+	var out CallRecord
+	if err := json.Unmarshal(b, &out); err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(in, out) {
+		t.Errorf("round trip mismatch:\n in=%+v\nout=%+v", in, out)
+	}
+}

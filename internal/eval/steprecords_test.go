@@ -48,7 +48,7 @@ func TestReadStepRecordsValidLines(t *testing.T) {
 	dir := t.TempDir()
 	// A blank line is skipped; the harness forces source=workspace whatever the
 	// file claims; an empty role means agent; unknown fields are tolerated.
-	writeCalls(t, dir, recA+"\n\n"+strings.Replace(recB, `{"agent"`, `{"source":"harness","extra":1,"agent"`, 1)+"\n")
+	writeCalls(t, dir, recA+"\n\n"+strings.Replace(recB, `{"agent"`, `{"source":"harness","extra":1,"thinking_tokens":7,"cache_read_tokens":19,"agent"`, 1)+"\n")
 	recs, err := readStepRecords(dir)
 	if err != nil {
 		t.Fatal(err)
@@ -60,7 +60,7 @@ func TestReadStepRecordsValidLines(t *testing.T) {
 	if a.Agent != "selftest-step-a" || a.Step != "design" || a.Role != "agent" || a.InputTokens != 10 || a.OutputTokens != 5 || a.Estimated {
 		t.Errorf("record A = %+v", a)
 	}
-	if b.Agent != "selftest-step-b" || b.Step != "build" || b.Role != "agent" || !b.Estimated {
+	if b.Agent != "selftest-step-b" || b.Step != "build" || b.Role != "agent" || !b.Estimated || b.ThinkingTokens != 7 || b.CacheReadTokens != 19 {
 		t.Errorf("record B = %+v", b)
 	}
 	for i, r := range recs {
@@ -85,6 +85,8 @@ func TestReadStepRecordsMalformedNamesLine(t *testing.T) {
 		{"judge role", recA + "\n" + `{"role":"judge","agent":"a","step":"s"}` + "\n", "line 2", "role"},
 		{"negative input tokens", `{"agent":"a","step":"s","input_tokens":-1}` + "\n", "line 1", "negative"},
 		{"negative output tokens", `{"agent":"a","step":"s","output_tokens":-1}` + "\n", "line 1", "negative"},
+		{"negative thinking tokens", `{"agent":"a","step":"s","thinking_tokens":-1}` + "\n", "line 1", "negative"},
+		{"negative cache read tokens", `{"agent":"a","step":"s","cache_read_tokens":-2}` + "\n", "line 1", "negative"},
 		{"negative cost", `{"agent":"a","step":"s","cost_usd":-0.5}` + "\n", "line 1", "negative"},
 		{"negative duration", `{"agent":"a","step":"s","duration_ms":-5}` + "\n", "line 1", "negative"},
 		{"wrong type", `{"agent":"a","step":"s","input_tokens":"ten"}` + "\n", "line 1", ""},

@@ -7,7 +7,7 @@ import (
 )
 
 func TestNew_KnownBackends(t *testing.T) {
-	for _, name := range []string{"kiro-cli", "stub"} {
+	for _, name := range []string{"agy", "kiro-cli", "stub"} {
 		b, err := New(name)
 		if err != nil {
 			t.Fatalf("New(%q) error: %v", name, err)
@@ -26,7 +26,7 @@ func TestNew_UnknownBackend(t *testing.T) {
 	if b != nil {
 		t.Errorf("expected nil backend, got %v", b)
 	}
-	want := `unknown backend "nope"; valid backends: kiro-cli, stub`
+	want := `unknown backend "nope"; valid backends: agy, kiro-cli, stub`
 	if err.Error() != want {
 		t.Errorf("error = %q, want %q", err.Error(), want)
 	}
@@ -34,7 +34,7 @@ func TestNew_UnknownBackend(t *testing.T) {
 
 func TestNames_Sorted(t *testing.T) {
 	got := Names()
-	want := []string{"kiro-cli", "stub"}
+	want := []string{"agy", "kiro-cli", "stub"}
 	if !reflect.DeepEqual(got, want) {
 		t.Errorf("Names() = %v, want %v", got, want)
 	}

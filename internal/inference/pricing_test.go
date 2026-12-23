@@ -72,6 +72,20 @@ func TestPriceTable_Cost_OneSidedTokensNeedPrice(t *testing.T) {
 	}
 }
 
+func TestPriceTable_ThinkingOrCacheOnlyUnlistedIsUnknown(t *testing.T) {
+	for name, u := range map[string]Usage{
+		"thinking_only":   {ThinkingTokens: 50},
+		"cache_read_only": {CacheReadTokens: 100},
+	} {
+		t.Run(name, func(t *testing.T) {
+			got := PriceTable{}.Cost("unlisted-model", u)
+			if got.Known || got.USD != 0 {
+				t.Errorf("Cost(%q, %+v) = %+v, want {USD:0 Known:false}", "unlisted-model", u, got)
+			}
+		})
+	}
+}
+
 func TestPrice_UnmarshalYAML(t *testing.T) {
 	tests := []struct {
 		name    string

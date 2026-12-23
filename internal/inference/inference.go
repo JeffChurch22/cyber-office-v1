@@ -4,8 +4,9 @@
 // other packages (the agent manager, a future direct-API harness) can depend
 // on it without creating import cycles.
 //
-// Two backends ship today:
+// Three backends ship today:
 //
+//   - "agy": shells out to the unmodified Antigravity CLI binary (`agy`).
 //   - "kiro-cli": shells out to the kiro-cli binary (the historical behaviour).
 //   - "stub": deterministic, in-process, never spawns a process or touches
 //     the network. Used for harness self-tests.
@@ -13,6 +14,7 @@ package inference
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"sort"
@@ -45,9 +47,11 @@ const (
 
 // Usage holds token accounting for one invocation.
 type Usage struct {
-	InputTokens  int         `json:"InputTokens"`
-	OutputTokens int         `json:"OutputTokens"`
-	Source       UsageSource `json:"Source"`
+	InputTokens     int         `json:"InputTokens"`
+	OutputTokens    int         `json:"OutputTokens"`
+	ThinkingTokens  int         `json:"ThinkingTokens,omitempty"`
+	CacheReadTokens int         `json:"CacheReadTokens,omitempty"`
+	Source          UsageSource `json:"Source"`
 }
 
 // StubScript is test-double data carried on a Request; real backends ignore it.
@@ -171,6 +175,8 @@ type Request struct {
 	//
 	//   - kiro-cli: adds --resume (continues the previous conversation in the
 	//     same working directory).
+	//   - agy: stores conversation_id per workspace/role/agent on Turn 0 and
+	//     passes --conversation <id> on Turn > 0 (fails loudly if absent).
 	//   - stub: answers with Stub.Turns[Turn].
 	//   - a future direct-API backend: keeps a message list keyed by the
 	//     conversation (e.g. WorkDir), starts a new list at Turn 0 and appends
@@ -189,6 +195,14 @@ type Request struct {
 	// the stub backend uses it, to index Stub.Routes (like Turn indexes
 	// Stub.Turns), so answers are stateless and cannot drift on reruns.
 	RouteSeq int `json:"RouteSeq"`
+	// Effort optionally sets reasoning effort (low, medium, high, xhigh, max)
+	// for backends that support it (agy --effort).
+	Effort string `json:"Effort,omitempty"`
+	// JSONSchema optionally enforces structured output (inline JSON schema or
+	// file path) for backends that support it (agy --json-schema).
+	JSONSchema string `json:"JSONSchema,omitempty"`
+	// Conversation optionally resumes a specific conversation ID (agy --conversation).
+	Conversation string `json:"Conversation,omitempty"`
 	// ToolTrust restricts which tools the agent may use without prompting. nil
 	// means unrestricted (kiro-cli --trust-all-tools, the historical behaviour);
 	// non-nil, even with zero tools, means restricted to exactly that set
@@ -208,6 +222,12 @@ type Response struct {
 	Stderr   string        `json:"Stderr"`
 	ExitCode int           `json:"ExitCode"`
 	Duration time.Duration `json:"Duration"`
+	// ConversationID is the backend conversation identifier, when reported.
+	ConversationID string `json:"ConversationID,omitempty"`
+	// Status is the backend terminal status string (e.g., SUCCESS, ERROR), when reported.
+	Status string `json:"Status,omitempty"`
+	// StructuredOutput holds the raw parsed JSON payload returned for JSONSchema requests.
+	StructuredOutput json.RawMessage `json:"StructuredOutput,omitempty"`
 	// ToolDenials lists tool calls refused by the trust gate. Only the stub
 	// backend populates it; kiro-cli denials are not reliably detectable.
 	ToolDenials []ToolDenial `json:"ToolDenials,omitempty"`
@@ -235,11 +255,13 @@ var ErrTimeout = errors.New("inference timeout")
 
 // Backend names.
 const (
+	NameAgyCLI  = "agy"
 	NameKiroCLI = "kiro-cli"
 	NameStub    = "stub"
 )
 
 var registry = map[string]func() Backend{
+	NameAgyCLI:  func() Backend { return newAgyCLI() },
 	NameKiroCLI: func() Backend { return newKiroCLI() },
 	NameStub:    func() Backend { return newStub() },
 }

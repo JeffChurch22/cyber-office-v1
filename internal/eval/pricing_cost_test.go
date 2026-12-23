@@ -197,6 +197,23 @@ func TestNewCallRecordCostUnknownAndModelAgreement(t *testing.T) {
 	})
 }
 
+func TestNewCallRecordPreservesThinkingAndCacheTokens(t *testing.T) {
+	req := inference.Request{Role: inference.RoleAgent, Agent: "backend-lead", Model: "gemini-4-neon-high"}
+	resp := inference.Response{
+		Usage: inference.Usage{
+			InputTokens:     1000,
+			OutputTokens:    200,
+			ThinkingTokens:  120,
+			CacheReadTokens: 600,
+			Source:          inference.UsageReported,
+		},
+	}
+	rec := newCallRecord(req, resp, nil, time.Second, CostInfo{TokensIn: 1000, TokensOut: 200})
+	if rec.ThinkingTokens != 120 || rec.CacheReadTokens != 600 {
+		t.Errorf("rec = {ThinkingTokens:%d CacheReadTokens:%d}, want {120 600}", rec.ThinkingTokens, rec.CacheReadTokens)
+	}
+}
+
 func incompleteCase(name string, models ...string) CaseResult {
 	return CaseResult{
 		CaseName:     name,

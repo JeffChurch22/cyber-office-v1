@@ -1692,15 +1692,17 @@ ACTUAL OUTPUT TO EVALUATE:
 // reports 0). A failed call is still recorded, with Error set.
 func newCallRecord(req inference.Request, resp inference.Response, err error, wall time.Duration, cost CostInfo) inference.CallRecord {
 	rec := inference.CallRecord{
-		Role:         string(req.Role),
-		Model:        servedModel(req, resp),
-		Agent:        req.Agent,
-		InputTokens:  cost.TokensIn,
-		OutputTokens: cost.TokensOut,
-		CostUSD:      cost.EstimatedUSD,
-		CostUnknown:  cost.CostIncomplete,
-		Estimated:    resp.Usage.Source != inference.UsageReported,
-		DurationMS:   resp.Duration.Milliseconds(),
+		Role:            string(req.Role),
+		Model:           servedModel(req, resp),
+		Agent:           req.Agent,
+		InputTokens:     cost.TokensIn,
+		OutputTokens:    cost.TokensOut,
+		ThinkingTokens:  resp.Usage.ThinkingTokens,
+		CacheReadTokens: resp.Usage.CacheReadTokens,
+		CostUSD:         cost.EstimatedUSD,
+		CostUnknown:     cost.CostIncomplete,
+		Estimated:       resp.Usage.Source != inference.UsageReported,
+		DurationMS:      resp.Duration.Milliseconds(),
 	}
 	if req.ToolTrust != nil {
 		names := req.ToolTrust.Names()
