@@ -23,3 +23,7 @@ func terminateProcess(pid int) error {
 	// On Windows, use taskkill for the process tree
 	return exec.Command("taskkill", "/F", "/T", "/PID", fmt.Sprintf("%d", pid)).Run()
 }
+
+func killProcessGroup(pid int) error {
+	return terminateProcess(pid)
+}
