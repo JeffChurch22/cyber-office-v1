@@ -647,48 +647,131 @@ func TestBudgetLedger_Layer3_TicketAndSeatCapsAndShadowCostLogs(t *testing.T) {
 }
 
 type failingLogWriter struct {
-	writes int
-	failAt int
-	buf    bytes.Buffer
+	writes        int
+	failAt        int
+	failUntil     int
+	partialPrefix bool
+	buf           bytes.Buffer
 }
 
 func (w *failingLogWriter) Write(p []byte) (int, error) {
 	w.writes++
-	if w.writes == w.failAt {
-		_, _ = w.buf.Write(p[:len(p)/2]) // simulate partial write
-		return len(p) / 2, errors.New("disk full")
+	if w.writes == w.failAt || w.writes <= w.failUntil {
+		if w.partialPrefix {
+			n := len(p) / 2
+			_, _ = w.buf.Write(p[:n]) // simulate partial write
+			return n, errors.New("disk full")
+		}
+		return 0, errors.New("disk full")
 	}
 	return w.buf.Write(p)
 }
 
 func TestBudgetLedger_RecordRun_PartialWriteRetryDoesNotDoubleCountOrDoubleLog(t *testing.T) {
 	now := time.Date(2026, 12, 24, 15, 0, 0, 0, time.UTC)
-	fw := &failingLogWriter{failAt: 1}
-	ledger, err := NewBudgetLedger(DefaultBudgetConfig(), WithBudgetClock(func() time.Time { return now }), WithBudgetLogWriter(fw))
-	if err != nil {
-		t.Fatalf("NewBudgetLedger: %v", err)
-	}
-	rec := RunRecord{
-		RunID: "retry-1", Department: DeptBackend, SeatID: "s1", TicketID: "t1",
-		Model: "gemini-4-neon-medium", Usage: Usage{InputTokens: 1_000_000}, FiveHourQuotaPct: 2,
-	}
-	if _, err := ledger.RecordRun(rec); err == nil {
-		t.Fatal("first RecordRun expected log write error")
-	}
-	// Retry after partial write must not double-log or double-count.
-	entry, err := ledger.RecordRun(rec)
-	if err != nil {
-		t.Fatalf("retry RecordRun unexpected error: %v", err)
-	}
-	if !entry.CostKnown || entry.ShadowCostUSD != 3.0 {
-		t.Errorf("entry = %+v, want $3.0", entry)
-	}
-	if got := fw.writes; got != 1 {
-		t.Errorf("log writer called %d times, want 1", got)
-	}
-	if got := ledger.DepartmentCost(DeptBackend); got.Runs != 1 || got.ShadowCostUSD != 3.0 {
-		t.Errorf("DepartmentCost = %+v, want 1 run $3.0", got)
-	}
+
+	t.Run("partial_write_retry_completes_valid_jsonl", func(t *testing.T) {
+		fw := &failingLogWriter{failAt: 1, partialPrefix: true}
+		ledger, err := NewBudgetLedger(DefaultBudgetConfig(), WithBudgetClock(func() time.Time { return now }), WithBudgetLogWriter(fw))
+		if err != nil {
+			t.Fatalf("NewBudgetLedger: %v", err)
+		}
+		rec := RunRecord{
+			RunID: "retry-1", Department: DeptBackend, SeatID: "s1", TicketID: "t1",
+			Model: "gemini-4-neon-medium", Usage: Usage{InputTokens: 1_000_000}, FiveHourQuotaPct: 2,
+		}
+		if _, err := ledger.RecordRun(rec); err == nil {
+			t.Fatal("first RecordRun expected log write error")
+		}
+		entry, err := ledger.RecordRun(rec)
+		if err != nil {
+			t.Fatalf("retry RecordRun unexpected error: %v", err)
+		}
+		if !entry.CostKnown || entry.ShadowCostUSD != 3.0 {
+			t.Errorf("entry = %+v, want $3.0", entry)
+		}
+		if got := fw.writes; got != 2 {
+			t.Errorf("log writer called %d times, want 2", got)
+		}
+		if got := ledger.DepartmentCost(DeptBackend); got.Runs != 1 || got.ShadowCostUSD != 3.0 {
+			t.Errorf("DepartmentCost = %+v, want 1 run $3.0", got)
+		}
+		lines := strings.Split(strings.TrimSpace(fw.buf.String()), "\n")
+		if len(lines) != 1 {
+			t.Fatalf("JSONL lines = %d, want 1:\n%s", len(lines), fw.buf.String())
+		}
+		var decoded ShadowCostEntry
+		if err := json.Unmarshal([]byte(lines[0]), &decoded); err != nil {
+			t.Fatalf("JSONL line invalid after retry: %v\nraw=%q", err, lines[0])
+		}
+		if decoded.RunID != "retry-1" {
+			t.Errorf("decoded RunID = %q, want retry-1", decoded.RunID)
+		}
+	})
+
+	t.Run("zero_byte_failure_reports_error_until_recovered", func(t *testing.T) {
+		fw := &failingLogWriter{failUntil: 2}
+		ledger, err := NewBudgetLedger(DefaultBudgetConfig(), WithBudgetClock(func() time.Time { return now }), WithBudgetLogWriter(fw))
+		if err != nil {
+			t.Fatalf("NewBudgetLedger: %v", err)
+		}
+		rec := RunRecord{
+			RunID: "retry-zero", Department: DeptBackend, SeatID: "s1", TicketID: "t1",
+			Model: "gemini-4-neon-medium", Usage: Usage{InputTokens: 1_000_000}, FiveHourQuotaPct: 2,
+		}
+		if _, err := ledger.RecordRun(rec); err == nil {
+			t.Fatal("first RecordRun expected error")
+		}
+		if _, err := ledger.RecordRun(rec); err == nil {
+			t.Fatal("second RecordRun while writer still fails returned nil, want error")
+		}
+		if _, err := ledger.RecordRun(rec); err != nil {
+			t.Fatalf("third RecordRun after recovery = %v, want nil", err)
+		}
+		if got := ledger.DepartmentCost(DeptBackend); got.Runs != 1 || got.ShadowCostUSD != 3.0 {
+			t.Errorf("DepartmentCost = %+v, want 1 run $3.0", got)
+		}
+		lines := strings.Split(strings.TrimSpace(fw.buf.String()), "\n")
+		if len(lines) != 1 {
+			t.Fatalf("JSONL lines = %d, want 1:\n%s", len(lines), fw.buf.String())
+		}
+		var decoded ShadowCostEntry
+		if err := json.Unmarshal([]byte(lines[0]), &decoded); err != nil {
+			t.Fatalf("JSONL invalid: %v", err)
+		}
+	})
+
+	t.Run("partial_write_then_distinct_run_preserves_valid_jsonl", func(t *testing.T) {
+		fw := &failingLogWriter{failAt: 1, partialPrefix: true}
+		ledger, err := NewBudgetLedger(DefaultBudgetConfig(), WithBudgetClock(func() time.Time { return now }), WithBudgetLogWriter(fw))
+		if err != nil {
+			t.Fatalf("NewBudgetLedger: %v", err)
+		}
+		if _, err := ledger.RecordRun(RunRecord{
+			RunID: "r-part-1", Department: DeptBackend, Model: "gemini-4-neon-medium", Usage: Usage{InputTokens: 1_000_000},
+		}); err == nil {
+			t.Fatal("r-part-1 expected error")
+		}
+		if _, err := ledger.RecordRun(RunRecord{
+			RunID: "r-part-2", Department: DeptBackend, Model: "gemini-4-neon-medium", Usage: Usage{InputTokens: 1_000_000},
+		}); err != nil {
+			t.Fatalf("r-part-2 after recovery = %v, want nil", err)
+		}
+		lines := strings.Split(strings.TrimSpace(fw.buf.String()), "\n")
+		if len(lines) != 2 {
+			t.Fatalf("JSONL lines = %d, want 2:\n%s", len(lines), fw.buf.String())
+		}
+		wantIDs := []string{"r-part-1", "r-part-2"}
+		for i, line := range lines {
+			var decoded ShadowCostEntry
+			if err := json.Unmarshal([]byte(line), &decoded); err != nil {
+				t.Fatalf("line %d invalid JSONL: %v\nraw=%q", i, err, line)
+			}
+			if decoded.RunID != wantIDs[i] {
+				t.Errorf("line %d RunID = %q, want %q", i, decoded.RunID, wantIDs[i])
+			}
+		}
+	})
 }
 
 func TestBudgetLedger_UsesPollerWeightingBasisForQuotaConversion(t *testing.T) {
@@ -774,4 +857,289 @@ func TestBudgetLedger_ConcurrentAccessRaceFree(t *testing.T) {
 		}(i)
 	}
 	wg.Wait()
+}
+
+func TestBudgetLedger_ResetAtJitterDoesNotRollover(t *testing.T) {
+	now := time.Date(2026, 12, 24, 12, 0, 0, 0, time.UTC)
+	ledger, err := NewBudgetLedger(DefaultBudgetConfig(), WithBudgetClock(func() time.Time { return now }))
+	if err != nil {
+		t.Fatalf("NewBudgetLedger: %v", err)
+	}
+	snap1, err := ParseAgyUsageJSON([]byte(`{"five_hour":{"used_pct":10,"reset_in_seconds":14400},"weekly":{"used_pct":5,"reset_in_seconds":345600}}`), now)
+	if err != nil {
+		t.Fatalf("ParseAgyUsageJSON snap1: %v", err)
+	}
+	if err := ledger.UpdateQuota(snap1); err != nil {
+		t.Fatalf("UpdateQuota snap1: %v", err)
+	}
+	if _, err := ledger.RecordRun(RunRecord{
+		RunID: "drain-1", Department: DeptBackend, Model: "gemini-4-hydrogen-medium",
+		Usage: Usage{InputTokens: 100}, FiveHourQuotaPct: 29.0, // 92.1% of 31.5% slice
+	}); err != nil {
+		t.Fatalf("RecordRun: %v", err)
+	}
+	if err := ledger.ApproveBorrow(BorrowRequest{
+		ID: "b-jitter", From: DeptFrontend, To: DeptBackend, Window: QuotaWindowFiveHour,
+		AmountPct: 2, Approved: true, ApprovedBy: "boss",
+	}); err != nil {
+		t.Fatalf("ApproveBorrow: %v", err)
+	}
+	// Backend slice is now 37% of 90% = 33.3%; 29/33.3 = 87.1% (or use 30.7% => 92.2% drain).
+	if _, err := ledger.RecordRun(RunRecord{
+		RunID: "drain-2", Department: DeptBackend, Model: "gemini-4-hydrogen-medium",
+		Usage: Usage{InputTokens: 100}, FiveHourQuotaPct: 1.7, // 30.7 / 33.3 = 92.2%
+	}); err != nil {
+		t.Fatalf("RecordRun 2: %v", err)
+	}
+
+	// Same-window poll captured 10s later where relative reset_in_seconds rounds up by +1s.
+	snap2, err := ParseAgyUsageJSON([]byte(`{"five_hour":{"used_pct":10,"reset_in_seconds":14391},"weekly":{"used_pct":5,"reset_in_seconds":345591}}`), now.Add(10*time.Second))
+	if err != nil {
+		t.Fatalf("ParseAgyUsageJSON snap2: %v", err)
+	}
+	if err := ledger.UpdateQuota(snap2); err != nil {
+		t.Fatalf("UpdateQuota snap2: %v", err)
+	}
+	dec, err := ledger.EvaluateStart(StartRequest{Department: DeptBackend, RequestedModel: "gemini-4-hydrogen-medium"})
+	if err != nil {
+		t.Fatalf("EvaluateStart: %v", err)
+	}
+	if dec.Allowed || dec.Brake != BrakeDrain {
+		t.Errorf("ResetAt +1s jitter cleared drain brake: %+v", dec)
+	}
+	if got := len(ledger.Borrows()); got != 1 {
+		t.Errorf("ResetAt +1s jitter wiped borrows: len=%d, want 1", got)
+	}
+}
+
+func TestBudgetLedger_StaleQuotaInFlightStillEnforcesReserveFloor(t *testing.T) {
+	now := time.Date(2026, 12, 24, 12, 0, 0, 0, time.UTC)
+	clock := now
+	ledger, err := NewBudgetLedger(DefaultBudgetConfig(), WithBudgetClock(func() time.Time { return clock }))
+	if err != nil {
+		t.Fatalf("NewBudgetLedger: %v", err)
+	}
+	if err := ledger.UpdateQuota(QuotaSnapshot{
+		CapturedAt: clock,
+		FiveHour:   QuotaWindow{UsedPct: 95, RemainingPct: 5, ResetAt: clock.Add(2 * time.Hour)},
+		Weekly:     QuotaWindow{UsedPct: 20, RemainingPct: 80, ResetAt: clock.Add(72 * time.Hour)},
+	}); err != nil {
+		t.Fatalf("UpdateQuota: %v", err)
+	}
+
+	// Advance past 5m DefaultMaxQuotaAge without a new snapshot.
+	clock = clock.Add(6 * time.Minute)
+	dec, err := ledger.EvaluateStart(StartRequest{
+		Department: DeptBackend, RequestedModel: "gemini-4-neon-medium", InFlight: true,
+	})
+	if err != nil {
+		t.Fatalf("EvaluateStart: %v", err)
+	}
+	if dec.Allowed || !dec.ReserveFloorHit || dec.Brake != BrakePark || !dec.QuotaStale {
+		t.Errorf("stale quota + InFlight at 5%% remaining = %+v, want Allowed=false ReserveFloorHit=true Brake=park QuotaStale=true", dec)
+	}
+
+	// PaidOveragesEnabled still overrides the reserve floor when stale.
+	cfgPaid := DefaultBudgetConfig()
+	cfgPaid.PaidOveragesEnabled = true
+	ledgerPaid, _ := NewBudgetLedger(cfgPaid, WithBudgetClock(func() time.Time { return clock }))
+	_ = ledgerPaid.UpdateQuota(QuotaSnapshot{
+		CapturedAt: now,
+		FiveHour:   QuotaWindow{UsedPct: 95, RemainingPct: 5, ResetAt: now.Add(2 * time.Hour)},
+		Weekly:     QuotaWindow{UsedPct: 20, RemainingPct: 80, ResetAt: now.Add(72 * time.Hour)},
+	})
+	decPaid, _ := ledgerPaid.EvaluateStart(StartRequest{
+		Department: DeptBackend, RequestedModel: "gemini-4-neon-medium", InFlight: true,
+	})
+	if !decPaid.Allowed || !decPaid.UsingPaidOverage || !decPaid.ReserveFloorHit {
+		t.Errorf("stale + InFlight + PaidOveragesEnabled = %+v, want allowed via paid overage with ReserveFloorHit=true", decPaid)
+	}
+}
+
+func TestBudgetLedger_PendingBurnReconciliationAndOldWindowRun(t *testing.T) {
+	now := time.Date(2026, 12, 24, 12, 0, 0, 0, time.UTC)
+
+	t.Run("overestimate_retires_after_covering_snapshot", func(t *testing.T) {
+		ledger, _ := NewBudgetLedger(DefaultBudgetConfig(), WithBudgetClock(func() time.Time { return now }))
+		_ = ledger.UpdateQuota(QuotaSnapshot{
+			CapturedAt: now,
+			FiveHour:   QuotaWindow{UsedPct: 80, RemainingPct: 20, ResetAt: now.Add(2 * time.Hour)},
+			Weekly:     QuotaWindow{UsedPct: 20, RemainingPct: 80, ResetAt: now.Add(72 * time.Hour)},
+		})
+		_, _ = ledger.RecordRun(RunRecord{
+			Timestamp: now, RunID: "est-15", Model: "gemini-4-neon-medium",
+			Usage: Usage{InputTokens: 100}, FiveHourQuotaPct: 15,
+		})
+		if dec, _ := ledger.EvaluateStart(StartRequest{Department: DeptQA, RequestedModel: "gemini-4-neon-medium"}); dec.Allowed || !dec.ReserveFloorHit {
+			t.Fatalf("expected temporary reserve block at 20-15=5%%, got %+v", dec)
+		}
+		// Covering snapshot arrives 1m later with actual delta +1 (19% remaining, not 5%).
+		_ = ledger.UpdateQuota(QuotaSnapshot{
+			CapturedAt: now.Add(time.Minute),
+			FiveHour:   QuotaWindow{UsedPct: 81, RemainingPct: 19, ResetAt: now.Add(2 * time.Hour)},
+			Weekly:     QuotaWindow{UsedPct: 20, RemainingPct: 80, ResetAt: now.Add(72 * time.Hour)},
+		})
+		decAfter, _ := ledger.EvaluateStart(StartRequest{Department: DeptQA, RequestedModel: "gemini-4-neon-medium"})
+		if !decAfter.Allowed || decAfter.ReserveFloorHit {
+			t.Errorf("phantom overestimate was not retired by covering snapshot: %+v", decAfter)
+		}
+	})
+
+	t.Run("snapshot_captured_before_run_does_not_subtract_from_later_run", func(t *testing.T) {
+		ledger, _ := NewBudgetLedger(DefaultBudgetConfig(), WithBudgetClock(func() time.Time { return now }))
+		_ = ledger.UpdateQuota(QuotaSnapshot{
+			CapturedAt: now,
+			FiveHour:   QuotaWindow{UsedPct: 87, RemainingPct: 13, ResetAt: now.Add(2 * time.Hour)},
+			Weekly:     QuotaWindow{UsedPct: 20, RemainingPct: 80, ResetAt: now.Add(72 * time.Hour)},
+		})
+		// Run completes at t+2m (after snap2's capture at t+1m) and records before snap2 is applied.
+		_, _ = ledger.RecordRun(RunRecord{
+			Timestamp: now.Add(2 * time.Minute), RunID: "later-run", Model: "gemini-4-neon-medium",
+			Usage: Usage{InputTokens: 100}, FiveHourQuotaPct: 2,
+		})
+		// Delayed snap2 captured at t+1m (12% remaining) cannot include the t+2m run.
+		_ = ledger.UpdateQuota(QuotaSnapshot{
+			CapturedAt: now.Add(time.Minute),
+			FiveHour:   QuotaWindow{UsedPct: 88, RemainingPct: 12, ResetAt: now.Add(2 * time.Hour)},
+			Weekly:     QuotaWindow{UsedPct: 20, RemainingPct: 80, ResetAt: now.Add(72 * time.Hour)},
+		})
+		dec, _ := ledger.EvaluateStart(StartRequest{Department: DeptQA, RequestedModel: "gemini-4-neon-medium"})
+		if dec.Allowed || !dec.ReserveFloorHit {
+			t.Errorf("snap2 captured before run subtracted from later run: %+v (want blocked at 12-2=10%%)", dec)
+		}
+	})
+
+	t.Run("late_old_window_run_does_not_charge_new_window_department", func(t *testing.T) {
+		clock := now
+		ledger, _ := NewBudgetLedger(DefaultBudgetConfig(), WithBudgetClock(func() time.Time { return clock }))
+		_ = ledger.UpdateQuota(QuotaSnapshot{
+			CapturedAt: now,
+			FiveHour:   QuotaWindow{UsedPct: 50, RemainingPct: 50, ResetAt: now.Add(4 * time.Hour)},
+			Weekly:     QuotaWindow{UsedPct: 10, RemainingPct: 90, ResetAt: now.Add(96 * time.Hour)},
+		})
+		// 5h window rolls over at now+5h; weekly stays in the same window.
+		clock = now.Add(5 * time.Hour)
+		_ = ledger.UpdateQuota(QuotaSnapshot{
+			CapturedAt: clock,
+			FiveHour:   QuotaWindow{UsedPct: 0, RemainingPct: 100, ResetAt: now.Add(10 * time.Hour)},
+			Weekly:     QuotaWindow{UsedPct: 10, RemainingPct: 90, ResetAt: now.Add(96 * time.Hour)},
+		})
+		// Late run from the previous 5h window arrives after rollover.
+		_, _ = ledger.RecordRun(RunRecord{
+			Timestamp: now.Add(4*time.Hour + 59*time.Minute), RunID: "old-win",
+			Department: DeptBackend, Model: "gemini-4-neon-medium", Usage: Usage{InputTokens: 100},
+			FiveHourQuotaPct: 25, WeeklyQuotaPct: 1,
+		})
+		dec, _ := ledger.EvaluateStart(StartRequest{Department: DeptBackend, RequestedModel: "gemini-4-neon-medium"})
+		// 5h should stay 0%; weekly is 1 / 31.5 = 3.17% (NOT 25 / 31.5 = 79.4%).
+		if !dec.Allowed || dec.Brake != BrakeNormal || dec.DepartmentUtilPct > 10 {
+			t.Errorf("old-window run charged new 5h window slice: %+v", dec)
+		}
+
+		// Same-window delayed run (after rollover at 5h01m, recorded after snap3 at 5h05m)
+		// still charges Backend's 5h department slice without adding to global pending burn.
+		clock = now.Add(5*time.Hour + 5*time.Minute)
+		_ = ledger.UpdateQuota(QuotaSnapshot{
+			CapturedAt: clock,
+			FiveHour:   QuotaWindow{UsedPct: 80, RemainingPct: 20, ResetAt: now.Add(10 * time.Hour)},
+			Weekly:     QuotaWindow{UsedPct: 10, RemainingPct: 90, ResetAt: now.Add(96 * time.Hour)},
+		})
+		_, _ = ledger.RecordRun(RunRecord{
+			Timestamp: now.Add(5*time.Hour + time.Minute), RunID: "same-win-delayed",
+			Department: DeptBackend, Model: "gemini-4-neon-medium", Usage: Usage{InputTokens: 100},
+			FiveHourQuotaPct: 15,
+		})
+		decDelayed, _ := ledger.EvaluateStart(StartRequest{Department: DeptBackend, RequestedModel: "gemini-4-neon-medium"})
+		if decDelayed.ReserveFloorHit {
+			t.Errorf("same-window pre-snapshot run polluted global pending burn: %+v", decDelayed)
+		}
+		if decDelayed.DepartmentUtilPct < 40 {
+			t.Errorf("same-window delayed run did not charge department slice: %+v", decDelayed)
+		}
+	})
+}
+
+func TestBudgetLedger_BorrowIDsPrunedAndBothWindowDowngrade(t *testing.T) {
+	now := time.Date(2026, 12, 24, 12, 0, 0, 0, time.UTC)
+
+	t.Run("reuse_borrow_id_after_rollover", func(t *testing.T) {
+		ledger, _ := NewBudgetLedger(DefaultBudgetConfig(), WithBudgetClock(func() time.Time { return now }))
+		b1 := BorrowRequest{
+			ID: "b1", From: DeptFrontend, To: DeptBackend, Window: QuotaWindowFiveHour,
+			AmountPct: 10, Approved: true, ApprovedBy: "boss",
+		}
+		if err := ledger.ApproveBorrow(b1); err != nil {
+			t.Fatalf("ApproveBorrow initial: %v", err)
+		}
+		// Resetting the unrelated weekly window must keep b1 active and deduplicated.
+		ledger.ResetWindow(QuotaWindowWeekly)
+		if err := ledger.ApproveBorrow(b1); err != nil {
+			t.Fatalf("ApproveBorrow retry after unrelated reset: %v", err)
+		}
+		if got := len(ledger.Borrows()); got != 1 {
+			t.Fatalf("len(Borrows) after weekly reset = %d, want 1", got)
+		}
+
+		// Resetting the 5h window prunes b1 and its seen ID so b1 can be approved again next window.
+		ledger.ResetWindow(QuotaWindowFiveHour)
+		if got := len(ledger.Borrows()); got != 0 {
+			t.Fatalf("len(Borrows) after 5h reset = %d, want 0", got)
+		}
+		if err := ledger.ApproveBorrow(b1); err != nil {
+			t.Fatalf("ApproveBorrow next window: %v", err)
+		}
+		if got := len(ledger.Borrows()); got != 1 {
+			t.Fatalf("len(Borrows) after re-approval = %d, want 1", got)
+		}
+		// Backend slice should be 35 + 10 = 45% of 90% = 40.5%; 20.25% used => 50% util.
+		_, _ = ledger.RecordRun(RunRecord{
+			RunID: "u1", Department: DeptBackend, Model: "gemini-4-neon-medium",
+			Usage: Usage{InputTokens: 100}, FiveHourQuotaPct: 20.25,
+		})
+		_ = ledger.UpdateQuota(QuotaSnapshot{
+			CapturedAt: now,
+			FiveHour:   QuotaWindow{UsedPct: 20.25, RemainingPct: 79.75, ResetAt: now.Add(4 * time.Hour)},
+			Weekly:     QuotaWindow{UsedPct: 10, RemainingPct: 90, ResetAt: now.Add(96 * time.Hour)},
+		})
+		dec, _ := ledger.EvaluateStart(StartRequest{Department: DeptBackend, RequestedModel: "gemini-4-neon-medium"})
+		if math.Abs(dec.DepartmentUtilPct-50.0) > 1e-6 {
+			t.Errorf("DepartmentUtilPct = %v, want 50.0 (re-approved borrow not applied)", dec.DepartmentUtilPct)
+		}
+	})
+
+	t.Run("both_window_borrow_downgrades_then_prunes", func(t *testing.T) {
+		ledger, _ := NewBudgetLedger(DefaultBudgetConfig(), WithBudgetClock(func() time.Time { return now }))
+		bBoth := BorrowRequest{
+			ID: "b-both", From: DeptFrontend, To: DeptBackend, Window: QuotaWindowBoth,
+			AmountPct: 10, Approved: true, ApprovedBy: "boss",
+		}
+		if err := ledger.ApproveBorrow(bBoth); err != nil {
+			t.Fatalf("ApproveBorrow(both): %v", err)
+		}
+
+		// Reset 5h only: record must downgrade to weekly and remain deduplicated while weekly is active.
+		ledger.ResetWindow(QuotaWindowFiveHour)
+		borrows := ledger.Borrows()
+		if len(borrows) != 1 || borrows[0].Window != QuotaWindowWeekly {
+			t.Fatalf("after 5h reset, Borrows() = %+v, want single QuotaWindowWeekly borrow", borrows)
+		}
+		if err := ledger.ApproveBorrow(bBoth); err != nil {
+			t.Fatalf("retry while weekly still active: %v", err)
+		}
+		if got := len(ledger.Borrows()); got != 1 {
+			t.Fatalf("retry duplicated borrow: %+v", ledger.Borrows())
+		}
+
+		// Reset weekly: borrow and its seen ID are now fully removed.
+		ledger.ResetWindow(QuotaWindowWeekly)
+		if got := ledger.Borrows(); len(got) != 0 {
+			t.Fatalf("after both windows reset, Borrows() = %+v, want empty", got)
+		}
+		if err := ledger.ApproveBorrow(bBoth); err != nil {
+			t.Fatalf("re-approve after both windows reset: %v", err)
+		}
+		if got := ledger.Borrows(); len(got) != 1 || got[0].Window != QuotaWindowBoth {
+			t.Fatalf("re-approved both borrow = %+v, want single QuotaWindowBoth", got)
+		}
+	})
 }

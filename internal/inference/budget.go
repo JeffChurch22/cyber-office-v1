@@ -316,6 +316,11 @@ func WithBudgetPoller(poller *QuotaPoller) BudgetLedgerOption {
 	}
 }
 
+type pendingBurn struct {
+	ts  time.Time
+	pct float64
+}
+
 // BudgetLedger enforces the 3-layer quota budget, graduated department brakes,
 // cross-department borrow knocks, and shadow USD cost logging.
 type BudgetLedger struct {
@@ -326,10 +331,12 @@ type BudgetLedger struct {
 	now       func() time.Time
 	poller    *QuotaPoller
 
-	hasQuota              bool
-	quota                 QuotaSnapshot
-	fiveHourSinceSnapshot float64
-	weeklySinceSnapshot   float64
+	hasQuota            bool
+	quota               QuotaSnapshot
+	pending5h           []pendingBurn
+	pendingWeekly       []pendingBurn
+	fiveHourWindowStart time.Time
+	weeklyWindowStart   time.Time
 
 	fiveHourUsed     map[Department]float64
 	weeklyUsed       map[Department]float64
@@ -337,6 +344,7 @@ type BudgetLedger struct {
 	weeklyBorrowed   map[Department]float64
 	borrows          []BorrowRequest
 	seenBorrowIDs    map[string]struct{}
+	pendingLog       []byte
 
 	ticketCaps map[string]float64
 	seatCaps   map[string]float64
@@ -386,11 +394,12 @@ func NewBudgetLedger(cfg BudgetConfig, opts ...BudgetLedgerOption) (*BudgetLedge
 }
 
 // UpdateQuota applies a new QuotaSnapshot, resetting per-department counters
-// and cross-department borrows only when a window's ResetAt moves forward.
+// and cross-department borrows when windowRolledOver detects a new window.
 // Snapshots whose CapturedAt precedes the latest accepted snapshot return
-// ErrStaleSnapshot without mutating ledger state. Recorded burn since the
-// previous snapshot is reconciled against observed UsedPct increases so usage
-// is not double-counted.
+// ErrStaleSnapshot without mutating ledger state. Pending burn entries whose
+// timestamps precede the incoming snapshot's CapturedAt are retired so both
+// double-counting and phantom overestimates clear on a covering snapshot, while
+// runs after CapturedAt remain pending.
 func (l *BudgetLedger) UpdateQuota(snap QuotaSnapshot) error {
 	if err := snap.Validate(); err != nil {
 		return err
@@ -406,20 +415,20 @@ func (l *BudgetLedger) UpdateQuota(snap QuotaSnapshot) error {
 			return fmt.Errorf("%w: got %s, latest %s", ErrStaleSnapshot,
 				snap.CapturedAt.Format(time.RFC3339Nano), l.quota.CapturedAt.Format(time.RFC3339Nano))
 		}
-		if snap.FiveHour.ResetAt.After(l.quota.FiveHour.ResetAt) {
-			l.resetWindowLocked(QuotaWindowFiveHour)
-		} else if delta := snap.FiveHour.UsedPct - l.quota.FiveHour.UsedPct; delta > 0 {
-			l.fiveHourSinceSnapshot = max(0, l.fiveHourSinceSnapshot-delta)
+		if windowRolledOver(l.quota.FiveHour, snap.FiveHour, snap.CapturedAt) {
+			l.resetWindowLocked(QuotaWindowFiveHour, snap.CapturedAt)
+		} else {
+			l.pending5h = prunePendingBefore(l.pending5h, snap.CapturedAt)
 		}
-		if snap.Weekly.ResetAt.After(l.quota.Weekly.ResetAt) {
-			l.resetWindowLocked(QuotaWindowWeekly)
-		} else if delta := snap.Weekly.UsedPct - l.quota.Weekly.UsedPct; delta > 0 {
-			l.weeklySinceSnapshot = max(0, l.weeklySinceSnapshot-delta)
+		if windowRolledOver(l.quota.Weekly, snap.Weekly, snap.CapturedAt) {
+			l.resetWindowLocked(QuotaWindowWeekly, snap.CapturedAt)
+		} else {
+			l.pendingWeekly = prunePendingBefore(l.pendingWeekly, snap.CapturedAt)
 		}
 	} else {
 		// First snapshot establishes the baseline; discard pre-snapshot pending burn.
-		l.fiveHourSinceSnapshot = 0
-		l.weeklySinceSnapshot = 0
+		l.pending5h = nil
+		l.pendingWeekly = nil
 	}
 	l.quota = snap
 	l.hasQuota = true
@@ -431,40 +440,78 @@ func (l *BudgetLedger) UpdateQuota(snap QuotaSnapshot) error {
 func (l *BudgetLedger) ResetWindow(window QuotaWindowKind) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	l.resetWindowLocked(window)
+	l.resetWindowLocked(window, l.now())
 }
 
-func (l *BudgetLedger) resetWindowLocked(window QuotaWindowKind) {
+func (l *BudgetLedger) resetWindowLocked(window QuotaWindowKind, at time.Time) {
 	switch window {
 	case QuotaWindowFiveHour:
 		clear(l.fiveHourUsed)
 		clear(l.fiveHourBorrowed)
-		l.fiveHourSinceSnapshot = 0
+		l.pending5h = nil
+		l.fiveHourWindowStart = at
 	case QuotaWindowWeekly:
 		clear(l.weeklyUsed)
 		clear(l.weeklyBorrowed)
-		l.weeklySinceSnapshot = 0
+		l.pendingWeekly = nil
+		l.weeklyWindowStart = at
 	case QuotaWindowBoth:
 		clear(l.fiveHourUsed)
 		clear(l.fiveHourBorrowed)
-		l.fiveHourSinceSnapshot = 0
+		l.pending5h = nil
+		l.fiveHourWindowStart = at
 		clear(l.weeklyUsed)
 		clear(l.weeklyBorrowed)
-		l.weeklySinceSnapshot = 0
+		l.pendingWeekly = nil
+		l.weeklyWindowStart = at
 	}
 	l.pruneBorrowsLocked(window)
+}
+
+func sumPendingBurn(entries []pendingBurn) float64 {
+	var total float64
+	for _, e := range entries {
+		total += e.pct
+	}
+	return total
+}
+
+func prunePendingBefore(entries []pendingBurn, cutoff time.Time) []pendingBurn {
+	if len(entries) == 0 {
+		return nil
+	}
+	kept := entries[:0]
+	for _, e := range entries {
+		if !e.ts.Before(cutoff) {
+			kept = append(kept, e)
+		}
+	}
+	if len(kept) == 0 {
+		return nil
+	}
+	return kept
 }
 
 func (l *BudgetLedger) pruneBorrowsLocked(window QuotaWindowKind) {
 	if window == QuotaWindowBoth {
 		l.borrows = nil
+		clear(l.seenBorrowIDs)
 		return
 	}
 	kept := l.borrows[:0]
 	for _, b := range l.borrows {
-		if b.Window != window {
-			kept = append(kept, b)
+		if b.Window == window {
+			delete(l.seenBorrowIDs, b.ID)
+			continue
 		}
+		if b.Window == QuotaWindowBoth {
+			if window == QuotaWindowFiveHour {
+				b.Window = QuotaWindowWeekly
+			} else {
+				b.Window = QuotaWindowFiveHour
+			}
+		}
+		kept = append(kept, b)
 	}
 	clear(l.borrows[len(kept):])
 	l.borrows = kept
@@ -508,7 +555,8 @@ func (l *BudgetLedger) SetSeatCap(seatID string, capUSD float64) error {
 
 // ApproveBorrow applies an approved cross-department budget-borrow knock.
 // Protected departments (such as QA) can never be borrowed from. ID must be
-// non-empty and unpadded; retrying an already-applied ID is a no-op.
+// non-empty and unpadded; retrying an active ID is a no-op until all of its
+// borrowed windows roll over.
 func (l *BudgetLedger) ApproveBorrow(req BorrowRequest) error {
 	if strings.TrimSpace(req.ID) == "" || strings.TrimSpace(req.ID) != req.ID {
 		return errors.New("budget: borrow id must not be empty or whitespace-padded")
@@ -653,7 +701,8 @@ func (l *BudgetLedger) isQuotaStaleLocked() bool {
 //     capacity above this ledger if strict pre-completion caps are needed.
 //   - Missing or stale quota snapshots fail closed for new starts (QuotaStale:
 //     true) unless AllowMissingQuota or PaidOveragesEnabled is true. In-flight
-//     jobs are allowed to finish during a poller outage.
+//     jobs are allowed to finish during a poller outage only while known quota
+//     stays above the reserve floor.
 //   - Global reserve floor checks include consumption recorded since the latest
 //     snapshot and deliberately block even InFlight jobs (emergency stop) unless
 //     PaidOveragesEnabled is true.
@@ -704,13 +753,16 @@ func (l *BudgetLedger) EvaluateStart(req StartRequest) (StartDecision, error) {
 		dec.Reason = reason + "; pause new starts until a fresh poll arrives"
 		return dec, nil
 	}
-	if l.hasQuota && (!quotaStale || l.cfg.AllowMissingQuota) {
-		eff5hRem := l.quota.FiveHour.RemainingPct - l.fiveHourSinceSnapshot
-		effWeeklyRem := l.quota.Weekly.RemainingPct - l.weeklySinceSnapshot
+	if l.hasQuota {
+		eff5hRem := l.quota.FiveHour.RemainingPct - sumPendingBurn(l.pending5h)
+		effWeeklyRem := l.quota.Weekly.RemainingPct - sumPendingBurn(l.pendingWeekly)
 		hit5h := eff5hRem <= l.cfg.FiveHourReservePct
 		hitWeekly := effWeeklyRem <= l.cfg.WeeklyReservePct
 		if hit5h || hitWeekly {
 			dec.ReserveFloorHit = true
+			if quotaStale && !l.cfg.AllowMissingQuota {
+				dec.QuotaStale = true
+			}
 			dec.Brake = BrakePark
 			windowName := "5-hour"
 			if !hit5h && hitWeekly {
@@ -838,13 +890,43 @@ func (l *BudgetLedger) EvaluateStart(req StartRequest) (StartDecision, error) {
 	}
 }
 
+func (l *BudgetLedger) flushPendingLogLocked() error {
+	for len(l.pendingLog) > 0 {
+		n, err := l.logWriter.Write(l.pendingLog)
+		if n < 0 {
+			n = 0
+		}
+		if n > len(l.pendingLog) {
+			n = len(l.pendingLog)
+		}
+		if n > 0 {
+			l.pendingLog = l.pendingLog[n:]
+		}
+		if err != nil {
+			if len(l.pendingLog) == 0 {
+				l.pendingLog = nil
+			} else if n > 0 {
+				// Compact tail so repeated partial writes do not retain consumed prefix.
+				l.pendingLog = append([]byte(nil), l.pendingLog...)
+			}
+			return fmt.Errorf("budget: write shadow cost log: %w", err)
+		}
+		if n == 0 {
+			return fmt.Errorf("budget: write shadow cost log: %w", io.ErrShortWrite)
+		}
+	}
+	l.pendingLog = nil
+	return nil
+}
+
 // RecordRun computes shadow USD cost for rec, commits in-memory rollups and
 // quota consumption (deduplicated by non-empty RunID), and writes a JSONL log
 // line if a writer is configured.
 //
 // In-memory state is committed before writing to logWriter so a retry after a
-// partial or failed log write does not double-count cost/quota or double-log;
-// the write error is still returned alongside the committed entry.
+// partial or failed log write does not double-count cost or quota. Unwritten
+// JSONL bytes stay buffered in pendingLog and are flushed on retry or before
+// the next record so lines stay valid and complete.
 func (l *BudgetLedger) RecordRun(rec RunRecord) (ShadowCostEntry, error) {
 	if rec.Usage.InputTokens < 0 || rec.Usage.OutputTokens < 0 ||
 		rec.Usage.ThinkingTokens < 0 || rec.Usage.CacheReadTokens < 0 {
@@ -871,6 +953,11 @@ func (l *BudgetLedger) RecordRun(rec RunRecord) (ShadowCostEntry, error) {
 
 	if rec.RunID != "" {
 		if prev, exists := l.seenRunIDs[rec.RunID]; exists {
+			if l.logWriter != nil && len(l.pendingLog) > 0 {
+				if err := l.flushPendingLogLocked(); err != nil {
+					return prev, err
+				}
+			}
 			return prev, nil
 		}
 	}
@@ -920,22 +1007,30 @@ func (l *BudgetLedger) RecordRun(rec RunRecord) (ShadowCostEntry, error) {
 		line = append(line, '\n')
 	}
 
-	// Commit in-memory state first so a partial log write cannot cause a retry to double-count or double-log.
+	// Commit in-memory state first so a partial log write cannot cause a retry to double-count.
 	l.runs = append(l.runs, entry)
 	if rec.RunID != "" {
 		l.seenRunIDs[rec.RunID] = entry
 	}
 	l.totalCost.add(entry)
 	if !l.hasQuota || !ts.Before(l.quota.CapturedAt) {
-		l.fiveHourSinceSnapshot += fiveHourPct
-		l.weeklySinceSnapshot += weeklyPct
+		if fiveHourPct > 0 {
+			l.pending5h = append(l.pending5h, pendingBurn{ts: ts, pct: fiveHourPct})
+		}
+		if weeklyPct > 0 {
+			l.pendingWeekly = append(l.pendingWeekly, pendingBurn{ts: ts, pct: weeklyPct})
+		}
 	}
 	if rec.Department != "" {
 		tot := l.deptCosts[rec.Department]
 		tot.add(entry)
 		l.deptCosts[rec.Department] = tot
-		l.fiveHourUsed[rec.Department] += fiveHourPct
-		l.weeklyUsed[rec.Department] += weeklyPct
+		if l.fiveHourWindowStart.IsZero() || !ts.Before(l.fiveHourWindowStart) {
+			l.fiveHourUsed[rec.Department] += fiveHourPct
+		}
+		if l.weeklyWindowStart.IsZero() || !ts.Before(l.weeklyWindowStart) {
+			l.weeklyUsed[rec.Department] += weeklyPct
+		}
 	}
 	if rec.TicketID != "" {
 		tot := l.ticketCosts[rec.TicketID]
@@ -949,8 +1044,9 @@ func (l *BudgetLedger) RecordRun(rec RunRecord) (ShadowCostEntry, error) {
 	}
 
 	if l.logWriter != nil {
-		if _, err := l.logWriter.Write(line); err != nil {
-			return entry, fmt.Errorf("budget: write shadow cost log: %w", err)
+		l.pendingLog = append(l.pendingLog, line...)
+		if err := l.flushPendingLogLocked(); err != nil {
+			return entry, err
 		}
 	}
 	return entry, nil

@@ -522,3 +522,131 @@ func TestQuotaPoller_RunwayAgesBetweenPolls(t *testing.T) {
 		t.Errorf("EmptyIn = %v, want 1h10m (aged by 20m)", est.FiveHour.EmptyIn)
 	}
 }
+
+func TestQuotaPoller_ResetAtJitterDoesNotRollover(t *testing.T) {
+	now := time.Date(2026, 12, 24, 12, 0, 0, 0, time.UTC)
+	reset5h := now.Add(4 * time.Hour)
+	resetWeekly := now.Add(96 * time.Hour)
+	poller := NewQuotaPoller(WithQuotaClock(func() time.Time { return now }))
+
+	_ = poller.ObserveSnapshot(QuotaSnapshot{
+		CapturedAt: now,
+		FiveHour:   QuotaWindow{UsedPct: 20, RemainingPct: 80, ResetAt: reset5h},
+		Weekly:     QuotaWindow{UsedPct: 10, RemainingPct: 90, ResetAt: resetWeekly},
+	})
+	poller.RecordUsage("gemini-4-neon-medium", Usage{InputTokens: 1_000_000})
+	_ = poller.ObserveSnapshot(QuotaSnapshot{
+		CapturedAt: now.Add(30 * time.Minute),
+		FiveHour:   QuotaWindow{UsedPct: 40, RemainingPct: 60, ResetAt: reset5h},
+		Weekly:     QuotaWindow{UsedPct: 12, RemainingPct: 88, ResetAt: resetWeekly},
+	})
+
+	// Burn 500k Neon input tokens (1.5M weighted = 10% at 150k/%) over 15m -> 40%/hr.
+	// Relative reset_in_seconds jitter (+1s) inside the same window must not wipe calibration or accumulators.
+	poller.RecordUsage("gemini-4-neon-medium", Usage{InputTokens: 500_000})
+	if err := poller.ObserveSnapshot(QuotaSnapshot{
+		CapturedAt: now.Add(45 * time.Minute),
+		FiveHour:   QuotaWindow{UsedPct: 40, RemainingPct: 60, ResetAt: reset5h.Add(time.Second)},
+		Weekly:     QuotaWindow{UsedPct: 12, RemainingPct: 88, ResetAt: resetWeekly.Add(time.Second)},
+	}); err != nil {
+		t.Fatalf("ObserveSnapshot(jitter): %v", err)
+	}
+	est, _ := poller.Runway()
+	if !est.FiveHour.HasETA || math.Abs(est.FiveHour.PctPerHour-40.0) > 1e-6 || math.Abs(est.FiveHour.TokensPerPct-150_000) > 1e-3 {
+		t.Errorf("ResetAt +1s jitter wiped calibration/burn rate: %+v", est.FiveHour)
+	}
+
+	// Another 500k (total 3M since t=+30m) and +20% tick at +60m: TokensPerPct stays unbiased at 150,000.
+	poller.RecordUsage("gemini-4-neon-medium", Usage{InputTokens: 500_000})
+	if err := poller.ObserveSnapshot(QuotaSnapshot{
+		CapturedAt: now.Add(60 * time.Minute),
+		FiveHour:   QuotaWindow{UsedPct: 60, RemainingPct: 40, ResetAt: reset5h.Add(2 * time.Second)},
+		Weekly:     QuotaWindow{UsedPct: 12, RemainingPct: 88, ResetAt: resetWeekly.Add(time.Second)},
+	}); err != nil {
+		t.Fatalf("ObserveSnapshot(tick after jitter): %v", err)
+	}
+	if est, _ = poller.Runway(); math.Abs(est.FiveHour.TokensPerPct-150_000) > 1e-3 {
+		t.Errorf("ResetAt jitter wiped tokensSinceTick (got TokensPerPct=%v, want 150000)", est.FiveHour.TokensPerPct)
+	}
+
+	// Small +1s jitter right after prev.ResetAt with usage recorded and no usage drop must not roll over.
+	poller.RecordUsage("gemini-4-neon-medium", Usage{InputTokens: 500_000})
+	atReset := reset5h.Add(3 * time.Second)
+	if err := poller.ObserveSnapshot(QuotaSnapshot{
+		CapturedAt: atReset,
+		FiveHour:   QuotaWindow{UsedPct: 60, RemainingPct: 40, ResetAt: atReset},
+		Weekly:     QuotaWindow{UsedPct: 12, RemainingPct: 88, ResetAt: resetWeekly.Add(time.Second)},
+	}); err != nil {
+		t.Fatalf("ObserveSnapshot(atReset jitter): %v", err)
+	}
+	if est, _ = poller.Runway(); !est.FiveHour.HasETA {
+		t.Errorf("atReset +1s jitter without usage drop wiped calibration: %+v", est.FiveHour)
+	}
+
+	// Past prev.ResetAt with a usage drop rolls over even on a small ResetAt advance.
+	if err := poller.ObserveSnapshot(QuotaSnapshot{
+		CapturedAt: atReset.Add(time.Second),
+		FiveHour:   QuotaWindow{UsedPct: 5, RemainingPct: 95, ResetAt: atReset.Add(2 * time.Second)},
+		Weekly:     QuotaWindow{UsedPct: 12, RemainingPct: 88, ResetAt: resetWeekly.Add(time.Second)},
+	}); err != nil {
+		t.Fatalf("ObserveSnapshot(post-reset drop): %v", err)
+	}
+	if est, _ = poller.Runway(); est.FiveHour.HasETA || math.Abs(est.FiveHour.TokensPerPct-150_000) > 1e-3 {
+		t.Errorf("expected post-reset drop to reset burn rate while keeping TokensPerPct: %+v", est.FiveHour)
+	}
+}
+
+func TestQuotaPoller_DownwardCorrectionClearsTokensSincePoll(t *testing.T) {
+	now := time.Date(2026, 12, 24, 12, 0, 0, 0, time.UTC)
+	reset5h := now.Add(4 * time.Hour)
+	resetWeekly := now.Add(96 * time.Hour)
+	poller := NewQuotaPoller(WithQuotaClock(func() time.Time { return now }))
+
+	_ = poller.ObserveSnapshot(QuotaSnapshot{
+		CapturedAt: now,
+		FiveHour:   QuotaWindow{UsedPct: 20, RemainingPct: 80, ResetAt: reset5h},
+		Weekly:     QuotaWindow{UsedPct: 10, RemainingPct: 90, ResetAt: resetWeekly},
+	})
+	poller.RecordUsage("gemini-4-neon-medium", Usage{InputTokens: 1_000_000})
+	_ = poller.ObserveSnapshot(QuotaSnapshot{
+		CapturedAt: now.Add(30 * time.Minute),
+		FiveHour:   QuotaWindow{UsedPct: 40, RemainingPct: 60, ResetAt: reset5h},
+		Weekly:     QuotaWindow{UsedPct: 12, RemainingPct: 88, ResetAt: resetWeekly},
+	})
+
+	// Burn 3M weighted units before a same-window downward % correction.
+	poller.RecordUsage("gemini-4-neon-medium", Usage{InputTokens: 1_000_000})
+	if err := poller.ObserveSnapshot(QuotaSnapshot{
+		CapturedAt: now.Add(35 * time.Minute),
+		FiveHour:   QuotaWindow{UsedPct: 39, RemainingPct: 61, ResetAt: reset5h},
+		Weekly:     QuotaWindow{UsedPct: 12, RemainingPct: 88, ResetAt: resetWeekly},
+	}); err != nil {
+		t.Fatalf("ObserveSnapshot(correction): %v", err)
+	}
+
+	// Next poll has unchanged % and NO new usage; pre-correction tokens must not leak into PctPerHour.
+	if err := poller.ObserveSnapshot(QuotaSnapshot{
+		CapturedAt: now.Add(36 * time.Minute),
+		FiveHour:   QuotaWindow{UsedPct: 39, RemainingPct: 61, ResetAt: reset5h},
+		Weekly:     QuotaWindow{UsedPct: 12, RemainingPct: 88, ResetAt: resetWeekly},
+	}); err != nil {
+		t.Fatalf("ObserveSnapshot(unchanged): %v", err)
+	}
+	est, _ := poller.Runway()
+	if est.FiveHour.PctPerHour != 0 || est.FiveHour.HasETA {
+		t.Errorf("pre-correction tokensSincePoll leaked into unchanged poll: %+v", est.FiveHour)
+	}
+
+	// Next upward tick (+10%) must still see preserved tokensSinceTick (3M/10 = 300k, EMA with 150k = 225k).
+	if err := poller.ObserveSnapshot(QuotaSnapshot{
+		CapturedAt: now.Add(45 * time.Minute),
+		FiveHour:   QuotaWindow{UsedPct: 49, RemainingPct: 51, ResetAt: reset5h},
+		Weekly:     QuotaWindow{UsedPct: 12, RemainingPct: 88, ResetAt: resetWeekly},
+	}); err != nil {
+		t.Fatalf("ObserveSnapshot(upward tick): %v", err)
+	}
+	est, _ = poller.Runway()
+	if math.Abs(est.FiveHour.TokensPerPct-225_000) > 1e-3 {
+		t.Errorf("TokensPerPct = %v, want 225000 (tokensSinceTick should stay intact)", est.FiveHour.TokensPerPct)
+	}
+}

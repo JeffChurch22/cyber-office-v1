@@ -23,6 +23,7 @@ const (
 	quotaPctSumTolerance      = 0.5
 	maxSafeDurationSeconds    = float64(math.MaxInt64/int64(time.Second)) - 1
 	fallbackOutputTokenWeight = 5.0
+	windowRolloverMinJump     = 5 * time.Minute
 )
 
 // QuotaWindowKind identifies one of the quota windows reported by `agy usage --json`.
@@ -525,10 +526,22 @@ func (p *QuotaPoller) ObserveSnapshot(snap QuotaSnapshot) error {
 	return nil
 }
 
+// windowRolledOver reports whether curr starts a new quota window relative to prev.
+// It ignores small ResetAt jitter (such as reset_in_seconds rounding) within the
+// same window, rolling over only on a jump >= windowRolloverMinJump or after
+// prev.ResetAt passes with a usage drop.
+func windowRolledOver(prev, curr QuotaWindow, capturedAt time.Time) bool {
+	if !curr.ResetAt.After(prev.ResetAt) {
+		return false
+	}
+	if curr.ResetAt.Sub(prev.ResetAt) >= windowRolloverMinJump {
+		return true
+	}
+	return !capturedAt.Before(prev.ResetAt) && curr.UsedPct < prev.UsedPct
+}
+
 func updateWindowCalibration(cal *windowCalibration, prev, curr QuotaWindow, capturedAt time.Time, dtSec float64) {
-	// Detect window rollover only when ResetAt actually moves forward, so a small
-	// downward % correction inside the same window does not wipe calibration state.
-	if curr.ResetAt.After(prev.ResetAt) {
+	if windowRolledOver(prev, curr, capturedAt) {
 		cal.lastTickAt = capturedAt
 		cal.pctPerSec = 0
 		cal.tokensSinceTick = 0
@@ -560,9 +573,11 @@ func updateWindowCalibration(cal *windowCalibration, prev, curr QuotaWindow, cap
 		cal.tokensSinceTick = 0
 		cal.tokensSincePoll = 0
 	case deltaPct < 0:
-		// Same-window downward % correction: avoid negative burn rates while
-		// preserving tokensSinceTick and lastTickAt for the next upward tick.
+		// Same-window downward % correction: avoid negative burn rates and clear
+		// tokensSincePoll so pre-correction tokens do not skew the next poll,
+		// while preserving tokensSinceTick and lastTickAt for the next upward tick.
 		cal.pctPerSec = 0
+		cal.tokensSincePoll = 0
 	case cal.tokensPerPct > 0 && cal.tokensSincePoll > 0:
 		// Estimate burn rate from calibrated weighted tokens between coarse % ticks,
 		// while keeping tokensSinceTick intact until the next real % change.
