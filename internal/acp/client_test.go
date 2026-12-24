@@ -1,6 +1,7 @@
 package acp
 
 import (
+	"bufio"
 	"context"
 	"encoding/json"
 	"errors"
@@ -28,6 +29,11 @@ func TestHelperProcess(t *testing.T) {
 		return
 	}
 
+	if os.Getenv("ACP_HELPER_RAW_EXIT") == "1" {
+		runRawExitHelper()
+		return
+	}
+
 	args := helperArgsAfterSeparator(os.Args)
 	recDir := os.Getenv("ACP_HELPER_REC_DIR")
 	if recDir != "" {
@@ -41,6 +47,33 @@ func TestHelperProcess(t *testing.T) {
 	agent.conn = conn
 
 	<-conn.Done()
+	os.Exit(0)
+}
+
+func runRawExitHelper() {
+	scanner := bufio.NewScanner(os.Stdin)
+	for scanner.Scan() {
+		var req struct {
+			ID     json.RawMessage `json:"id"`
+			Method string          `json:"method"`
+		}
+		if err := json.Unmarshal(scanner.Bytes(), &req); err != nil {
+			continue
+		}
+		switch req.Method {
+		case "initialize":
+			resp := fmt.Sprintf(`{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":%d,"agentInfo":{"name":"raw-exit","version":"0.1.0"}}}`+"\n", string(req.ID), sdk.ProtocolVersionNumber)
+			_, _ = os.Stdout.WriteString(resp)
+		case "session/new":
+			resp := fmt.Sprintf(`{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"raw-sess-1"}}`+"\n", string(req.ID))
+			_, _ = os.Stdout.WriteString(resp)
+		case "session/prompt":
+			update := `{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"raw-sess-1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"final-bytes"}}}}` + "\n"
+			resp := fmt.Sprintf(`{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}`+"\n", string(req.ID))
+			_, _ = os.Stdout.WriteString(update + resp)
+			os.Exit(0)
+		}
+	}
 	os.Exit(0)
 }
 
@@ -224,6 +257,17 @@ func (a *fakeACPAgent) Prompt(ctx context.Context, params sdk.PromptRequest) (sd
 		_ = a.conn.SessionUpdate(ctx, sdk.SessionNotification{
 			SessionId: params.SessionId,
 			Update:    sdk.UpdateAgentMessageText("CRASHING"),
+		})
+		return sdk.PromptResponse{StopReason: sdk.StopReasonEndTurn}, nil
+
+	case text == "stale-session":
+		_ = a.conn.SessionUpdate(ctx, sdk.SessionNotification{
+			SessionId: "old-session",
+			Update:    sdk.UpdateAgentMessageText("stale"),
+		})
+		_ = a.conn.SessionUpdate(ctx, sdk.SessionNotification{
+			SessionId: params.SessionId,
+			Update:    sdk.UpdateAgentMessageText("fresh"),
 		})
 		return sdk.PromptResponse{StopReason: sdk.StopReasonEndTurn}, nil
 
@@ -1363,5 +1407,227 @@ func TestClearStreamSlotPreservesNewerStream(t *testing.T) {
 	k.clearStreamSlot(newDone)
 	if k.respChan != nil || k.streamDone != nil {
 		t.Fatal("clearStreamSlot failed to clear matching stream channel")
+	}
+}
+
+type customNilAuthorizer struct{ allowed bool }
+
+func (a *customNilAuthorizer) AuthorizePath(context.Context, FileOp, string) error {
+	if a.allowed {
+		return nil
+	}
+	return ErrPathDenied
+}
+
+type customNilPermissionHandler struct{ allow bool }
+
+func (h *customNilPermissionHandler) HandlePermission(_ context.Context, req sdk.RequestPermissionRequest) (sdk.RequestPermissionResponse, error) {
+	if h.allow && len(req.Options) > 0 {
+		return sdk.RequestPermissionResponse{Outcome: sdk.NewRequestPermissionOutcomeSelected(req.Options[0].OptionId)}, nil
+	}
+	return defaultDenyPermission(req.Options), nil
+}
+
+func TestTypedNilCustomCallbacksFailClosed(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "file.txt")
+	if err := os.WriteFile(path, []byte("secret"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	var nilCustomAuth *customNilAuthorizer
+	var nilCustomPerm *customNilPermissionHandler
+	cfg := DefaultConnectionConfig()
+	cfg.Cwd = dir
+	cfg.PathAuthorizer = nilCustomAuth
+	cfg.PermissionHandler = nilCustomPerm
+	c := NewClient(cfg)
+
+	if c.config.PathAuthorizer != nil {
+		t.Fatal("expected typed-nil custom PathAuthorizer to normalize to nil")
+	}
+	if c.config.PermissionHandler != nil {
+		t.Fatal("expected typed-nil custom PermissionHandler to normalize to nil")
+	}
+	if _, err := c.client.ReadTextFile(context.Background(), sdk.ReadTextFileRequest{Path: path}); !errors.Is(err, ErrPathDenied) {
+		t.Fatalf("ReadTextFile err = %v, want ErrPathDenied", err)
+	}
+	opts := []sdk.PermissionOption{
+		{OptionId: "allow-1", Name: "Allow once", Kind: sdk.PermissionOptionKindAllowOnce},
+		{OptionId: "reject-1", Name: "Reject once", Kind: sdk.PermissionOptionKindRejectOnce},
+	}
+	if got, err := c.client.RequestPermission(context.Background(), sdk.RequestPermissionRequest{Options: opts}); err != nil || got.Outcome.Selected == nil || got.Outcome.Selected.OptionId != "reject-1" {
+		t.Fatalf("RequestPermission = (%+v, %v), want selected reject-1", got.Outcome, err)
+	}
+}
+
+func TestNewRootPathAuthorizerRejectsMissingAndNonDirRoots(t *testing.T) {
+	base := t.TempDir()
+	missing := filepath.Join(base, "does-not-exist")
+	if _, err := NewRootPathAuthorizer(missing); !errors.Is(err, ErrPathDenied) {
+		t.Fatalf("NewRootPathAuthorizer(missing) err = %v, want ErrPathDenied", err)
+	}
+	if _, err := os.Stat(missing); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("NewRootPathAuthorizer must not create missing root, stat err = %v", err)
+	}
+
+	fileRoot := filepath.Join(base, "regular.txt")
+	if err := os.WriteFile(fileRoot, []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := NewRootPathAuthorizer(fileRoot); !errors.Is(err, ErrPathDenied) {
+		t.Fatalf("NewRootPathAuthorizer(file) err = %v, want ErrPathDenied", err)
+	}
+}
+
+func TestStreamMessageDeliversErrorWhenContextCancelled(t *testing.T) {
+	installFakeACPServer(t)
+
+	cfg := DefaultConnectionConfig()
+	cfg.Cwd = t.TempDir()
+	c := NewClient(cfg)
+	defer c.Close()
+
+	if err := c.Connect(context.Background()); err != nil {
+		t.Fatalf("Connect: %v", err)
+	}
+	// Establish sessionID first so pre-cancelled calls reach conn.Prompt immediately.
+	warmup, err := c.StreamMessage(context.Background(), &MessageRequest{Message: "warmup"})
+	if err != nil {
+		t.Fatalf("warmup StreamMessage: %v", err)
+	}
+	_ = collectStream(t, warmup)
+
+	const iterations = 200
+	dropped := 0
+	for i := 0; i < iterations; i++ {
+		cancelledCtx, cancel := context.WithCancel(context.Background())
+		cancel()
+		ch, err := c.StreamMessage(cancelledCtx, &MessageRequest{Message: "cancelled"})
+		if err != nil {
+			t.Fatalf("iter %d StreamMessage: %v", i, err)
+		}
+		msgs := collectStream(t, ch)
+		if len(msgs) == 0 || msgs[len(msgs)-1].Type != "error" {
+			dropped++
+		}
+	}
+	if dropped > 0 {
+		t.Fatalf("dropped terminal error frame in %d/%d iterations with cancelled context and open buffer", dropped, iterations)
+	}
+}
+
+func TestSessionUpdateDropsMismatchedSession(t *testing.T) {
+	installFakeACPServer(t)
+
+	cfg := DefaultConnectionConfig()
+	cfg.Cwd = t.TempDir()
+	c := NewClient(cfg)
+	defer c.Close()
+
+	if err := c.Connect(context.Background()); err != nil {
+		t.Fatalf("Connect: %v", err)
+	}
+	ch, err := c.StreamMessage(context.Background(), &MessageRequest{Message: "stale-session"})
+	if err != nil {
+		t.Fatalf("StreamMessage: %v", err)
+	}
+	if got := joinedText(collectStream(t, ch)); got != "fresh" {
+		t.Fatalf("streamed text = %q, want %q (stale session notification leaked)", got, "fresh")
+	}
+}
+
+func TestStreamMessageDrainsStdoutWhenSubprocessExitsImmediately(t *testing.T) {
+	orig := newACPCommand
+	newACPCommand = func(ctx context.Context, binary string, args []string) *exec.Cmd {
+		cmdArgs := append([]string{"-test.run=TestHelperProcess", "--", binary}, args...)
+		cmd := exec.CommandContext(ctx, os.Args[0], cmdArgs...)
+		cmd.Env = append(os.Environ(),
+			"GO_WANT_ACP_HELPER=1",
+			"ACP_HELPER_RAW_EXIT=1",
+		)
+		return cmd
+	}
+	t.Cleanup(func() { newACPCommand = orig })
+
+	dir := t.TempDir()
+	for i := 0; i < 25; i++ {
+		cfg := DefaultConnectionConfig()
+		cfg.Cwd = dir
+		c := NewClient(cfg)
+		if err := c.Connect(context.Background()); err != nil {
+			t.Fatalf("iter %d Connect: %v", i, err)
+		}
+		ch, err := c.StreamMessage(context.Background(), &MessageRequest{Message: "bye"})
+		if err != nil {
+			_ = c.Close()
+			t.Fatalf("iter %d StreamMessage: %v", i, err)
+		}
+		msgs := collectStream(t, ch)
+		_ = c.Close()
+		if len(msgs) == 0 || msgs[len(msgs)-1].Type != "done" {
+			t.Fatalf("iter %d missing done frame (frames=%+v)", i, msgs)
+		}
+		if got := joinedText(msgs); got != "final-bytes" {
+			t.Fatalf("iter %d streamed text = %q, want %q", i, got, "final-bytes")
+		}
+	}
+}
+
+func TestSendTerminalPrefersDeliveryAndEscapesWhenFull(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	for i := 0; i < 200; i++ {
+		ch := make(chan *StreamingResponse, 1)
+		sendTerminal(ctx, ch, &StreamingResponse{Type: "done"})
+		if len(ch) != 1 || (<-ch).Type != "done" {
+			t.Fatalf("iter %d: expected done frame delivered into open buffer despite cancelled ctx", i)
+		}
+	}
+
+	full := make(chan *StreamingResponse, 1)
+	full <- &StreamingResponse{Type: "text", Content: "fill"}
+	done := make(chan struct{})
+	go func() {
+		sendTerminal(ctx, full, &StreamingResponse{Type: "done"})
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(500 * time.Millisecond):
+		t.Fatal("sendTerminal blocked on full buffer with cancelled ctx")
+	}
+}
+
+func TestConnClientDropsStaleConnectionWithSameSessionID(t *testing.T) {
+	k := &KiroClient{}
+	ch := make(chan *StreamingResponse, 2)
+	k.respChan = ch
+	k.streamDone = make(chan struct{})
+	k.connID = 2
+	k.sessionID = "same-session"
+
+	oldConn := connClient{KiroClient: k, connID: 1}
+	newConn := connClient{KiroClient: k, connID: 2}
+
+	if err := oldConn.SessionUpdate(context.Background(), sdk.SessionNotification{
+		SessionId: "same-session",
+		Update:    sdk.UpdateAgentMessageText("stale"),
+	}); err != nil {
+		t.Fatalf("oldConn.SessionUpdate: %v", err)
+	}
+	if len(ch) != 0 {
+		t.Fatalf("old connection leaked notification into replacement stream: %+v", <-ch)
+	}
+
+	if err := newConn.SessionUpdate(context.Background(), sdk.SessionNotification{
+		SessionId: "same-session",
+		Update:    sdk.UpdateAgentMessageText("fresh"),
+	}); err != nil {
+		t.Fatalf("newConn.SessionUpdate: %v", err)
+	}
+	if len(ch) != 1 || (<-ch).Content != "fresh" {
+		t.Fatalf("expected active connection notification to be delivered")
 	}
 }

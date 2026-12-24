@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"sync"
 	"syscall"
@@ -35,6 +36,7 @@ var newACPCommand = func(ctx context.Context, binary string, args []string) *exe
 type KiroACPClient struct {
 	config     *ConnectionConfig
 	conn       *acp.ClientSideConnection
+	connID     uint64
 	cmd        *exec.Cmd
 	stdin      io.WriteCloser
 	procCancel context.CancelFunc
@@ -52,6 +54,19 @@ type KiroClient struct {
 	respMu            sync.RWMutex
 	respChan          chan<- *StreamingResponse
 	streamDone        <-chan struct{}
+	connID            uint64
+	sessionID         string
+}
+
+// connClient tags SessionUpdate notifications with the connection generation that
+// produced them so late notifications from a dead process cannot leak into a new stream.
+type connClient struct {
+	*KiroClient
+	connID uint64
+}
+
+func (cc connClient) SessionUpdate(ctx context.Context, params acp.SessionNotification) error {
+	return cc.KiroClient.sessionUpdateForConn(ctx, cc.connID, params)
 }
 
 // RequestPermission routes permission requests to the injected PermissionHandler.
@@ -225,6 +240,8 @@ func (k *KiroClient) WriteTextFile(ctx context.Context, params acp.WriteTextFile
 
 // writeRegularFile writes content to a temp file in the target directory and
 // renames it into place so concurrent readers never see a torn file.
+// Atomic replace preserves an existing file's permission bits via f.Chmod,
+// but does not preserve owner, ACLs, or extended attributes.
 func writeRegularFile(ctx context.Context, root *os.Root, rel, fullPath, rawPath string, content []byte) error {
 	if err := ctx.Err(); err != nil {
 		return err
@@ -251,6 +268,7 @@ func writeRegularFile(ctx context.Context, root *os.Root, rel, fullPath, rawPath
 	}
 
 	perm := os.FileMode(0o644)
+	existed := false
 	if info, statErr := lstat(target); statErr == nil {
 		if info.Mode()&os.ModeSymlink != 0 {
 			return fmt.Errorf("%w: refusing to write through symlink %q", ErrPathDenied, rawPath)
@@ -259,6 +277,7 @@ func writeRegularFile(ctx context.Context, root *os.Root, rel, fullPath, rawPath
 			return fmt.Errorf("writing text file: %q is not a regular file", rawPath)
 		}
 		perm = info.Mode().Perm()
+		existed = true
 	} else if !errors.Is(statErr, os.ErrNotExist) {
 		return fmt.Errorf("inspecting target path: %w", statErr)
 	}
@@ -276,6 +295,14 @@ func writeRegularFile(ctx context.Context, root *os.Root, rel, fullPath, rawPath
 		_ = f.Close()
 		_ = remove(tmpPath)
 		return fmt.Errorf("writing text file: %w", err)
+	}
+	if existed {
+		// Restore exact existing mode so process umask does not strip group/other bits.
+		if err := f.Chmod(perm); err != nil {
+			_ = f.Close()
+			_ = remove(tmpPath)
+			return fmt.Errorf("restoring file mode: %w", err)
+		}
 	}
 	if err := f.Close(); err != nil {
 		_ = remove(tmpPath)
@@ -330,6 +357,10 @@ func splitKeepingNewlines(s string) []string {
 
 // SessionUpdate handles session update notifications.
 func (k *KiroClient) SessionUpdate(ctx context.Context, params acp.SessionNotification) error {
+	return k.sessionUpdateForConn(ctx, 0, params)
+}
+
+func (k *KiroClient) sessionUpdateForConn(ctx context.Context, connID uint64, params acp.SessionNotification) error {
 	u := params.Update
 	switch {
 	case u.AgentMessageChunk != nil:
@@ -339,7 +370,9 @@ func (k *KiroClient) SessionUpdate(ctx context.Context, params acp.SessionNotifi
 			k.respMu.RLock()
 			ch := k.respChan
 			done := k.streamDone
-			if ch != nil {
+			activeConn := k.connID
+			activeSession := k.sessionID
+			if ch != nil && (connID == 0 || activeConn == connID) && (activeSession == "" || string(params.SessionId) == activeSession) {
 				msg := &StreamingResponse{
 					Type:      "text",
 					Content:   content.Text.Text,
@@ -350,8 +383,10 @@ func (k *KiroClient) SessionUpdate(ctx context.Context, params acp.SessionNotifi
 				case <-ctx.Done():
 				case <-done:
 				}
-			} else {
+			} else if ch == nil {
 				logging.Warn("agent message chunk received but no response channel available")
+			} else {
+				logging.Debug("dropping stale agent message chunk", "conn_id", connID, "active_conn_id", activeConn, "session_id", params.SessionId, "active_session_id", activeSession)
 			}
 			k.respMu.RUnlock()
 		}
@@ -414,22 +449,28 @@ func NewClient(config *ConnectionConfig) *KiroACPClient {
 	}
 }
 
+func isTypedNil(v any) bool {
+	if v == nil {
+		return true
+	}
+	rv := reflect.ValueOf(v)
+	switch rv.Kind() {
+	case reflect.Ptr, reflect.Func, reflect.Map, reflect.Slice, reflect.Chan:
+		return rv.IsNil()
+	default:
+		return false
+	}
+}
+
 func normalizePathAuthorizer(a PathAuthorizer) PathAuthorizer {
-	switch v := a.(type) {
-	case PathAuthorizerFunc:
-		if v == nil {
-			return nil
-		}
-	case *RootPathAuthorizer:
-		if v == nil {
-			return nil
-		}
+	if isTypedNil(a) {
+		return nil
 	}
 	return a
 }
 
 func normalizePermissionHandler(h PermissionHandler) PermissionHandler {
-	if v, ok := h.(PermissionHandlerFunc); ok && v == nil {
+	if isTypedNil(h) {
 		return nil
 	}
 	return h
@@ -527,27 +568,37 @@ func (c *KiroACPClient) Connect(ctx context.Context) error {
 		return fmt.Errorf("failed to create stdin pipe: %w", err)
 	}
 
-	stdout, err := cmd.StdoutPipe()
+	stdoutR, stdoutW, err := os.Pipe()
 	if err != nil {
 		_ = stdin.Close()
 		procCancel()
 		logging.Error("failed to create stdout pipe", "agent", c.config.Agent, "error", err)
 		return fmt.Errorf("failed to create stdout pipe: %w", err)
 	}
+	cmd.Stdout = stdoutW
 
 	logging.Debug("starting agy acp process", "binary", binary, "agent", c.config.Agent)
 
 	if err := cmd.Start(); err != nil {
 		_ = stdin.Close()
-		_ = stdout.Close()
+		_ = stdoutW.Close()
+		_ = stdoutR.Close()
 		procCancel()
 		logging.Error("failed to start agy acp", "binary", binary, "agent", c.config.Agent, "error", err)
 		return fmt.Errorf("failed to start agy acp: %w", err)
 	}
+	// Close the parent's write end so stdoutR hits EOF once the child exits.
+	_ = stdoutW.Close()
 
 	logging.Debug("creating ACP connection", "agent", c.config.Agent, "protocol_version", acp.ProtocolVersionNumber)
 
-	conn := acp.NewClientSideConnection(c.client, stdin, stdout)
+	c.connID++
+	connID := c.connID
+	var sdkClient acp.Client = c.client
+	if kc, ok := c.client.(*KiroClient); ok {
+		sdkClient = connClient{KiroClient: kc, connID: connID}
+	}
+	conn := acp.NewClientSideConnection(sdkClient, stdin, stdoutR)
 
 	initCtx := ctx
 	if c.config.ConnectionTimeout > 0 {
@@ -571,6 +622,7 @@ func (c *KiroACPClient) Connect(ctx context.Context) error {
 		procCancel()
 		_ = cmd.Process.Kill()
 		_ = cmd.Wait()
+		_ = stdoutR.Close()
 		if ctxErr := initCtx.Err(); ctxErr != nil && !errors.Is(err, ctxErr) {
 			err = fmt.Errorf("%w: %w", ctxErr, err)
 		}
@@ -586,7 +638,7 @@ func (c *KiroACPClient) Connect(ctx context.Context) error {
 	c.procDone = procDone
 	c.connected = true
 
-	go c.watchProcess(cmd, stdin, procCancel, procDone)
+	go c.watchProcess(cmd, conn, stdin, stdoutR, procCancel, procDone)
 
 	logging.Info("ACP connection established successfully", "agent", c.config.Agent)
 	return nil
@@ -594,8 +646,8 @@ func (c *KiroACPClient) Connect(ctx context.Context) error {
 
 // watchProcess waits for the ACP subprocess to exit, releases its context, and
 // clears connection state if this process is still the active connection.
-func (c *KiroACPClient) watchProcess(cmd *exec.Cmd, stdin io.WriteCloser, procCancel context.CancelFunc, procDone chan struct{}) {
-	defer close(procDone)
+// stdoutR is closed only after conn.Done() so cmd.Wait never cuts off trailing bytes.
+func (c *KiroACPClient) watchProcess(cmd *exec.Cmd, conn *acp.ClientSideConnection, stdin io.WriteCloser, stdoutR *os.File, procCancel context.CancelFunc, procDone chan struct{}) {
 	if err := cmd.Wait(); err != nil {
 		logging.Warn("ACP process exited with error", "error", err)
 	} else {
@@ -615,6 +667,10 @@ func (c *KiroACPClient) watchProcess(cmd *exec.Cmd, stdin io.WriteCloser, procCa
 		c.connected = false
 	}
 	c.mu.Unlock()
+	close(procDone)
+
+	<-conn.Done()
+	_ = stdoutR.Close()
 }
 
 // Disconnect closes the connection to the ACP server.
@@ -780,6 +836,7 @@ func (c *KiroACPClient) StreamMessage(ctx context.Context, req *MessageRequest) 
 		return nil, ErrNotConnected
 	}
 	conn := c.conn
+	connID := c.connID
 	sessionID := c.sessionID
 	c.mu.RUnlock()
 
@@ -830,6 +887,8 @@ func (c *KiroACPClient) StreamMessage(ctx context.Context, req *MessageRequest) 
 			kiroClient.respMu.Lock()
 			kiroClient.respChan = respChan
 			kiroClient.streamDone = streamDone
+			kiroClient.connID = connID
+			kiroClient.sessionID = sessionID
 			kiroClient.respMu.Unlock()
 			defer func() {
 				// Close streamDone first to unblock any active SessionUpdate send,
@@ -854,14 +913,11 @@ func (c *KiroACPClient) StreamMessage(ctx context.Context, req *MessageRequest) 
 		})
 		if promptErr != nil {
 			logging.Error("streaming prompt failed", "session_id", sessionID, "error", promptErr)
-			select {
-			case respChan <- &StreamingResponse{
+			sendTerminal(streamCtx, respChan, &StreamingResponse{
 				Type:      "error",
 				Error:     fmt.Sprintf("failed to send prompt: %v", promptErr),
 				Timestamp: time.Now(),
-			}:
-			case <-streamCtx.Done():
-			}
+			})
 			return
 		}
 
@@ -869,17 +925,28 @@ func (c *KiroACPClient) StreamMessage(ctx context.Context, req *MessageRequest) 
 		// callbacks (which forward text chunks to respChan) have completed
 		// by the time Prompt() returns. Send the completion signal.
 		logging.Info("streaming completed", "session_id", sessionID)
-		select {
-		case respChan <- &StreamingResponse{
+		sendTerminal(streamCtx, respChan, &StreamingResponse{
 			Type:      "done",
 			Content:   "",
 			Timestamp: time.Now(),
-		}:
-		case <-streamCtx.Done():
-		}
+		})
 	}()
 
 	return respChan, nil
+}
+
+// sendTerminal delivers a terminal stream frame immediately whenever ch has buffer
+// space, and only escapes on ctx.Done() if ch is full.
+func sendTerminal(ctx context.Context, ch chan<- *StreamingResponse, msg *StreamingResponse) {
+	select {
+	case ch <- msg:
+		return
+	default:
+	}
+	select {
+	case ch <- msg:
+	case <-ctx.Done():
+	}
 }
 
 // clearStreamSlot clears the active stream channel only if streamDone still owns it.
@@ -888,6 +955,8 @@ func (k *KiroClient) clearStreamSlot(streamDone <-chan struct{}) {
 	if k.streamDone == streamDone {
 		k.respChan = nil
 		k.streamDone = nil
+		k.connID = 0
+		k.sessionID = ""
 	}
 	k.respMu.Unlock()
 }

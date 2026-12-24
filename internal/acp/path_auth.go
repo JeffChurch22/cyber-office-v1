@@ -30,6 +30,13 @@ func NewRootPathAuthorizer(roots ...string) (*RootPathAuthorizer, error) {
 		if err != nil {
 			return nil, fmt.Errorf("%w: invalid root %q: %v", ErrPathDenied, r, err)
 		}
+		info, err := os.Stat(resolved)
+		if err != nil {
+			return nil, fmt.Errorf("%w: invalid root %q: %v", ErrPathDenied, r, err)
+		}
+		if !info.IsDir() {
+			return nil, fmt.Errorf("%w: root %q is not a directory", ErrPathDenied, r)
+		}
 		resolvedRoots = append(resolvedRoots, resolved)
 	}
 

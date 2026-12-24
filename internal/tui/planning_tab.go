@@ -693,12 +693,14 @@ func (pt *PlanningTab) listenToStream() tea.Cmd {
 		}
 		response, ok := <-ch
 		if !ok {
-			// Channel closed — stream ended without explicit done signal
-			return planningResponseMsg{
-				tabID:      pt.id,
-				content:    "",
-				isError:    false,
-				isComplete: true,
+			// Channel closed without an explicit done or error frame.
+			return planningStreamMsg{
+				tabID: pt.id,
+				response: &acp.StreamingResponse{
+					Type:      "error",
+					Error:     "stream closed unexpectedly before completion",
+					Timestamp: time.Now(),
+				},
 			}
 		}
 		return planningStreamMsg{tabID: pt.id, response: response}
