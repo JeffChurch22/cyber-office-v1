@@ -1014,7 +1014,7 @@ func TestBudgetLedger_PendingBurnReconciliationAndOldWindowRun(t *testing.T) {
 		ledger, _ := NewBudgetLedger(DefaultBudgetConfig(), WithBudgetClock(func() time.Time { return clock }))
 		_ = ledger.UpdateQuota(QuotaSnapshot{
 			CapturedAt: now,
-			FiveHour:   QuotaWindow{UsedPct: 50, RemainingPct: 50, ResetAt: now.Add(4 * time.Hour)},
+			FiveHour:   QuotaWindow{UsedPct: 50, RemainingPct: 50, ResetAt: now.Add(5 * time.Hour)},
 			Weekly:     QuotaWindow{UsedPct: 10, RemainingPct: 90, ResetAt: now.Add(96 * time.Hour)},
 		})
 		// 5h window rolls over at now+5h; weekly stays in the same window.
@@ -1055,6 +1055,251 @@ func TestBudgetLedger_PendingBurnReconciliationAndOldWindowRun(t *testing.T) {
 		}
 		if decDelayed.DepartmentUtilPct < 40 {
 			t.Errorf("same-window delayed run did not charge department slice: %+v", decDelayed)
+		}
+	})
+
+	t.Run("first_snapshot_retains_post_capture_pending_burn", func(t *testing.T) {
+		// Pre-capture burn (5 pts at t+0m) must be pruned when the first snapshot
+		// (captured at t+1m) arrives; post-capture burn (2 pts at t+2m) must stay pending.
+		ledger, _ := NewBudgetLedger(DefaultBudgetConfig(), WithBudgetClock(func() time.Time { return now }))
+		_, _ = ledger.RecordRun(RunRecord{
+			Timestamp: now, RunID: "pre-first-5h", Model: "gemini-4-neon-medium",
+			Usage: Usage{InputTokens: 100}, FiveHourQuotaPct: 5, WeeklyQuotaPct: 5,
+		})
+		_, _ = ledger.RecordRun(RunRecord{
+			Timestamp: now.Add(2 * time.Minute), RunID: "post-first-5h", Model: "gemini-4-neon-medium",
+			Usage: Usage{InputTokens: 100}, FiveHourQuotaPct: 2, WeeklyQuotaPct: 1,
+		})
+		_ = ledger.UpdateQuota(QuotaSnapshot{
+			CapturedAt: now.Add(time.Minute),
+			FiveHour:   QuotaWindow{UsedPct: 88, RemainingPct: 12, ResetAt: now.Add(4 * time.Hour)},
+			Weekly:     QuotaWindow{UsedPct: 20, RemainingPct: 80, ResetAt: now.Add(96 * time.Hour)},
+		})
+		dec5h, _ := ledger.EvaluateStart(StartRequest{Department: DeptQA, RequestedModel: "gemini-4-neon-medium"})
+		if dec5h.Allowed || !dec5h.ReserveFloorHit {
+			t.Errorf("first snapshot discarded post-capture 5h pending burn: %+v (want blocked at 12-2=10%%)", dec5h)
+		}
+
+		// Verify pre-capture burn is pruned (13-2=11% allowed, not 13-7=6% blocked)
+		// and weekly post-capture burn still hits the reserve floor (11-1=10% blocked).
+		ledgerPre, _ := NewBudgetLedger(DefaultBudgetConfig(), WithBudgetClock(func() time.Time { return now }))
+		_, _ = ledgerPre.RecordRun(RunRecord{
+			Timestamp: now, RunID: "pre-first-wk", Model: "gemini-4-neon-medium",
+			Usage: Usage{InputTokens: 100}, FiveHourQuotaPct: 5, WeeklyQuotaPct: 5,
+		})
+		_, _ = ledgerPre.RecordRun(RunRecord{
+			Timestamp: now.Add(2 * time.Minute), RunID: "post-first-wk", Model: "gemini-4-neon-medium",
+			Usage: Usage{InputTokens: 100}, FiveHourQuotaPct: 2, WeeklyQuotaPct: 1,
+		})
+		_ = ledgerPre.UpdateQuota(QuotaSnapshot{
+			CapturedAt: now.Add(time.Minute),
+			FiveHour:   QuotaWindow{UsedPct: 87, RemainingPct: 13, ResetAt: now.Add(4 * time.Hour)},
+			Weekly:     QuotaWindow{UsedPct: 88, RemainingPct: 12, ResetAt: now.Add(96 * time.Hour)},
+		})
+		decOK, _ := ledgerPre.EvaluateStart(StartRequest{Department: DeptQA, RequestedModel: "gemini-4-neon-medium"})
+		if !decOK.Allowed || decOK.ReserveFloorHit {
+			t.Errorf("first snapshot double-counted pre-capture burn: %+v (want allowed at 5h=11%%, weekly=11%%)", decOK)
+		}
+
+		ledgerWk, _ := NewBudgetLedger(DefaultBudgetConfig(), WithBudgetClock(func() time.Time { return now }))
+		_, _ = ledgerWk.RecordRun(RunRecord{
+			Timestamp: now.Add(2 * time.Minute), RunID: "post-first-wk-hit", Model: "gemini-4-neon-medium",
+			Usage: Usage{InputTokens: 100}, WeeklyQuotaPct: 2,
+		})
+		_ = ledgerWk.UpdateQuota(QuotaSnapshot{
+			CapturedAt: now.Add(time.Minute),
+			FiveHour:   QuotaWindow{UsedPct: 10, RemainingPct: 90, ResetAt: now.Add(4 * time.Hour)},
+			Weekly:     QuotaWindow{UsedPct: 88, RemainingPct: 12, ResetAt: now.Add(96 * time.Hour)},
+		})
+		decWk, _ := ledgerWk.EvaluateStart(StartRequest{Department: DeptQA, RequestedModel: "gemini-4-neon-medium"})
+		if decWk.Allowed || !decWk.ReserveFloorHit {
+			t.Errorf("first snapshot discarded post-capture weekly pending burn: %+v (want blocked at 12-2=10%%)", decWk)
+		}
+	})
+
+	t.Run("rollover_retains_post_capture_pending_burn_and_dept_usage", func(t *testing.T) {
+		resetAt := now.Add(4 * time.Hour)
+		weeklyResetAt := now.Add(96 * time.Hour)
+		ledger, _ := NewBudgetLedger(DefaultBudgetConfig(), WithBudgetClock(func() time.Time { return resetAt.Add(6 * time.Minute) }))
+		_ = ledger.UpdateQuota(QuotaSnapshot{
+			CapturedAt: now,
+			FiveHour:   QuotaWindow{UsedPct: 80, RemainingPct: 20, ResetAt: resetAt},
+			Weekly:     QuotaWindow{UsedPct: 10, RemainingPct: 90, ResetAt: weeklyResetAt},
+		})
+		// Old-window run (excluded from new window), gap run (dept only), post-capture run (pending + dept).
+		_, _ = ledger.RecordRun(RunRecord{
+			Timestamp: resetAt.Add(-time.Minute), RunID: "old-5h", Department: DeptBackend,
+			Model: "gemini-4-neon-medium", Usage: Usage{InputTokens: 100}, FiveHourQuotaPct: 20,
+		})
+		_, _ = ledger.RecordRun(RunRecord{
+			Timestamp: resetAt.Add(2 * time.Minute), RunID: "gap-5h", Department: DeptBackend,
+			Model: "gemini-4-neon-medium", Usage: Usage{InputTokens: 100}, FiveHourQuotaPct: 5,
+		})
+		_, _ = ledger.RecordRun(RunRecord{
+			Timestamp: resetAt.Add(6 * time.Minute), RunID: "post-cap-5h", Department: DeptBackend,
+			Model: "gemini-4-neon-medium", Usage: Usage{InputTokens: 100}, FiveHourQuotaPct: 2,
+		})
+		_ = ledger.UpdateQuota(QuotaSnapshot{
+			CapturedAt: resetAt.Add(5 * time.Minute),
+			FiveHour:   QuotaWindow{UsedPct: 88, RemainingPct: 12, ResetAt: resetAt.Add(5 * time.Hour)},
+			Weekly:     QuotaWindow{UsedPct: 10, RemainingPct: 90, ResetAt: weeklyResetAt},
+		})
+		dec, _ := ledger.EvaluateStart(StartRequest{Department: DeptBackend, RequestedModel: "gemini-4-neon-medium"})
+		if dec.Allowed || !dec.ReserveFloorHit {
+			t.Errorf("rollover discarded post-capture 5h pending burn: %+v (want blocked at 12-2=10%%)", dec)
+		}
+		wantUtil := (7.0 / 31.5) * 100
+		if math.Abs(dec.DepartmentUtilPct-wantUtil) > 1e-6 {
+			t.Errorf("rollover DepartmentUtilPct = %v, want %v (gap 5 + post-capture 2, excluding old 20)", dec.DepartmentUtilPct, wantUtil)
+		}
+
+		// Department brake fires from post-capture + gap runs when global reserve is clear.
+		ledgerBrake, _ := NewBudgetLedger(DefaultBudgetConfig(), WithBudgetClock(func() time.Time { return resetAt.Add(6 * time.Minute) }))
+		_ = ledgerBrake.UpdateQuota(QuotaSnapshot{
+			CapturedAt: now,
+			FiveHour:   QuotaWindow{UsedPct: 80, RemainingPct: 20, ResetAt: resetAt},
+			Weekly:     QuotaWindow{UsedPct: 10, RemainingPct: 90, ResetAt: weeklyResetAt},
+		})
+		_, _ = ledgerBrake.RecordRun(RunRecord{
+			Timestamp: resetAt.Add(2 * time.Minute), RunID: "gap-brake", Department: DeptBackend,
+			Model: "gemini-4-neon-medium", Usage: Usage{InputTokens: 100}, FiveHourQuotaPct: 5,
+		})
+		_, _ = ledgerBrake.RecordRun(RunRecord{
+			Timestamp: resetAt.Add(6 * time.Minute), RunID: "post-brake", Department: DeptBackend,
+			Model: "gemini-4-neon-medium", Usage: Usage{InputTokens: 100}, FiveHourQuotaPct: 24,
+		})
+		_ = ledgerBrake.UpdateQuota(QuotaSnapshot{
+			CapturedAt: resetAt.Add(5 * time.Minute),
+			FiveHour:   QuotaWindow{UsedPct: 5, RemainingPct: 95, ResetAt: resetAt.Add(5 * time.Hour)},
+			Weekly:     QuotaWindow{UsedPct: 10, RemainingPct: 90, ResetAt: weeklyResetAt},
+		})
+		decBrake, _ := ledgerBrake.EvaluateStart(StartRequest{Department: DeptBackend, RequestedModel: "gemini-4-neon-medium"})
+		if decBrake.Allowed || decBrake.Brake != BrakeDrain {
+			t.Errorf("rollover discarded post-capture dept brake: %+v (want drain at 29/31.5=92.1%%)", decBrake)
+		}
+
+		// Weekly rollover retains post-capture pending burn and department attribution.
+		ledgerWk, _ := NewBudgetLedger(DefaultBudgetConfig(), WithBudgetClock(func() time.Time { return weeklyResetAt.Add(6 * time.Minute) }))
+		_ = ledgerWk.UpdateQuota(QuotaSnapshot{
+			CapturedAt: now,
+			FiveHour:   QuotaWindow{UsedPct: 10, RemainingPct: 90, ResetAt: weeklyResetAt.Add(4 * time.Hour)},
+			Weekly:     QuotaWindow{UsedPct: 80, RemainingPct: 20, ResetAt: weeklyResetAt},
+		})
+		_, _ = ledgerWk.RecordRun(RunRecord{
+			Timestamp: weeklyResetAt.Add(-time.Minute), RunID: "old-wk", Department: DeptFrontend,
+			Model: "gemini-4-neon-medium", Usage: Usage{InputTokens: 100}, WeeklyQuotaPct: 15,
+		})
+		_, _ = ledgerWk.RecordRun(RunRecord{
+			Timestamp: weeklyResetAt.Add(6 * time.Minute), RunID: "post-cap-wk", Department: DeptFrontend,
+			Model: "gemini-4-neon-medium", Usage: Usage{InputTokens: 100}, WeeklyQuotaPct: 2,
+		})
+		_ = ledgerWk.UpdateQuota(QuotaSnapshot{
+			CapturedAt: weeklyResetAt.Add(5 * time.Minute),
+			FiveHour:   QuotaWindow{UsedPct: 10, RemainingPct: 90, ResetAt: weeklyResetAt.Add(4 * time.Hour)},
+			Weekly:     QuotaWindow{UsedPct: 88, RemainingPct: 12, ResetAt: weeklyResetAt.Add(7 * 24 * time.Hour)},
+		})
+		decWk, _ := ledgerWk.EvaluateStart(StartRequest{Department: DeptFrontend, RequestedModel: "gemini-4-neon-medium"})
+		if decWk.Allowed || !decWk.ReserveFloorHit {
+			t.Errorf("weekly rollover discarded post-capture pending burn: %+v (want blocked at 12-2=10%%)", decWk)
+		}
+		wantWkUtil := (2.0 / 27.0) * 100
+		if math.Abs(decWk.DepartmentUtilPct-wantWkUtil) > 1e-6 {
+			t.Errorf("weekly rollover DepartmentUtilPct = %v, want %v", decWk.DepartmentUtilPct, wantWkUtil)
+		}
+	})
+
+	t.Run("run_between_reset_and_first_post_reset_poll_charges_department", func(t *testing.T) {
+		resetAt := now.Add(4 * time.Hour)
+		weeklyResetAt := now.Add(96 * time.Hour)
+		clock := resetAt.Add(6 * time.Minute)
+		ledger, _ := NewBudgetLedger(DefaultBudgetConfig(), WithBudgetClock(func() time.Time { return clock }))
+		_ = ledger.UpdateQuota(QuotaSnapshot{
+			CapturedAt: now,
+			FiveHour:   QuotaWindow{UsedPct: 10, RemainingPct: 90, ResetAt: resetAt},
+			Weekly:     QuotaWindow{UsedPct: 10, RemainingPct: 90, ResetAt: weeklyResetAt},
+		})
+		// First post-reset poll arrives 5m after reset.
+		_ = ledger.UpdateQuota(QuotaSnapshot{
+			CapturedAt: resetAt.Add(5 * time.Minute),
+			FiveHour:   QuotaWindow{UsedPct: 30, RemainingPct: 70, ResetAt: resetAt.Add(5 * time.Hour)},
+			Weekly:     QuotaWindow{UsedPct: 10, RemainingPct: 90, ResetAt: weeklyResetAt},
+		})
+		// Delayed run from 1m after reset (before the poll) must charge Backend's new 5h slice
+		// without adding to global pending burn.
+		_, _ = ledger.RecordRun(RunRecord{
+			Timestamp: resetAt.Add(time.Minute), RunID: "gap-delayed-5h", Department: DeptBackend,
+			Model: "gemini-4-neon-medium", Usage: Usage{InputTokens: 100}, FiveHourQuotaPct: 30,
+		})
+		// Genuinely prior-window run (1m before reset) must not charge Frontend.
+		_, _ = ledger.RecordRun(RunRecord{
+			Timestamp: resetAt.Add(-time.Minute), RunID: "prior-5h", Department: DeptFrontend,
+			Model: "gemini-4-neon-medium", Usage: Usage{InputTokens: 100}, FiveHourQuotaPct: 25,
+		})
+		decBE, _ := ledger.EvaluateStart(StartRequest{Department: DeptBackend, RequestedModel: "gemini-4-neon-medium"})
+		if decBE.Allowed || decBE.Brake != BrakeDrain || decBE.ReserveFloorHit {
+			t.Errorf("gap 5h run decision = %+v, want drain without ReserveFloorHit", decBE)
+		}
+		decFE, _ := ledger.EvaluateStart(StartRequest{Department: DeptFrontend, RequestedModel: "gemini-4-neon-medium"})
+		if !decFE.Allowed || decFE.DepartmentUtilPct != 0 {
+			t.Errorf("prior 5h run charged Frontend: %+v", decFE)
+		}
+
+		// Same boundary behavior for weekly rollover.
+		clock = weeklyResetAt.Add(6 * time.Minute)
+		_ = ledger.UpdateQuota(QuotaSnapshot{
+			CapturedAt: weeklyResetAt.Add(5 * time.Minute),
+			FiveHour:   QuotaWindow{UsedPct: 30, RemainingPct: 70, ResetAt: resetAt.Add(5 * time.Hour)},
+			Weekly:     QuotaWindow{UsedPct: 30, RemainingPct: 70, ResetAt: weeklyResetAt.Add(7 * 24 * time.Hour)},
+		})
+		_, _ = ledger.RecordRun(RunRecord{
+			Timestamp: weeklyResetAt.Add(time.Minute), RunID: "gap-delayed-wk", Department: DeptFrontend,
+			Model: "gemini-4-neon-medium", Usage: Usage{InputTokens: 100}, WeeklyQuotaPct: 25,
+		})
+		_, _ = ledger.RecordRun(RunRecord{
+			Timestamp: weeklyResetAt.Add(-time.Minute), RunID: "prior-wk", Department: DeptBoss,
+			Model: "gemini-4-neon-medium", Usage: Usage{InputTokens: 100}, WeeklyQuotaPct: 10,
+		})
+		decFEWk, _ := ledger.EvaluateStart(StartRequest{Department: DeptFrontend, RequestedModel: "gemini-4-neon-medium"})
+		if decFEWk.Allowed || decFEWk.Brake != BrakeDrain || decFEWk.ReserveFloorHit {
+			t.Errorf("gap weekly run decision = %+v, want drain without ReserveFloorHit (25/27=92.6%%)", decFEWk)
+		}
+		decBoss, _ := ledger.EvaluateStart(StartRequest{Department: DeptBoss, RequestedModel: "gemini-4-neon-medium"})
+		if !decBoss.Allowed || decBoss.DepartmentUtilPct != 0 {
+			t.Errorf("prior weekly run charged Boss: %+v", decBoss)
+		}
+	})
+
+	t.Run("early_rollover_anchors_window_start_at_captured_at", func(t *testing.T) {
+		resetAt := now.Add(4 * time.Hour)
+		earlyCap := resetAt.Add(-10 * time.Minute)
+		ledger, _ := NewBudgetLedger(DefaultBudgetConfig(), WithBudgetClock(func() time.Time { return earlyCap.Add(time.Minute) }))
+		_ = ledger.UpdateQuota(QuotaSnapshot{
+			CapturedAt: now,
+			FiveHour:   QuotaWindow{UsedPct: 50, RemainingPct: 50, ResetAt: resetAt},
+			Weekly:     QuotaWindow{UsedPct: 10, RemainingPct: 90, ResetAt: now.Add(96 * time.Hour)},
+		})
+		// ResetAt jumps forward by >= 5m before prev.ResetAt passes.
+		_ = ledger.UpdateQuota(QuotaSnapshot{
+			CapturedAt: earlyCap,
+			FiveHour:   QuotaWindow{UsedPct: 0, RemainingPct: 100, ResetAt: earlyCap.Add(5 * time.Hour)},
+			Weekly:     QuotaWindow{UsedPct: 10, RemainingPct: 90, ResetAt: now.Add(96 * time.Hour)},
+		})
+		_, _ = ledger.RecordRun(RunRecord{
+			Timestamp: earlyCap.Add(-time.Minute), RunID: "early-prior", Department: DeptFrontend,
+			Model: "gemini-4-neon-medium", Usage: Usage{InputTokens: 100}, FiveHourQuotaPct: 10,
+		})
+		_, _ = ledger.RecordRun(RunRecord{
+			Timestamp: earlyCap.Add(time.Minute), RunID: "early-current", Department: DeptBackend,
+			Model: "gemini-4-neon-medium", Usage: Usage{InputTokens: 100}, FiveHourQuotaPct: 10,
+		})
+		decFE, _ := ledger.EvaluateStart(StartRequest{Department: DeptFrontend, RequestedModel: "gemini-4-neon-medium"})
+		if decFE.DepartmentUtilPct != 0 {
+			t.Errorf("pre-early-rollover run charged Frontend: %+v", decFE)
+		}
+		decBE, _ := ledger.EvaluateStart(StartRequest{Department: DeptBackend, RequestedModel: "gemini-4-neon-medium"})
+		wantBE := (10.0 / 31.5) * 100
+		if math.Abs(decBE.DepartmentUtilPct-wantBE) > 1e-6 {
+			t.Errorf("post-early-rollover run DepartmentUtilPct = %v, want %v", decBE.DepartmentUtilPct, wantBE)
 		}
 	})
 }

@@ -397,9 +397,13 @@ func NewBudgetLedger(cfg BudgetConfig, opts ...BudgetLedgerOption) (*BudgetLedge
 // and cross-department borrows when windowRolledOver detects a new window.
 // Snapshots whose CapturedAt precedes the latest accepted snapshot return
 // ErrStaleSnapshot without mutating ledger state. Pending burn entries whose
-// timestamps precede the incoming snapshot's CapturedAt are retired so both
-// double-counting and phantom overestimates clear on a covering snapshot, while
-// runs after CapturedAt remain pending.
+// timestamps precede the incoming snapshot's CapturedAt are retired across
+// first-snapshot, in-window, and rollover updates so both double-counting and
+// phantom overestimates clear on a covering snapshot, while runs at or after
+// CapturedAt remain pending. On rollover, the new window starts at the prior
+// ResetAt (clamped to CapturedAt on early rollovers and never moving before the
+// current window start), and recorded runs at or after that start remain
+// charged to their department slice.
 func (l *BudgetLedger) UpdateQuota(snap QuotaSnapshot) error {
 	if err := snap.Validate(); err != nil {
 		return err
@@ -416,19 +420,21 @@ func (l *BudgetLedger) UpdateQuota(snap QuotaSnapshot) error {
 				snap.CapturedAt.Format(time.RFC3339Nano), l.quota.CapturedAt.Format(time.RFC3339Nano))
 		}
 		if windowRolledOver(l.quota.FiveHour, snap.FiveHour, snap.CapturedAt) {
-			l.resetWindowLocked(QuotaWindowFiveHour, snap.CapturedAt)
+			start := rolloverWindowStart(l.quota.FiveHour.ResetAt, snap.CapturedAt, l.fiveHourWindowStart)
+			l.rolloverWindowLocked(QuotaWindowFiveHour, start, snap.CapturedAt)
 		} else {
 			l.pending5h = prunePendingBefore(l.pending5h, snap.CapturedAt)
 		}
 		if windowRolledOver(l.quota.Weekly, snap.Weekly, snap.CapturedAt) {
-			l.resetWindowLocked(QuotaWindowWeekly, snap.CapturedAt)
+			start := rolloverWindowStart(l.quota.Weekly.ResetAt, snap.CapturedAt, l.weeklyWindowStart)
+			l.rolloverWindowLocked(QuotaWindowWeekly, start, snap.CapturedAt)
 		} else {
 			l.pendingWeekly = prunePendingBefore(l.pendingWeekly, snap.CapturedAt)
 		}
 	} else {
-		// First snapshot establishes the baseline; discard pre-snapshot pending burn.
-		l.pending5h = nil
-		l.pendingWeekly = nil
+		// First snapshot establishes the baseline; keep runs at or after CapturedAt pending.
+		l.pending5h = prunePendingBefore(l.pending5h, snap.CapturedAt)
+		l.pendingWeekly = prunePendingBefore(l.pendingWeekly, snap.CapturedAt)
 	}
 	l.quota = snap
 	l.hasQuota = true
@@ -441,6 +447,40 @@ func (l *BudgetLedger) ResetWindow(window QuotaWindowKind) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	l.resetWindowLocked(window, l.now())
+}
+
+func rolloverWindowStart(prevResetAt, capturedAt, currentStart time.Time) time.Time {
+	start := prevResetAt
+	if start.IsZero() || capturedAt.Before(start) {
+		start = capturedAt
+	}
+	if !currentStart.IsZero() && start.Before(currentStart) {
+		start = currentStart
+	}
+	return start
+}
+
+func (l *BudgetLedger) rolloverWindowLocked(window QuotaWindowKind, windowStart, capturedAt time.Time) {
+	switch window {
+	case QuotaWindowFiveHour:
+		kept := prunePendingBefore(l.pending5h, capturedAt)
+		l.resetWindowLocked(window, windowStart)
+		l.pending5h = kept
+		for _, r := range l.runs {
+			if r.Department != "" && r.FiveHourQuotaPct > 0 && !r.Timestamp.Before(windowStart) {
+				l.fiveHourUsed[r.Department] += r.FiveHourQuotaPct
+			}
+		}
+	case QuotaWindowWeekly:
+		kept := prunePendingBefore(l.pendingWeekly, capturedAt)
+		l.resetWindowLocked(window, windowStart)
+		l.pendingWeekly = kept
+		for _, r := range l.runs {
+			if r.Department != "" && r.WeeklyQuotaPct > 0 && !r.Timestamp.Before(windowStart) {
+				l.weeklyUsed[r.Department] += r.WeeklyQuotaPct
+			}
+		}
+	}
 }
 
 func (l *BudgetLedger) resetWindowLocked(window QuotaWindowKind, at time.Time) {
