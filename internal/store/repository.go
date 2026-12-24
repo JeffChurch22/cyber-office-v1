@@ -1,0 +1,1412 @@
+package store
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"strings"
+	"time"
+)
+
+// --- Seats ---
+
+// UpsertSeat inserts or updates a seat and logs a seat.upserted event in the same transaction.
+func (s *Store) UpsertSeat(ctx context.Context, seat Seat, actor string) (Event, error) {
+	if strings.TrimSpace(seat.ID) == "" || strings.TrimSpace(seat.Role) == "" {
+		return Event{}, fmt.Errorf("%w: seat id and role are required", ErrInvalidInput)
+	}
+	if strings.TrimSpace(actor) == "" {
+		return Event{}, fmt.Errorf("%w: actor is required", ErrInvalidInput)
+	}
+	if seat.Kind == "" {
+		seat.Kind = "permanent"
+	}
+	if seat.Status == "" {
+		seat.Status = "idle"
+	}
+
+	now := s.now().UTC()
+	nowStr := formatTime(now)
+	seat.UpdatedAt = now
+	if seat.CreatedAt.IsZero() {
+		seat.CreatedAt = now
+	}
+
+	var ev Event
+	err := s.withTx(ctx, func(tx *sql.Tx) error {
+		_, err := tx.ExecContext(ctx, `
+			INSERT INTO seats (
+				id, role, department, kind, model, status,
+				desk_path, conversation_id, active_ticket_id, created_at, updated_at
+			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+			ON CONFLICT(id) DO UPDATE SET
+				role             = excluded.role,
+				department       = excluded.department,
+				kind             = excluded.kind,
+				model            = excluded.model,
+				status           = excluded.status,
+				desk_path        = excluded.desk_path,
+				conversation_id  = excluded.conversation_id,
+				active_ticket_id = excluded.active_ticket_id,
+				updated_at       = excluded.updated_at
+		`,
+			seat.ID, seat.Role, seat.Department, seat.Kind, seat.Model, seat.Status,
+			seat.DeskPath, seat.ConversationID, seat.ActiveTicketID, formatTime(seat.CreatedAt), nowStr,
+		)
+		if err != nil {
+			return fmt.Errorf("store: upsert seat %q: %w", seat.ID, err)
+		}
+		ev, err = s.appendEventTx(ctx, tx, "seat.upserted", "seat", seat.ID, actor, seat)
+		return err
+	})
+	return ev, err
+}
+
+// GetSeat returns one seat by ID or ErrNotFound.
+func (s *Store) GetSeat(ctx context.Context, id string) (Seat, error) {
+	row := s.readDB.QueryRowContext(ctx, `
+		SELECT id, role, department, kind, model, status,
+		       desk_path, conversation_id, active_ticket_id, created_at, updated_at
+		FROM seats WHERE id = ?
+	`, id)
+	return scanSeat(row)
+}
+
+// ListSeats returns all seats ordered by ID.
+func (s *Store) ListSeats(ctx context.Context) ([]Seat, error) {
+	rows, err := s.readDB.QueryContext(ctx, `
+		SELECT id, role, department, kind, model, status,
+		       desk_path, conversation_id, active_ticket_id, created_at, updated_at
+		FROM seats ORDER BY id ASC
+	`)
+	if err != nil {
+		return nil, fmt.Errorf("store: list seats: %w", err)
+	}
+	defer rows.Close()
+
+	out := make([]Seat, 0)
+	for rows.Next() {
+		seat, err := scanSeat(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, seat)
+	}
+	return out, rows.Err()
+}
+
+// --- Tickets ---
+
+// CreateTicket inserts a new ticket and logs a ticket.created event in the same transaction.
+func (s *Store) CreateTicket(ctx context.Context, ticket Ticket, actor string) (Event, error) {
+	if strings.TrimSpace(ticket.ID) == "" || strings.TrimSpace(ticket.Title) == "" {
+		return Event{}, fmt.Errorf("%w: ticket id and title are required", ErrInvalidInput)
+	}
+	if strings.TrimSpace(actor) == "" {
+		return Event{}, fmt.Errorf("%w: actor is required", ErrInvalidInput)
+	}
+	if ticket.Status == "" {
+		ticket.Status = "Backlog"
+	}
+	if ticket.Priority == "" {
+		ticket.Priority = "P1"
+	}
+	if ticket.FastLaneClass == "" {
+		ticket.FastLaneClass = "Standard"
+	}
+	if ticket.BaseBranch == "" {
+		ticket.BaseBranch = "main"
+	}
+
+	now := s.now().UTC()
+	ticket.CreatedAt = now
+	ticket.UpdatedAt = now
+	nowStr := formatTime(now)
+
+	var ev Event
+	err := s.withTx(ctx, func(tx *sql.Tx) error {
+		_, err := tx.ExecContext(ctx, `
+			INSERT INTO tickets (
+				id, title, description, milestone, department, status, priority,
+				fast_lane_class, owner_seat_id, owner_role, agy_model,
+				estimate_pts, worktree_path, base_branch, created_at, updated_at
+			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		`,
+			ticket.ID, ticket.Title, ticket.Description, ticket.Milestone, ticket.Department,
+			ticket.Status, ticket.Priority, ticket.FastLaneClass, nullableString(ticket.OwnerSeatID),
+			ticket.OwnerRole, ticket.AgyModel, ticket.EstimatePts, ticket.WorktreePath,
+			ticket.BaseBranch, nowStr, nowStr,
+		)
+		if err != nil {
+			return fmt.Errorf("store: create ticket %q: %w", ticket.ID, err)
+		}
+		ev, err = s.appendEventTx(ctx, tx, "ticket.created", "ticket", ticket.ID, actor, ticket)
+		return err
+	})
+	return ev, err
+}
+
+// UpdateTicketStatus updates a ticket's status and logs a ticket.status_changed event in the same transaction.
+func (s *Store) UpdateTicketStatus(ctx context.Context, ticketID, status, actor string) (Event, error) {
+	if strings.TrimSpace(ticketID) == "" || strings.TrimSpace(status) == "" {
+		return Event{}, fmt.Errorf("%w: ticket_id and status are required", ErrInvalidInput)
+	}
+	if strings.TrimSpace(actor) == "" {
+		return Event{}, fmt.Errorf("%w: actor is required", ErrInvalidInput)
+	}
+
+	now := s.now().UTC()
+	nowStr := formatTime(now)
+
+	var ev Event
+	err := s.withTx(ctx, func(tx *sql.Tx) error {
+		var prevStatus string
+		err := tx.QueryRowContext(ctx, `SELECT status FROM tickets WHERE id = ?`, ticketID).Scan(&prevStatus)
+		if errors.Is(err, sql.ErrNoRows) {
+			return ErrNotFound
+		}
+		if err != nil {
+			return fmt.Errorf("store: read ticket %q: %w", ticketID, err)
+		}
+
+		if _, err := tx.ExecContext(
+			ctx,
+			`UPDATE tickets SET status = ?, updated_at = ? WHERE id = ?`,
+			status, nowStr, ticketID,
+		); err != nil {
+			return fmt.Errorf("store: update ticket status %q: %w", ticketID, err)
+		}
+
+		ev, err = s.appendEventTx(ctx, tx, "ticket.status_changed", "ticket", ticketID, actor, map[string]string{
+			"ticket_id":   ticketID,
+			"from_status": prevStatus,
+			"to_status":   status,
+		})
+		return err
+	})
+	return ev, err
+}
+
+// UpdateTicket updates all mutable fields on an existing ticket and logs a ticket.updated event in the same transaction.
+func (s *Store) UpdateTicket(ctx context.Context, ticket Ticket, actor string) (Event, error) {
+	if strings.TrimSpace(ticket.ID) == "" || strings.TrimSpace(ticket.Title) == "" || strings.TrimSpace(ticket.Status) == "" {
+		return Event{}, fmt.Errorf("%w: ticket id, title, and status are required", ErrInvalidInput)
+	}
+	if strings.TrimSpace(actor) == "" {
+		return Event{}, fmt.Errorf("%w: actor is required", ErrInvalidInput)
+	}
+
+	now := s.now().UTC()
+	ticket.UpdatedAt = now
+	nowStr := formatTime(now)
+
+	var ev Event
+	err := s.withTx(ctx, func(tx *sql.Tx) error {
+		res, err := tx.ExecContext(ctx, `
+			UPDATE tickets SET
+				title = ?, description = ?, milestone = ?, department = ?,
+				status = ?, priority = ?, fast_lane_class = ?, owner_seat_id = ?,
+				owner_role = ?, agy_model = ?, estimate_pts = ?,
+				worktree_path = ?, base_branch = ?, updated_at = ?
+			WHERE id = ?
+		`,
+			ticket.Title, ticket.Description, ticket.Milestone, ticket.Department,
+			ticket.Status, ticket.Priority, ticket.FastLaneClass, nullableString(ticket.OwnerSeatID),
+			ticket.OwnerRole, ticket.AgyModel, ticket.EstimatePts,
+			ticket.WorktreePath, ticket.BaseBranch, nowStr, ticket.ID,
+		)
+		if err != nil {
+			return fmt.Errorf("store: update ticket %q: %w", ticket.ID, err)
+		}
+		rows, err := res.RowsAffected()
+		if err != nil {
+			return err
+		}
+		if rows == 0 {
+			return ErrNotFound
+		}
+		ev, err = s.appendEventTx(ctx, tx, "ticket.updated", "ticket", ticket.ID, actor, ticket)
+		return err
+	})
+	return ev, err
+}
+
+// GetTicket returns one ticket by ID or ErrNotFound.
+func (s *Store) GetTicket(ctx context.Context, id string) (Ticket, error) {
+	row := s.readDB.QueryRowContext(ctx, `
+		SELECT id, title, description, milestone, department, status, priority,
+		       fast_lane_class, owner_seat_id, owner_role, agy_model,
+		       estimate_pts, worktree_path, base_branch, created_at, updated_at
+		FROM tickets WHERE id = ?
+	`, id)
+	return scanTicket(row)
+}
+
+// ListTickets returns all tickets ordered by ID.
+func (s *Store) ListTickets(ctx context.Context) ([]Ticket, error) {
+	rows, err := s.readDB.QueryContext(ctx, `
+		SELECT id, title, description, milestone, department, status, priority,
+		       fast_lane_class, owner_seat_id, owner_role, agy_model,
+		       estimate_pts, worktree_path, base_branch, created_at, updated_at
+		FROM tickets ORDER BY id ASC
+	`)
+	if err != nil {
+		return nil, fmt.Errorf("store: list tickets: %w", err)
+	}
+	defer rows.Close()
+
+	out := make([]Ticket, 0)
+	for rows.Next() {
+		tkt, err := scanTicket(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, tkt)
+	}
+	return out, rows.Err()
+}
+
+// --- Board Cards ---
+
+// UpsertBoardCard inserts or updates a board card and logs a board_card.upserted event in the same transaction.
+func (s *Store) UpsertBoardCard(ctx context.Context, card BoardCard, actor string) (Event, error) {
+	if strings.TrimSpace(card.ID) == "" || strings.TrimSpace(card.TicketID) == "" {
+		return Event{}, fmt.Errorf("%w: board card id and ticket_id are required", ErrInvalidInput)
+	}
+	if strings.TrimSpace(actor) == "" {
+		return Event{}, fmt.Errorf("%w: actor is required", ErrInvalidInput)
+	}
+	if card.ColumnName == "" {
+		card.ColumnName = "Backlog"
+	}
+	if card.AlertState == "" {
+		card.AlertState = "normal"
+	}
+
+	now := s.now().UTC()
+	if card.EnteredColumnAt.IsZero() {
+		card.EnteredColumnAt = now
+	}
+	card.UpdatedAt = now
+
+	var ev Event
+	err := s.withTx(ctx, func(tx *sql.Tx) error {
+		_, err := tx.ExecContext(ctx, `
+			INSERT INTO board_cards (
+				id, ticket_id, column_name, department, owner_badge,
+				risk_tag, alert_state, position, entered_column_at, updated_at
+			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+			ON CONFLICT(ticket_id) DO UPDATE SET
+				column_name       = excluded.column_name,
+				department        = excluded.department,
+				owner_badge       = excluded.owner_badge,
+				risk_tag          = excluded.risk_tag,
+				alert_state       = excluded.alert_state,
+				position          = excluded.position,
+				entered_column_at = CASE
+					WHEN board_cards.column_name != excluded.column_name THEN excluded.entered_column_at
+					ELSE board_cards.entered_column_at
+				END,
+				updated_at        = excluded.updated_at
+		`,
+			card.ID, card.TicketID, card.ColumnName, card.Department, card.OwnerBadge,
+			card.RiskTag, card.AlertState, card.Position, formatTime(card.EnteredColumnAt), formatTime(now),
+		)
+		if err != nil {
+			return fmt.Errorf("store: upsert board card %q: %w", card.TicketID, err)
+		}
+		ev, err = s.appendEventTx(ctx, tx, "board_card.upserted", "board_card", card.TicketID, actor, card)
+		return err
+	})
+	return ev, err
+}
+
+// GetBoardCard returns the board card for a ticket or ErrNotFound.
+func (s *Store) GetBoardCard(ctx context.Context, ticketID string) (BoardCard, error) {
+	row := s.readDB.QueryRowContext(ctx, `
+		SELECT id, ticket_id, column_name, department, owner_badge,
+		       risk_tag, alert_state, position, entered_column_at, updated_at
+		FROM board_cards WHERE ticket_id = ?
+	`, ticketID)
+	return scanBoardCard(row)
+}
+
+// ListBoardCards returns all board cards ordered by department, column, and position.
+func (s *Store) ListBoardCards(ctx context.Context) ([]BoardCard, error) {
+	rows, err := s.readDB.QueryContext(ctx, `
+		SELECT id, ticket_id, column_name, department, owner_badge,
+		       risk_tag, alert_state, position, entered_column_at, updated_at
+		FROM board_cards ORDER BY department ASC, column_name ASC, position ASC, ticket_id ASC
+	`)
+	if err != nil {
+		return nil, fmt.Errorf("store: list board cards: %w", err)
+	}
+	defer rows.Close()
+
+	out := make([]BoardCard, 0)
+	for rows.Next() {
+		c, err := scanBoardCard(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, c)
+	}
+	return out, rows.Err()
+}
+
+// --- Knocks & Knock Ledgers ---
+
+// CreateKnock inserts a knock row and logs a knock.created event in the same transaction.
+func (s *Store) CreateKnock(ctx context.Context, knock Knock, actor string) (Event, error) {
+	if strings.TrimSpace(knock.ID) == "" || strings.TrimSpace(knock.SeatID) == "" ||
+		strings.TrimSpace(knock.Category) == "" || strings.TrimSpace(knock.Summary) == "" {
+		return Event{}, fmt.Errorf("%w: knock id, seat_id, category, and summary are required", ErrInvalidInput)
+	}
+	if strings.TrimSpace(actor) == "" {
+		return Event{}, fmt.Errorf("%w: actor is required", ErrInvalidInput)
+	}
+	if knock.Status == "" {
+		knock.Status = "pending"
+	}
+
+	now := s.now().UTC()
+	knock.CreatedAt = now
+
+	var ev Event
+	err := s.withTx(ctx, func(tx *sql.Tx) error {
+		_, err := tx.ExecContext(ctx, `
+			INSERT INTO knocks (
+				id, seat_id, category, status, summary, ticket_id,
+				cost, resolution_note, resolved_by, created_at, resolved_at
+			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		`,
+			knock.ID, knock.SeatID, knock.Category, knock.Status, knock.Summary,
+			nullableString(knock.TicketID), knock.Cost, knock.ResolutionNote,
+			knock.ResolvedBy, formatTime(now), nullableTime(knock.ResolvedAt),
+		)
+		if err != nil {
+			return fmt.Errorf("store: create knock %q: %w", knock.ID, err)
+		}
+		ev, err = s.appendEventTx(ctx, tx, "knock.created", "knock", knock.ID, actor, knock)
+		return err
+	})
+	return ev, err
+}
+
+// ResolveKnock updates a knock's status and logs a knock.resolved event in the same transaction.
+func (s *Store) ResolveKnock(ctx context.Context, knockID, status, resolutionNote, actor string) (Event, error) {
+	if strings.TrimSpace(knockID) == "" || strings.TrimSpace(status) == "" {
+		return Event{}, fmt.Errorf("%w: knock_id and status are required", ErrInvalidInput)
+	}
+	if strings.TrimSpace(actor) == "" {
+		return Event{}, fmt.Errorf("%w: actor is required", ErrInvalidInput)
+	}
+
+	now := s.now().UTC()
+	nowStr := formatTime(now)
+
+	var ev Event
+	err := s.withTx(ctx, func(tx *sql.Tx) error {
+		res, err := tx.ExecContext(ctx, `
+			UPDATE knocks
+			SET status = ?, resolution_note = ?, resolved_by = ?, resolved_at = ?
+			WHERE id = ?
+		`, status, resolutionNote, actor, nowStr, knockID)
+		if err != nil {
+			return fmt.Errorf("store: resolve knock %q: %w", knockID, err)
+		}
+		rows, err := res.RowsAffected()
+		if err != nil {
+			return err
+		}
+		if rows == 0 {
+			return ErrNotFound
+		}
+		ev, err = s.appendEventTx(ctx, tx, "knock.resolved", "knock", knockID, actor, map[string]string{
+			"knock_id":        knockID,
+			"status":          status,
+			"resolution_note": resolutionNote,
+			"resolved_by":     actor,
+		})
+		return err
+	})
+	return ev, err
+}
+
+// GetKnock returns one knock by ID or ErrNotFound.
+func (s *Store) GetKnock(ctx context.Context, id string) (Knock, error) {
+	row := s.readDB.QueryRowContext(ctx, `
+		SELECT id, seat_id, category, status, summary, ticket_id,
+		       cost, resolution_note, resolved_by, created_at, resolved_at
+		FROM knocks WHERE id = ?
+	`, id)
+	return scanKnock(row)
+}
+
+// ListKnocks returns knocks ordered by creation time, optionally filtered by status.
+func (s *Store) ListKnocks(ctx context.Context, statusFilter string) ([]Knock, error) {
+	var (
+		rows *sql.Rows
+		err  error
+	)
+	if strings.TrimSpace(statusFilter) == "" {
+		rows, err = s.readDB.QueryContext(ctx, `
+			SELECT id, seat_id, category, status, summary, ticket_id,
+			       cost, resolution_note, resolved_by, created_at, resolved_at
+			FROM knocks ORDER BY created_at ASC, id ASC
+		`)
+	} else {
+		rows, err = s.readDB.QueryContext(ctx, `
+			SELECT id, seat_id, category, status, summary, ticket_id,
+			       cost, resolution_note, resolved_by, created_at, resolved_at
+			FROM knocks WHERE status = ? ORDER BY created_at ASC, id ASC
+		`, statusFilter)
+	}
+	if err != nil {
+		return nil, fmt.Errorf("store: list knocks: %w", err)
+	}
+	defer rows.Close()
+
+	out := make([]Knock, 0)
+	for rows.Next() {
+		k, err := scanKnock(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, k)
+	}
+	return out, rows.Err()
+}
+
+// UpsertKnockLedger updates a seat's knock ledger and logs a knock_ledger.updated event in the same transaction.
+func (s *Store) UpsertKnockLedger(ctx context.Context, ledger KnockLedger, actor string) (Event, error) {
+	if strings.TrimSpace(ledger.SeatID) == "" {
+		return Event{}, fmt.Errorf("%w: seat_id is required", ErrInvalidInput)
+	}
+	if strings.TrimSpace(actor) == "" {
+		return Event{}, fmt.Errorf("%w: actor is required", ErrInvalidInput)
+	}
+
+	now := s.now().UTC()
+	if ledger.LastRefillAt.IsZero() {
+		ledger.LastRefillAt = now
+	}
+	ledger.UpdatedAt = now
+
+	var ev Event
+	err := s.withTx(ctx, func(tx *sql.Tx) error {
+		_, err := tx.ExecContext(ctx, `
+			INSERT INTO knock_ledgers (
+				seat_id, balance, debt, bounced_attempts,
+				last_refill_at, last_bounce_at, updated_at
+			) VALUES (?, ?, ?, ?, ?, ?, ?)
+			ON CONFLICT(seat_id) DO UPDATE SET
+				balance          = excluded.balance,
+				debt             = excluded.debt,
+				bounced_attempts = excluded.bounced_attempts,
+				last_refill_at   = excluded.last_refill_at,
+				last_bounce_at   = excluded.last_bounce_at,
+				updated_at       = excluded.updated_at
+		`,
+			ledger.SeatID, ledger.Balance, ledger.Debt, ledger.BouncedAttempts,
+			formatTime(ledger.LastRefillAt), nullableTime(ledger.LastBounceAt), formatTime(now),
+		)
+		if err != nil {
+			return fmt.Errorf("store: upsert knock ledger %q: %w", ledger.SeatID, err)
+		}
+		ev, err = s.appendEventTx(ctx, tx, "knock_ledger.updated", "knock_ledger", ledger.SeatID, actor, ledger)
+		return err
+	})
+	return ev, err
+}
+
+// GetKnockLedger returns a seat's knock ledger or ErrNotFound.
+func (s *Store) GetKnockLedger(ctx context.Context, seatID string) (KnockLedger, error) {
+	var (
+		l             KnockLedger
+		lastRefillStr string
+		lastBounceStr sql.NullString
+		updatedAtStr  string
+	)
+	err := s.readDB.QueryRowContext(ctx, `
+		SELECT seat_id, balance, debt, bounced_attempts, last_refill_at, last_bounce_at, updated_at
+		FROM knock_ledgers WHERE seat_id = ?
+	`, seatID).Scan(
+		&l.SeatID, &l.Balance, &l.Debt, &l.BouncedAttempts,
+		&lastRefillStr, &lastBounceStr, &updatedAtStr,
+	)
+	if errors.Is(err, sql.ErrNoRows) {
+		return KnockLedger{}, ErrNotFound
+	}
+	if err != nil {
+		return KnockLedger{}, fmt.Errorf("store: get knock ledger %q: %w", seatID, err)
+	}
+	if l.LastRefillAt, err = parseTime(lastRefillStr); err != nil {
+		return KnockLedger{}, err
+	}
+	if l.LastBounceAt, err = parseOptionalTime(lastBounceStr); err != nil {
+		return KnockLedger{}, err
+	}
+	if l.UpdatedAt, err = parseTime(updatedAtStr); err != nil {
+		return KnockLedger{}, err
+	}
+	return l, nil
+}
+
+// --- Handoffs ---
+
+// CreateHandoff inserts a handoff tray submission and logs a handoff.submitted event in the same transaction.
+func (s *Store) CreateHandoff(ctx context.Context, handoff Handoff, actor string) (Event, error) {
+	if strings.TrimSpace(handoff.ID) == "" || strings.TrimSpace(handoff.TicketID) == "" ||
+		strings.TrimSpace(handoff.SeatID) == "" || strings.TrimSpace(handoff.BaseGitSHA) == "" ||
+		strings.TrimSpace(handoff.HeadSHA) == "" {
+		return Event{}, fmt.Errorf("%w: handoff id, ticket_id, seat_id, base_git_sha, and head_sha are required", ErrInvalidInput)
+	}
+	if strings.TrimSpace(actor) == "" {
+		return Event{}, fmt.Errorf("%w: actor is required", ErrInvalidInput)
+	}
+	if handoff.Status == "" {
+		handoff.Status = "submitted"
+	}
+
+	now := s.now().UTC()
+	handoff.CreatedAt = now
+	handoff.UpdatedAt = now
+	nowStr := formatTime(now)
+
+	var ev Event
+	err := s.withTx(ctx, func(tx *sql.Tx) error {
+		_, err := tx.ExecContext(ctx, `
+			INSERT INTO handoffs (
+				id, ticket_id, seat_id, base_git_sha, head_sha, spec_version,
+				qa_check_cmd, staged_artifact_or_url, diff_stat, handoff_path,
+				status, created_at, updated_at
+			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		`,
+			handoff.ID, handoff.TicketID, handoff.SeatID, handoff.BaseGitSHA, handoff.HeadSHA,
+			handoff.SpecVersion, handoff.QACheckCmd, handoff.StagedArtifactOrURL,
+			handoff.DiffStat, handoff.HandoffPath, handoff.Status, nowStr, nowStr,
+		)
+		if err != nil {
+			return fmt.Errorf("store: create handoff %q: %w", handoff.ID, err)
+		}
+		ev, err = s.appendEventTx(ctx, tx, "handoff.submitted", "handoff", handoff.ID, actor, handoff)
+		return err
+	})
+	return ev, err
+}
+
+// UpdateHandoffStatus updates a handoff's status and logs a handoff.status_changed event in the same transaction.
+func (s *Store) UpdateHandoffStatus(ctx context.Context, handoffID, status, actor string) (Event, error) {
+	if strings.TrimSpace(handoffID) == "" || strings.TrimSpace(status) == "" {
+		return Event{}, fmt.Errorf("%w: handoff_id and status are required", ErrInvalidInput)
+	}
+	if strings.TrimSpace(actor) == "" {
+		return Event{}, fmt.Errorf("%w: actor is required", ErrInvalidInput)
+	}
+
+	nowStr := formatTime(s.now().UTC())
+
+	var ev Event
+	err := s.withTx(ctx, func(tx *sql.Tx) error {
+		var prevStatus string
+		err := tx.QueryRowContext(ctx, `SELECT status FROM handoffs WHERE id = ?`, handoffID).Scan(&prevStatus)
+		if errors.Is(err, sql.ErrNoRows) {
+			return ErrNotFound
+		}
+		if err != nil {
+			return fmt.Errorf("store: read handoff %q: %w", handoffID, err)
+		}
+
+		if _, err := tx.ExecContext(
+			ctx,
+			`UPDATE handoffs SET status = ?, updated_at = ? WHERE id = ?`,
+			status, nowStr, handoffID,
+		); err != nil {
+			return fmt.Errorf("store: update handoff %q: %w", handoffID, err)
+		}
+		ev, err = s.appendEventTx(ctx, tx, "handoff.status_changed", "handoff", handoffID, actor, map[string]string{
+			"handoff_id":  handoffID,
+			"from_status": prevStatus,
+			"to_status":   status,
+		})
+		return err
+	})
+	return ev, err
+}
+
+// GetHandoff returns one handoff by ID or ErrNotFound.
+func (s *Store) GetHandoff(ctx context.Context, id string) (Handoff, error) {
+	row := s.readDB.QueryRowContext(ctx, `
+		SELECT id, ticket_id, seat_id, base_git_sha, head_sha, spec_version,
+		       qa_check_cmd, staged_artifact_or_url, diff_stat, handoff_path,
+		       status, created_at, updated_at
+		FROM handoffs WHERE id = ?
+	`, id)
+	return scanHandoff(row)
+}
+
+// ListHandoffsByTicket returns all handoffs for a ticket ordered by creation time.
+func (s *Store) ListHandoffsByTicket(ctx context.Context, ticketID string) ([]Handoff, error) {
+	rows, err := s.readDB.QueryContext(ctx, `
+		SELECT id, ticket_id, seat_id, base_git_sha, head_sha, spec_version,
+		       qa_check_cmd, staged_artifact_or_url, diff_stat, handoff_path,
+		       status, created_at, updated_at
+		FROM handoffs WHERE ticket_id = ? ORDER BY created_at ASC, id ASC
+	`, ticketID)
+	if err != nil {
+		return nil, fmt.Errorf("store: list handoffs for %q: %w", ticketID, err)
+	}
+	defer rows.Close()
+
+	out := make([]Handoff, 0)
+	for rows.Next() {
+		h, err := scanHandoff(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, h)
+	}
+	return out, rows.Err()
+}
+
+// --- QA Verdicts ---
+
+// RecordQAVerdict inserts a QA verdict and logs a qa.verdict_recorded event in the same transaction.
+func (s *Store) RecordQAVerdict(ctx context.Context, verdict QAVerdict, actor string) (Event, error) {
+	if strings.TrimSpace(verdict.ID) == "" || strings.TrimSpace(verdict.HandoffID) == "" ||
+		strings.TrimSpace(verdict.TicketID) == "" || strings.TrimSpace(verdict.HeadSHA) == "" ||
+		strings.TrimSpace(verdict.Verdict) == "" || strings.TrimSpace(verdict.ReviewerSeatID) == "" {
+		return Event{}, fmt.Errorf("%w: qa verdict id, handoff_id, ticket_id, head_sha, verdict, and reviewer_seat_id are required", ErrInvalidInput)
+	}
+	if strings.TrimSpace(actor) == "" {
+		return Event{}, fmt.Errorf("%w: actor is required", ErrInvalidInput)
+	}
+
+	evidenceStr, err := normalizeJSON(verdict.EvidenceJSON, "{}")
+	if err != nil {
+		return Event{}, err
+	}
+	verdict.EvidenceJSON = json.RawMessage(evidenceStr)
+
+	now := s.now().UTC()
+	verdict.CreatedAt = now
+
+	var ev Event
+	err = s.withTx(ctx, func(tx *sql.Tx) error {
+		if err := verifyHandoffMatchTx(ctx, tx, verdict.HandoffID, verdict.TicketID, verdict.HeadSHA); err != nil {
+			return err
+		}
+		_, err := tx.ExecContext(ctx, `
+			INSERT INTO qa_verdicts (
+				id, handoff_id, ticket_id, head_sha, verdict,
+				reviewer_seat_id, summary, evidence_json, created_at
+			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+		`,
+			verdict.ID, verdict.HandoffID, verdict.TicketID, verdict.HeadSHA, verdict.Verdict,
+			verdict.ReviewerSeatID, verdict.Summary, evidenceStr, formatTime(now),
+		)
+		if err != nil {
+			return fmt.Errorf("store: record qa verdict %q: %w", verdict.ID, err)
+		}
+		ev, err = s.appendEventTx(ctx, tx, "qa.verdict_recorded", "qa_verdict", verdict.ID, actor, verdict)
+		return err
+	})
+	return ev, err
+}
+
+// ListQAVerdictsByTicket returns all QA verdicts for a ticket ordered by creation time.
+func (s *Store) ListQAVerdictsByTicket(ctx context.Context, ticketID string) ([]QAVerdict, error) {
+	rows, err := s.readDB.QueryContext(ctx, `
+		SELECT id, handoff_id, ticket_id, head_sha, verdict,
+		       reviewer_seat_id, summary, evidence_json, created_at
+		FROM qa_verdicts WHERE ticket_id = ? ORDER BY created_at ASC, id ASC
+	`, ticketID)
+	if err != nil {
+		return nil, fmt.Errorf("store: list qa verdicts for %q: %w", ticketID, err)
+	}
+	defer rows.Close()
+
+	out := make([]QAVerdict, 0)
+	for rows.Next() {
+		var (
+			v           QAVerdict
+			evidenceStr string
+			createdStr  string
+		)
+		if err := rows.Scan(
+			&v.ID, &v.HandoffID, &v.TicketID, &v.HeadSHA, &v.Verdict,
+			&v.ReviewerSeatID, &v.Summary, &evidenceStr, &createdStr,
+		); err != nil {
+			return nil, fmt.Errorf("store: scan qa verdict: %w", err)
+		}
+		v.EvidenceJSON = json.RawMessage(evidenceStr)
+		if v.CreatedAt, err = parseTime(createdStr); err != nil {
+			return nil, err
+		}
+		out = append(out, v)
+	}
+	return out, rows.Err()
+}
+
+// --- CEO Overrides ---
+
+// RecordCEOOverride inserts a CEO override (only allowed for actor == "ceo") and logs ceo.override_recorded in the same transaction.
+func (s *Store) RecordCEOOverride(ctx context.Context, override CEOOverride, actor string) (Event, error) {
+	if override.Actor != "ceo" || actor != "ceo" {
+		return Event{}, ErrCEOOnly
+	}
+	if strings.TrimSpace(override.ID) == "" || strings.TrimSpace(override.TicketID) == "" ||
+		strings.TrimSpace(override.HeadSHA) == "" || strings.TrimSpace(override.Reason) == "" {
+		return Event{}, fmt.Errorf("%w: override id, ticket_id, head_sha, and reason are required", ErrInvalidInput)
+	}
+
+	now := s.now().UTC()
+	override.CreatedAt = now
+
+	var ev Event
+	err := s.withTx(ctx, func(tx *sql.Tx) error {
+		if strings.TrimSpace(override.HandoffID) != "" {
+			if err := verifyHandoffMatchTx(ctx, tx, override.HandoffID, override.TicketID, override.HeadSHA); err != nil {
+				return err
+			}
+		}
+		_, err := tx.ExecContext(ctx, `
+			INSERT INTO ceo_overrides (
+				id, ticket_id, handoff_id, head_sha, actor, reason, created_at
+			) VALUES (?, ?, ?, ?, ?, ?, ?)
+		`,
+			override.ID, override.TicketID, nullableString(override.HandoffID),
+			override.HeadSHA, override.Actor, override.Reason, formatTime(now),
+		)
+		if err != nil {
+			return fmt.Errorf("store: record ceo override %q: %w", override.ID, err)
+		}
+		ev, err = s.appendEventTx(ctx, tx, "ceo.override_recorded", "ceo_override", override.ID, actor, override)
+		return err
+	})
+	return ev, err
+}
+
+func verifyHandoffMatchTx(ctx context.Context, tx *sql.Tx, handoffID, ticketID, headSHA string) error {
+	var hTicketID, hHeadSHA string
+	err := tx.QueryRowContext(
+		ctx,
+		`SELECT ticket_id, head_sha FROM handoffs WHERE id = ?`,
+		handoffID,
+	).Scan(&hTicketID, &hHeadSHA)
+	if errors.Is(err, sql.ErrNoRows) {
+		return ErrNotFound
+	}
+	if err != nil {
+		return fmt.Errorf("store: verify handoff %q: %w", handoffID, err)
+	}
+	if hTicketID != ticketID || hHeadSHA != headSHA {
+		return fmt.Errorf(
+			"%w: handoff %q targets ticket %q at %q, not %q at %q",
+			ErrInvalidInput, handoffID, hTicketID, hHeadSHA, ticketID, headSHA,
+		)
+	}
+	return nil
+}
+
+// ListCEOOverridesByTicket returns all CEO overrides for a ticket ordered by creation time.
+func (s *Store) ListCEOOverridesByTicket(ctx context.Context, ticketID string) ([]CEOOverride, error) {
+	rows, err := s.readDB.QueryContext(ctx, `
+		SELECT id, ticket_id, handoff_id, head_sha, actor, reason, created_at
+		FROM ceo_overrides WHERE ticket_id = ? ORDER BY created_at ASC, id ASC
+	`, ticketID)
+	if err != nil {
+		return nil, fmt.Errorf("store: list ceo overrides for %q: %w", ticketID, err)
+	}
+	defer rows.Close()
+
+	out := make([]CEOOverride, 0)
+	for rows.Next() {
+		var (
+			o          CEOOverride
+			handoffID  sql.NullString
+			createdStr string
+		)
+		if err := rows.Scan(&o.ID, &o.TicketID, &handoffID, &o.HeadSHA, &o.Actor, &o.Reason, &createdStr); err != nil {
+			return nil, fmt.Errorf("store: scan ceo override: %w", err)
+		}
+		o.HandoffID = handoffID.String
+		if o.CreatedAt, err = parseTime(createdStr); err != nil {
+			return nil, err
+		}
+		out = append(out, o)
+	}
+	return out, rows.Err()
+}
+
+// --- Audits ---
+
+// CreateAudit inserts an audit record and logs an audit.recorded event in the same transaction.
+func (s *Store) CreateAudit(ctx context.Context, audit Audit, actor string) (Event, error) {
+	if strings.TrimSpace(audit.ID) == "" || strings.TrimSpace(audit.TriggerKind) == "" ||
+		strings.TrimSpace(audit.Stage) == "" || strings.TrimSpace(audit.AuditorRole) == "" {
+		return Event{}, fmt.Errorf("%w: audit id, trigger_kind, stage, and auditor_role are required", ErrInvalidInput)
+	}
+	if strings.TrimSpace(actor) == "" {
+		return Event{}, fmt.Errorf("%w: actor is required", ErrInvalidInput)
+	}
+
+	reportStr, err := normalizeJSON(audit.ReportJSON, "{}")
+	if err != nil {
+		return Event{}, err
+	}
+	dissentStr, err := normalizeJSON(audit.DissentJSON, "[]")
+	if err != nil {
+		return Event{}, err
+	}
+	audit.ReportJSON = json.RawMessage(reportStr)
+	audit.DissentJSON = json.RawMessage(dissentStr)
+
+	now := s.now().UTC()
+	audit.CreatedAt = now
+
+	var ev Event
+	err = s.withTx(ctx, func(tx *sql.Tx) error {
+		_, err := tx.ExecContext(ctx, `
+			INSERT INTO audits (
+				id, trigger_kind, stage, target_seat_id, auditor_role, report_hash,
+				recommendation, suggested_succession_mode, report_json, dissent_json, created_at
+			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		`,
+			audit.ID, audit.TriggerKind, audit.Stage, nullableString(audit.TargetSeatID),
+			audit.AuditorRole, audit.ReportHash, audit.Recommendation,
+			audit.SuggestedSuccessionMode, reportStr, dissentStr, formatTime(now),
+		)
+		if err != nil {
+			return fmt.Errorf("store: create audit %q: %w", audit.ID, err)
+		}
+		ev, err = s.appendEventTx(ctx, tx, "audit.recorded", "audit", audit.ID, actor, audit)
+		return err
+	})
+	return ev, err
+}
+
+// GetAudit returns one audit by ID or ErrNotFound.
+func (s *Store) GetAudit(ctx context.Context, id string) (Audit, error) {
+	row := s.readDB.QueryRowContext(ctx, `
+		SELECT id, trigger_kind, stage, target_seat_id, auditor_role, report_hash,
+		       recommendation, suggested_succession_mode, report_json, dissent_json, created_at
+		FROM audits WHERE id = ?
+	`, id)
+	return scanAudit(row)
+}
+
+// ListAudits returns audits ordered by creation time, optionally filtered by target seat.
+func (s *Store) ListAudits(ctx context.Context, targetSeatID string) ([]Audit, error) {
+	var (
+		rows *sql.Rows
+		err  error
+	)
+	if strings.TrimSpace(targetSeatID) == "" {
+		rows, err = s.readDB.QueryContext(ctx, `
+			SELECT id, trigger_kind, stage, target_seat_id, auditor_role, report_hash,
+			       recommendation, suggested_succession_mode, report_json, dissent_json, created_at
+			FROM audits ORDER BY created_at ASC, id ASC
+		`)
+	} else {
+		rows, err = s.readDB.QueryContext(ctx, `
+			SELECT id, trigger_kind, stage, target_seat_id, auditor_role, report_hash,
+			       recommendation, suggested_succession_mode, report_json, dissent_json, created_at
+			FROM audits WHERE target_seat_id = ? ORDER BY created_at ASC, id ASC
+		`, targetSeatID)
+	}
+	if err != nil {
+		return nil, fmt.Errorf("store: list audits: %w", err)
+	}
+	defer rows.Close()
+
+	out := make([]Audit, 0)
+	for rows.Next() {
+		a, err := scanAudit(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, a)
+	}
+	return out, rows.Err()
+}
+
+// --- Successions ---
+
+// RecordSuccession inserts a CEO-approved succession record and logs succession.executed in the same transaction.
+func (s *Store) RecordSuccession(ctx context.Context, succession Succession, actor string) (Event, error) {
+	if succession.DecisionBy != "ceo" || actor != "ceo" {
+		return Event{}, ErrCEOOnly
+	}
+	if strings.TrimSpace(succession.ID) == "" || strings.TrimSpace(succession.SeatID) == "" ||
+		strings.TrimSpace(succession.Mode) == "" {
+		return Event{}, fmt.Errorf("%w: succession id, seat_id, and mode are required", ErrInvalidInput)
+	}
+
+	foldersStr, err := normalizeJSON(succession.SelectedFoldersJSON, "[]")
+	if err != nil {
+		return Event{}, err
+	}
+	succession.SelectedFoldersJSON = json.RawMessage(foldersStr)
+
+	now := s.now().UTC()
+	succession.CreatedAt = now
+
+	var ev Event
+	err = s.withTx(ctx, func(tx *sql.Tx) error {
+		_, err := tx.ExecContext(ctx, `
+			INSERT INTO successions (
+				id, seat_id, mode, decision_by, old_conversation_id, new_conversation_id,
+				archive_path, selected_folders_json, handover_note, created_at
+			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		`,
+			succession.ID, succession.SeatID, succession.Mode, succession.DecisionBy,
+			succession.OldConversationID, succession.NewConversationID, succession.ArchivePath,
+			foldersStr, succession.HandoverNote, formatTime(now),
+		)
+		if err != nil {
+			return fmt.Errorf("store: record succession %q: %w", succession.ID, err)
+		}
+		ev, err = s.appendEventTx(ctx, tx, "succession.executed", "succession", succession.ID, actor, succession)
+		return err
+	})
+	return ev, err
+}
+
+// ListSuccessionsBySeat returns all succession records for a seat ordered by creation time.
+func (s *Store) ListSuccessionsBySeat(ctx context.Context, seatID string) ([]Succession, error) {
+	rows, err := s.readDB.QueryContext(ctx, `
+		SELECT id, seat_id, mode, decision_by, old_conversation_id, new_conversation_id,
+		       archive_path, selected_folders_json, handover_note, created_at
+		FROM successions WHERE seat_id = ? ORDER BY created_at ASC, id ASC
+	`, seatID)
+	if err != nil {
+		return nil, fmt.Errorf("store: list successions for %q: %w", seatID, err)
+	}
+	defer rows.Close()
+
+	out := make([]Succession, 0)
+	for rows.Next() {
+		var (
+			sc         Succession
+			foldersStr string
+			createdStr string
+		)
+		if err := rows.Scan(
+			&sc.ID, &sc.SeatID, &sc.Mode, &sc.DecisionBy, &sc.OldConversationID,
+			&sc.NewConversationID, &sc.ArchivePath, &foldersStr, &sc.HandoverNote, &createdStr,
+		); err != nil {
+			return nil, fmt.Errorf("store: scan succession: %w", err)
+		}
+		sc.SelectedFoldersJSON = json.RawMessage(foldersStr)
+		if sc.CreatedAt, err = parseTime(createdStr); err != nil {
+			return nil, err
+		}
+		out = append(out, sc)
+	}
+	return out, rows.Err()
+}
+
+// --- CEO State ---
+
+// GetCEOState returns the singleton CEO state row (door_open and last_presence_at).
+func (s *Store) GetCEOState(ctx context.Context) (CEOState, error) {
+	var (
+		doorInt         int
+		lastPresenceStr string
+		updatedAtStr    string
+	)
+	err := s.readDB.QueryRowContext(ctx, `
+		SELECT door_open, last_presence_at, updated_at FROM ceo_state WHERE id = 1
+	`).Scan(&doorInt, &lastPresenceStr, &updatedAtStr)
+	if errors.Is(err, sql.ErrNoRows) {
+		return CEOState{}, ErrNotFound
+	}
+	if err != nil {
+		return CEOState{}, fmt.Errorf("store: get ceo state: %w", err)
+	}
+	lastPresence, err := parseTime(lastPresenceStr)
+	if err != nil {
+		return CEOState{}, err
+	}
+	updatedAt, err := parseTime(updatedAtStr)
+	if err != nil {
+		return CEOState{}, err
+	}
+	return CEOState{
+		DoorOpen:       doorInt == 1,
+		LastPresenceAt: lastPresence,
+		UpdatedAt:      updatedAt,
+	}, nil
+}
+
+// UpdateCEOState updates both door_open and last_presence_at and logs ceo.state_updated in the same transaction.
+func (s *Store) UpdateCEOState(ctx context.Context, doorOpen bool, lastPresenceAt time.Time, actor string) (Event, error) {
+	if strings.TrimSpace(actor) == "" {
+		return Event{}, fmt.Errorf("%w: actor is required", ErrInvalidInput)
+	}
+	now := s.now().UTC()
+	if lastPresenceAt.IsZero() {
+		lastPresenceAt = now
+	}
+	doorInt := 0
+	if doorOpen {
+		doorInt = 1
+	}
+
+	state := CEOState{
+		DoorOpen:       doorOpen,
+		LastPresenceAt: lastPresenceAt.UTC(),
+		UpdatedAt:      now,
+	}
+
+	var ev Event
+	err := s.withTx(ctx, func(tx *sql.Tx) error {
+		_, err := tx.ExecContext(ctx, `
+			INSERT INTO ceo_state (id, door_open, last_presence_at, updated_at)
+			VALUES (1, ?, ?, ?)
+			ON CONFLICT(id) DO UPDATE SET
+				door_open        = excluded.door_open,
+				last_presence_at = excluded.last_presence_at,
+				updated_at       = excluded.updated_at
+		`, doorInt, formatTime(state.LastPresenceAt), formatTime(now))
+		if err != nil {
+			return fmt.Errorf("store: update ceo state: %w", err)
+		}
+		ev, err = s.appendEventTx(ctx, tx, "ceo.state_updated", "ceo_state", "1", actor, state)
+		return err
+	})
+	return ev, err
+}
+
+// SetCEODoor updates door_open while keeping last_presence_at unchanged, logging ceo.door_changed in the same transaction.
+func (s *Store) SetCEODoor(ctx context.Context, doorOpen bool, actor string) (Event, error) {
+	if strings.TrimSpace(actor) == "" {
+		return Event{}, fmt.Errorf("%w: actor is required", ErrInvalidInput)
+	}
+	now := s.now().UTC()
+	doorInt := 0
+	if doorOpen {
+		doorInt = 1
+	}
+
+	var ev Event
+	err := s.withTx(ctx, func(tx *sql.Tx) error {
+		res, err := tx.ExecContext(
+			ctx,
+			`UPDATE ceo_state SET door_open = ?, updated_at = ? WHERE id = 1`,
+			doorInt, formatTime(now),
+		)
+		if err != nil {
+			return fmt.Errorf("store: set ceo door: %w", err)
+		}
+		rows, err := res.RowsAffected()
+		if err != nil {
+			return err
+		}
+		if rows == 0 {
+			return ErrNotFound
+		}
+		ev, err = s.appendEventTx(ctx, tx, "ceo.door_changed", "ceo_state", "1", actor, map[string]bool{
+			"door_open": doorOpen,
+		})
+		return err
+	})
+	return ev, err
+}
+
+// TouchCEOPresence updates last_presence_at while keeping door_open unchanged, logging ceo.presence_updated in the same transaction.
+func (s *Store) TouchCEOPresence(ctx context.Context, at time.Time, actor string) (Event, error) {
+	if strings.TrimSpace(actor) == "" {
+		return Event{}, fmt.Errorf("%w: actor is required", ErrInvalidInput)
+	}
+	now := s.now().UTC()
+	if at.IsZero() {
+		at = now
+	}
+	at = at.UTC()
+
+	var ev Event
+	err := s.withTx(ctx, func(tx *sql.Tx) error {
+		res, err := tx.ExecContext(
+			ctx,
+			`UPDATE ceo_state SET last_presence_at = ?, updated_at = ? WHERE id = 1`,
+			formatTime(at), formatTime(now),
+		)
+		if err != nil {
+			return fmt.Errorf("store: touch ceo presence: %w", err)
+		}
+		rows, err := res.RowsAffected()
+		if err != nil {
+			return err
+		}
+		if rows == 0 {
+			return ErrNotFound
+		}
+		ev, err = s.appendEventTx(ctx, tx, "ceo.presence_updated", "ceo_state", "1", actor, map[string]string{
+			"last_presence_at": formatTime(at),
+		})
+		return err
+	})
+	return ev, err
+}
+
+// --- Event Log ---
+
+// AppendEvent appends a standalone immutable event row inside a transaction.
+func (s *Store) AppendEvent(ctx context.Context, eventType, entityType, entityID, actor string, payload any) (Event, error) {
+	var ev Event
+	err := s.withTx(ctx, func(tx *sql.Tx) error {
+		var txErr error
+		ev, txErr = s.appendEventTx(ctx, tx, eventType, entityType, entityID, actor, payload)
+		return txErr
+	})
+	return ev, err
+}
+
+// EventsSince returns events in ascending sequence order starting after a
+// sequence number or after a timestamp. Used for away-staging and WebSocket catch-up.
+func (s *Store) EventsSince(ctx context.Context, cursor EventCursor) ([]Event, error) {
+	if cursor.Seq < 0 || cursor.Limit < 0 {
+		return nil, fmt.Errorf("%w: seq and limit must be non-negative", ErrInvalidInput)
+	}
+	if cursor.Seq > 0 && !cursor.Since.IsZero() {
+		return nil, fmt.Errorf("%w: specify either Seq or Since, not both", ErrInvalidInput)
+	}
+
+	var (
+		query strings.Builder
+		args  []any
+	)
+	query.WriteString(`SELECT seq, event_type, entity_type, entity_id, actor, payload, created_at FROM events`)
+	switch {
+	case cursor.Seq > 0:
+		query.WriteString(` WHERE seq > ?`)
+		args = append(args, cursor.Seq)
+	case !cursor.Since.IsZero():
+		query.WriteString(` WHERE created_at > ?`)
+		args = append(args, formatTime(cursor.Since))
+	}
+	query.WriteString(` ORDER BY seq ASC`)
+	if cursor.Limit > 0 {
+		query.WriteString(` LIMIT ?`)
+		args = append(args, cursor.Limit)
+	}
+
+	rows, err := s.readDB.QueryContext(ctx, query.String(), args...)
+	if err != nil {
+		return nil, fmt.Errorf("store: query events: %w", err)
+	}
+	defer rows.Close()
+
+	out := make([]Event, 0)
+	for rows.Next() {
+		var (
+			ev         Event
+			payloadStr string
+			createdStr string
+		)
+		if err := rows.Scan(
+			&ev.Seq, &ev.EventType, &ev.EntityType, &ev.EntityID,
+			&ev.Actor, &payloadStr, &createdStr,
+		); err != nil {
+			return nil, fmt.Errorf("store: scan event: %w", err)
+		}
+		ev.Payload = json.RawMessage(payloadStr)
+		if ev.CreatedAt, err = parseTime(createdStr); err != nil {
+			return nil, err
+		}
+		out = append(out, ev)
+	}
+	return out, rows.Err()
+}
+
+// EventsSinceSeq returns all events with seq > afterSeq in ascending sequence order.
+func (s *Store) EventsSinceSeq(ctx context.Context, afterSeq int64) ([]Event, error) {
+	return s.EventsSince(ctx, EventCursor{Seq: afterSeq})
+}
+
+// EventsSinceTime returns all events created strictly after since in ascending sequence order.
+func (s *Store) EventsSinceTime(ctx context.Context, since time.Time) ([]Event, error) {
+	return s.EventsSince(ctx, EventCursor{Since: since})
+}
+
+// LatestEventSeq returns the latest event sequence number, or 0 if no events exist yet.
+func (s *Store) LatestEventSeq(ctx context.Context) (int64, error) {
+	var seq sql.NullInt64
+	if err := s.readDB.QueryRowContext(ctx, `SELECT MAX(seq) FROM events`).Scan(&seq); err != nil {
+		return 0, fmt.Errorf("store: latest event seq: %w", err)
+	}
+	if !seq.Valid {
+		return 0, nil
+	}
+	return seq.Int64, nil
+}
+
+// --- Row scanners ---
+
+type rowScanner interface {
+	Scan(dest ...any) error
+}
+
+func scanSeat(r rowScanner) (Seat, error) {
+	var (
+		seat       Seat
+		createdStr string
+		updatedStr string
+	)
+	err := r.Scan(
+		&seat.ID, &seat.Role, &seat.Department, &seat.Kind, &seat.Model, &seat.Status,
+		&seat.DeskPath, &seat.ConversationID, &seat.ActiveTicketID, &createdStr, &updatedStr,
+	)
+	if errors.Is(err, sql.ErrNoRows) {
+		return Seat{}, ErrNotFound
+	}
+	if err != nil {
+		return Seat{}, fmt.Errorf("store: scan seat: %w", err)
+	}
+	if seat.CreatedAt, err = parseTime(createdStr); err != nil {
+		return Seat{}, err
+	}
+	if seat.UpdatedAt, err = parseTime(updatedStr); err != nil {
+		return Seat{}, err
+	}
+	return seat, nil
+}
+
+func scanTicket(r rowScanner) (Ticket, error) {
+	var (
+		tkt        Ticket
+		ownerSeat  sql.NullString
+		createdStr string
+		updatedStr string
+	)
+	err := r.Scan(
+		&tkt.ID, &tkt.Title, &tkt.Description, &tkt.Milestone, &tkt.Department,
+		&tkt.Status, &tkt.Priority, &tkt.FastLaneClass, &ownerSeat,
+		&tkt.OwnerRole, &tkt.AgyModel, &tkt.EstimatePts, &tkt.WorktreePath,
+		&tkt.BaseBranch, &createdStr, &updatedStr,
+	)
+	if errors.Is(err, sql.ErrNoRows) {
+		return Ticket{}, ErrNotFound
+	}
+	if err != nil {
+		return Ticket{}, fmt.Errorf("store: scan ticket: %w", err)
+	}
+	tkt.OwnerSeatID = ownerSeat.String
+	if tkt.CreatedAt, err = parseTime(createdStr); err != nil {
+		return Ticket{}, err
+	}
+	if tkt.UpdatedAt, err = parseTime(updatedStr); err != nil {
+		return Ticket{}, err
+	}
+	return tkt, nil
+}
+
+func scanBoardCard(r rowScanner) (BoardCard, error) {
+	var (
+		card       BoardCard
+		enteredStr string
+		updatedStr string
+	)
+	err := r.Scan(
+		&card.ID, &card.TicketID, &card.ColumnName, &card.Department, &card.OwnerBadge,
+		&card.RiskTag, &card.AlertState, &card.Position, &enteredStr, &updatedStr,
+	)
+	if errors.Is(err, sql.ErrNoRows) {
+		return BoardCard{}, ErrNotFound
+	}
+	if err != nil {
+		return BoardCard{}, fmt.Errorf("store: scan board card: %w", err)
+	}
+	if card.EnteredColumnAt, err = parseTime(enteredStr); err != nil {
+		return BoardCard{}, err
+	}
+	if card.UpdatedAt, err = parseTime(updatedStr); err != nil {
+		return BoardCard{}, err
+	}
+	return card, nil
+}
+
+func scanKnock(r rowScanner) (Knock, error) {
+	var (
+		k           Knock
+		ticketID    sql.NullString
+		createdStr  string
+		resolvedStr sql.NullString
+	)
+	err := r.Scan(
+		&k.ID, &k.SeatID, &k.Category, &k.Status, &k.Summary, &ticketID,
+		&k.Cost, &k.ResolutionNote, &k.ResolvedBy, &createdStr, &resolvedStr,
+	)
+	if errors.Is(err, sql.ErrNoRows) {
+		return Knock{}, ErrNotFound
+	}
+	if err != nil {
+		return Knock{}, fmt.Errorf("store: scan knock: %w", err)
+	}
+	k.TicketID = ticketID.String
+	if k.CreatedAt, err = parseTime(createdStr); err != nil {
+		return Knock{}, err
+	}
+	if k.ResolvedAt, err = parseOptionalTime(resolvedStr); err != nil {
+		return Knock{}, err
+	}
+	return k, nil
+}
+
+func scanHandoff(r rowScanner) (Handoff, error) {
+	var (
+		h          Handoff
+		createdStr string
+		updatedStr string
+	)
+	err := r.Scan(
+		&h.ID, &h.TicketID, &h.SeatID, &h.BaseGitSHA, &h.HeadSHA, &h.SpecVersion,
+		&h.QACheckCmd, &h.StagedArtifactOrURL, &h.DiffStat, &h.HandoffPath,
+		&h.Status, &createdStr, &updatedStr,
+	)
+	if errors.Is(err, sql.ErrNoRows) {
+		return Handoff{}, ErrNotFound
+	}
+	if err != nil {
+		return Handoff{}, fmt.Errorf("store: scan handoff: %w", err)
+	}
+	if h.CreatedAt, err = parseTime(createdStr); err != nil {
+		return Handoff{}, err
+	}
+	if h.UpdatedAt, err = parseTime(updatedStr); err != nil {
+		return Handoff{}, err
+	}
+	return h, nil
+}
+
+func scanAudit(r rowScanner) (Audit, error) {
+	var (
+		a            Audit
+		targetSeatID sql.NullString
+		reportStr    string
+		dissentStr   string
+		createdStr   string
+	)
+	err := r.Scan(
+		&a.ID, &a.TriggerKind, &a.Stage, &targetSeatID, &a.AuditorRole, &a.ReportHash,
+		&a.Recommendation, &a.SuggestedSuccessionMode, &reportStr, &dissentStr, &createdStr,
+	)
+	if errors.Is(err, sql.ErrNoRows) {
+		return Audit{}, ErrNotFound
+	}
+	if err != nil {
+		return Audit{}, fmt.Errorf("store: scan audit: %w", err)
+	}
+	a.TargetSeatID = targetSeatID.String
+	a.ReportJSON = json.RawMessage(reportStr)
+	a.DissentJSON = json.RawMessage(dissentStr)
+	if a.CreatedAt, err = parseTime(createdStr); err != nil {
+		return Audit{}, err
+	}
+	return a, nil
+}

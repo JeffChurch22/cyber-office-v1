@@ -1,0 +1,886 @@
+package store
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+)
+
+func openTestStore(t *testing.T) (*Store, string) {
+	t.Helper()
+	dbPath := filepath.Join(t.TempDir(), ".office", "office.db")
+	st, err := Open(context.Background(), dbPath)
+	if err != nil {
+		t.Fatalf("Open(%q): %v", dbPath, err)
+	}
+	t.Cleanup(func() {
+		if err := st.Close(); err != nil {
+			t.Errorf("Close(): %v", err)
+		}
+	})
+	return st, dbPath
+}
+
+func TestOpenInitializesPragmasAndCoreTables(t *testing.T) {
+	ctx := context.Background()
+	st, dbPath := openTestStore(t)
+
+	if _, err := os.Stat(dbPath); err != nil {
+		t.Fatalf("expected database file at %q: %v", dbPath, err)
+	}
+
+	// Verify WAL journal mode, foreign_keys = ON, and busy_timeout > 0.
+	var journalMode string
+	if err := st.writeDB.QueryRowContext(ctx, `PRAGMA journal_mode`).Scan(&journalMode); err != nil {
+		t.Fatalf("PRAGMA journal_mode: %v", err)
+	}
+	if journalMode != "wal" {
+		t.Fatalf("journal_mode = %q, want %q", journalMode, "wal")
+	}
+
+	var fk int
+	if err := st.writeDB.QueryRowContext(ctx, `PRAGMA foreign_keys`).Scan(&fk); err != nil {
+		t.Fatalf("PRAGMA foreign_keys: %v", err)
+	}
+	if fk != 1 {
+		t.Fatalf("foreign_keys = %d, want 1", fk)
+	}
+
+	var busyTimeout int
+	if err := st.writeDB.QueryRowContext(ctx, `PRAGMA busy_timeout`).Scan(&busyTimeout); err != nil {
+		t.Fatalf("PRAGMA busy_timeout: %v", err)
+	}
+	if busyTimeout < 5000 {
+		t.Fatalf("busy_timeout = %d, want >= 5000", busyTimeout)
+	}
+
+	wantTables := []string{
+		"seats",
+		"tickets",
+		"board_cards",
+		"events",
+		"knocks",
+		"knock_ledgers",
+		"handoffs",
+		"qa_verdicts",
+		"ceo_overrides",
+		"audits",
+		"successions",
+		"ceo_state",
+		"schema_migrations",
+	}
+	for _, tbl := range wantTables {
+		var name string
+		err := st.readDB.QueryRowContext(
+			ctx,
+			`SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?`,
+			tbl,
+		).Scan(&name)
+		if err != nil {
+			t.Fatalf("expected table %q to exist: %v", tbl, err)
+		}
+	}
+
+	ceoState, err := st.GetCEOState(ctx)
+	if err != nil {
+		t.Fatalf("GetCEOState: %v", err)
+	}
+	if !ceoState.DoorOpen {
+		t.Fatalf("default DoorOpen = false, want true")
+	}
+}
+
+func TestMigrationsAreRepeatableAndPreserveData(t *testing.T) {
+	ctx := context.Background()
+	dbPath := filepath.Join(t.TempDir(), ".office", "office.db")
+
+	st1, err := Open(ctx, dbPath)
+	if err != nil {
+		t.Fatalf("first Open: %v", err)
+	}
+	ver1, err := st1.SchemaVersion(ctx)
+	if err != nil || ver1 < 1 {
+		t.Fatalf("SchemaVersion = (%d, %v), want >= 1", ver1, err)
+	}
+
+	// Re-running Migrate on the same open handle must be a clean no-op.
+	if err := st1.Migrate(ctx); err != nil {
+		t.Fatalf("second Migrate on open handle: %v", err)
+	}
+
+	if _, err := st1.UpsertSeat(ctx, Seat{
+		ID:         "backend-lead",
+		Role:       "Backend Lead",
+		Department: "Governance & State",
+		Kind:       "permanent",
+		Model:      "gemini-4-neon-high",
+		Status:     "working",
+	}, "boss"); err != nil {
+		t.Fatalf("UpsertSeat: %v", err)
+	}
+	if err := st1.Close(); err != nil {
+		t.Fatalf("Close first handle: %v", err)
+	}
+
+	// Re-opening the same DB runs migrations again and must keep existing rows.
+	st2, err := Open(ctx, dbPath)
+	if err != nil {
+		t.Fatalf("second Open: %v", err)
+	}
+	defer st2.Close()
+
+	ver2, err := st2.SchemaVersion(ctx)
+	if err != nil || ver2 != ver1 {
+		t.Fatalf("SchemaVersion after reopen = (%d, %v), want %d", ver2, err, ver1)
+	}
+
+	seat, err := st2.GetSeat(ctx, "backend-lead")
+	if err != nil {
+		t.Fatalf("GetSeat after reopen: %v", err)
+	}
+	if seat.Role != "Backend Lead" {
+		t.Fatalf("seat.Role = %q, want %q", seat.Role, "Backend Lead")
+	}
+}
+
+func TestEveryDomainWriteAppendsSameTransactionEvent(t *testing.T) {
+	ctx := context.Background()
+	st, _ := openTestStore(t)
+
+	// 1. Seat
+	evSeat, err := st.UpsertSeat(ctx, Seat{
+		ID:             "backend-lead",
+		Role:           "Backend Lead",
+		Department:     "Governance & State",
+		Kind:           "permanent",
+		Model:          "gemini-4-neon-high",
+		Status:         "working",
+		DeskPath:       ".office/desks/backend-lead",
+		ConversationID: "conv-1",
+	}, "boss")
+	if err != nil {
+		t.Fatalf("UpsertSeat: %v", err)
+	}
+
+	// 2. Ticket create + status update
+	evTicketCreate, err := st.CreateTicket(ctx, Ticket{
+		ID:            "CO-007",
+		Title:         "Add SQLite State Database",
+		Milestone:     "M1",
+		Department:    "Governance & State",
+		Status:        "In Progress",
+		Priority:      "P0",
+		FastLaneClass: "Architectural",
+		OwnerSeatID:   "backend-lead",
+		OwnerRole:     "Backend Lead",
+		AgyModel:      "gemini-4-carbon-high",
+		EstimatePts:   5,
+	}, "boss")
+	if err != nil {
+		t.Fatalf("CreateTicket: %v", err)
+	}
+
+	evTicketStatus, err := st.UpdateTicketStatus(ctx, "CO-007", "Handoff Tray", "backend-lead")
+	if err != nil {
+		t.Fatalf("UpdateTicketStatus: %v", err)
+	}
+
+	// 3. Board card
+	evCard, err := st.UpsertBoardCard(ctx, BoardCard{
+		ID:         "card-CO-007",
+		TicketID:   "CO-007",
+		ColumnName: "Handoff Tray",
+		Department: "Governance & State",
+		OwnerBadge: "backend-lead",
+		AlertState: "normal",
+		Position:   1,
+	}, "boss")
+	if err != nil {
+		t.Fatalf("UpsertBoardCard: %v", err)
+	}
+
+	// 4. Knock + knock ledger + resolve knock
+	evLedger, err := st.UpsertKnockLedger(ctx, KnockLedger{
+		SeatID:          "backend-lead",
+		Balance:         3,
+		Debt:            0,
+		BouncedAttempts: 0,
+		LastRefillAt:    time.Now().UTC(),
+	}, "boss")
+	if err != nil {
+		t.Fatalf("UpsertKnockLedger: %v", err)
+	}
+
+	evKnockCreate, err := st.CreateKnock(ctx, Knock{
+		ID:       "knock-1",
+		SeatID:   "backend-lead",
+		Category: "normal",
+		Summary:  "Need CEO sign-off on schema",
+		TicketID: "CO-007",
+		Cost:     1,
+	}, "backend-lead")
+	if err != nil {
+		t.Fatalf("CreateKnock: %v", err)
+	}
+
+	evKnockResolve, err := st.ResolveKnock(ctx, "knock-1", "waved_in", "Approved", "ceo")
+	if err != nil {
+		t.Fatalf("ResolveKnock: %v", err)
+	}
+
+	// 5. Handoff + status update
+	evHandoff, err := st.CreateHandoff(ctx, Handoff{
+		ID:                  "handoff-1",
+		TicketID:            "CO-007",
+		SeatID:              "backend-lead",
+		BaseGitSHA:          "abc111",
+		HeadSHA:             "def222",
+		SpecVersion:         "v1",
+		QACheckCmd:          "go test -race ./internal/store/...",
+		StagedArtifactOrURL: ".office/handoff/CO-007/handoff.yaml",
+		DiffStat:            "4 files changed",
+		HandoffPath:         ".office/handoff/CO-007/handoff.yaml",
+	}, "backend-lead")
+	if err != nil {
+		t.Fatalf("CreateHandoff: %v", err)
+	}
+
+	evHandoffStatus, err := st.UpdateHandoffStatus(ctx, "handoff-1", "qa_passed", "qa-verifier")
+	if err != nil {
+		t.Fatalf("UpdateHandoffStatus: %v", err)
+	}
+
+	// 6. QA Verdict
+	evQA, err := st.RecordQAVerdict(ctx, QAVerdict{
+		ID:             "qa-1",
+		HandoffID:      "handoff-1",
+		TicketID:       "CO-007",
+		HeadSHA:        "def222",
+		Verdict:        "PASS",
+		ReviewerSeatID: "qa-verifier",
+		Summary:        "All tests green",
+		EvidenceJSON:   json.RawMessage(`{"tests_passed":true}`),
+	}, "qa-verifier")
+	if err != nil {
+		t.Fatalf("RecordQAVerdict: %v", err)
+	}
+
+	// 7. CEO Override (non-CEO rejected, CEO accepted)
+	_, err = st.RecordCEOOverride(ctx, CEOOverride{
+		ID:        "ovr-bad",
+		TicketID:  "CO-007",
+		HandoffID: "handoff-1",
+		HeadSHA:   "def222",
+		Actor:     "boss",
+		Reason:    "not allowed",
+	}, "boss")
+	if !errors.Is(err, ErrCEOOnly) {
+		t.Fatalf("non-CEO RecordCEOOverride err = %v, want ErrCEOOnly", err)
+	}
+
+	evOverride, err := st.RecordCEOOverride(ctx, CEOOverride{
+		ID:        "ovr-1",
+		TicketID:  "CO-007",
+		HandoffID: "handoff-1",
+		HeadSHA:   "def222",
+		Actor:     "ceo",
+		Reason:    "Emergency release approved",
+	}, "ceo")
+	if err != nil {
+		t.Fatalf("RecordCEOOverride: %v", err)
+	}
+
+	// 8. Audit
+	evAudit, err := st.CreateAudit(ctx, Audit{
+		ID:                      "audit-1",
+		TriggerKind:             "summoned",
+		Stage:                   "fresh_eyes",
+		TargetSeatID:            "backend-lead",
+		AuditorRole:             "fresh_eyes",
+		ReportHash:              "sha256:deadbeef",
+		Recommendation:          "keep",
+		SuggestedSuccessionMode: "",
+		ReportJSON:              json.RawMessage(`{"findings":["clean"]}`),
+		DissentJSON:             json.RawMessage(`[]`),
+	}, "outside-audit-fresh")
+	if err != nil {
+		t.Fatalf("CreateAudit: %v", err)
+	}
+
+	// 9. Succession (non-CEO rejected, CEO accepted)
+	_, err = st.RecordSuccession(ctx, Succession{
+		ID:         "succ-bad",
+		SeatID:     "backend-lead",
+		Mode:       "archive",
+		DecisionBy: "boss",
+	}, "boss")
+	if !errors.Is(err, ErrCEOOnly) {
+		t.Fatalf("non-CEO RecordSuccession err = %v, want ErrCEOOnly", err)
+	}
+
+	evSuccession, err := st.RecordSuccession(ctx, Succession{
+		ID:                  "succ-1",
+		SeatID:              "backend-lead",
+		Mode:                "selective",
+		DecisionBy:          "ceo",
+		OldConversationID:   "conv-1",
+		NewConversationID:   "conv-2",
+		ArchivePath:         ".office/archives/desks/backend-lead-20261224",
+		SelectedFoldersJSON: json.RawMessage(`["references"]`),
+		HandoverNote:        "Keep SQLite docs",
+	}, "ceo")
+	if err != nil {
+		t.Fatalf("RecordSuccession: %v", err)
+	}
+
+	// 10. CEO State
+	presenceAt := time.Date(2026, 12, 24, 21, 0, 0, 0, time.UTC)
+	evCEOState, err := st.UpdateCEOState(ctx, false, presenceAt, "ceo")
+	if err != nil {
+		t.Fatalf("UpdateCEOState: %v", err)
+	}
+
+	// Verify sequence numbers strictly increase and every event has valid JSON payload.
+	wantSeqs := []Event{
+		evSeat, evTicketCreate, evTicketStatus, evCard,
+		evLedger, evKnockCreate, evKnockResolve,
+		evHandoff, evHandoffStatus, evQA, evOverride,
+		evAudit, evSuccession, evCEOState,
+	}
+	for i, ev := range wantSeqs {
+		wantSeq := int64(i + 1)
+		if ev.Seq != wantSeq {
+			t.Fatalf("event[%d] (%s) seq = %d, want %d", i, ev.EventType, ev.Seq, wantSeq)
+		}
+		if !json.Valid(ev.Payload) {
+			t.Fatalf("event[%d] (%s) payload is not valid JSON: %s", i, ev.EventType, string(ev.Payload))
+		}
+		if ev.Actor == "" {
+			t.Fatalf("event[%d] (%s) has empty actor", i, ev.EventType)
+		}
+	}
+
+	// Verify stored records match.
+	gotTicket, err := st.GetTicket(ctx, "CO-007")
+	if err != nil || gotTicket.Status != "Handoff Tray" {
+		t.Fatalf("GetTicket = (%+v, %v), want Status=Handoff Tray", gotTicket, err)
+	}
+	gotKnock, err := st.GetKnock(ctx, "knock-1")
+	if err != nil || gotKnock.Status != "waved_in" || gotKnock.ResolvedAt == nil {
+		t.Fatalf("GetKnock = (%+v, %v), want waved_in with ResolvedAt", gotKnock, err)
+	}
+	gotVerdicts, err := st.ListQAVerdictsByTicket(ctx, "CO-007")
+	if err != nil || len(gotVerdicts) != 1 || gotVerdicts[0].Verdict != "PASS" {
+		t.Fatalf("ListQAVerdictsByTicket = (%+v, %v), want 1 PASS", gotVerdicts, err)
+	}
+	gotSuccessions, err := st.ListSuccessionsBySeat(ctx, "backend-lead")
+	if err != nil || len(gotSuccessions) != 1 || gotSuccessions[0].Mode != "selective" {
+		t.Fatalf("ListSuccessionsBySeat = (%+v, %v), want 1 selective", gotSuccessions, err)
+	}
+	gotCEO, err := st.GetCEOState(ctx)
+	if err != nil || gotCEO.DoorOpen || !gotCEO.LastPresenceAt.Equal(presenceAt) {
+		t.Fatalf("GetCEOState = (%+v, %v), want DoorOpen=false, LastPresenceAt=%v", gotCEO, err, presenceAt)
+	}
+}
+
+func TestEventsTableIsImmutable(t *testing.T) {
+	ctx := context.Background()
+	st, _ := openTestStore(t)
+
+	ev, err := st.AppendEvent(ctx, "ceo.direct_task", "seat", "backend-lead", "ceo", map[string]string{"note": "check store"})
+	if err != nil {
+		t.Fatalf("AppendEvent: %v", err)
+	}
+
+	if _, err := st.writeDB.ExecContext(ctx, `UPDATE events SET actor = 'tampered' WHERE seq = ?`, ev.Seq); err == nil {
+		t.Fatalf("expected UPDATE on events to be rejected, but succeeded")
+	}
+	if _, err := st.writeDB.ExecContext(ctx, `DELETE FROM events WHERE seq = ?`, ev.Seq); err == nil {
+		t.Fatalf("expected DELETE on events to be rejected, but succeeded")
+	}
+}
+
+func TestTransactionalRollbackLeavesNoOrphanStateOrEvents(t *testing.T) {
+	ctx := context.Background()
+	st, _ := openTestStore(t)
+
+	// Case 1: Domain write fails (foreign key violation for non-existent seat_id on knock).
+	// Neither knocks nor events should have any rows.
+	_, err := st.CreateKnock(ctx, Knock{
+		ID:       "knock-orphan-fk",
+		SeatID:   "missing-seat",
+		Category: "normal",
+		Summary:  "Should fail FK",
+	}, "missing-seat")
+	if err == nil {
+		t.Fatalf("expected CreateKnock with missing seat_id to fail FK constraint")
+	}
+	if seq, err := st.LatestEventSeq(ctx); err != nil || seq != 0 {
+		t.Fatalf("LatestEventSeq after failed domain write = (%d, %v), want 0", seq, err)
+	}
+
+	// Case 2: Domain write succeeds, then event insert fails inside the same transaction.
+	// Install a temporary trigger that aborts event inserts for entity_id == 'CO-ROLLBACK'.
+	_, err = st.writeDB.ExecContext(ctx, `
+		CREATE TEMP TRIGGER fail_event_for_rollback
+		BEFORE INSERT ON events
+		WHEN NEW.entity_id = 'CO-ROLLBACK'
+		BEGIN
+			SELECT RAISE(ABORT, 'simulated event log failure');
+		END;
+	`)
+	if err != nil {
+		t.Fatalf("create temp trigger: %v", err)
+	}
+	defer func() {
+		_, _ = st.writeDB.ExecContext(ctx, `DROP TRIGGER IF EXISTS temp.fail_event_for_rollback`)
+	}()
+
+	_, err = st.CreateTicket(ctx, Ticket{
+		ID:     "CO-ROLLBACK",
+		Title:  "Must roll back completely",
+		Status: "Backlog",
+	}, "boss")
+	if err == nil {
+		t.Fatalf("expected CreateTicket to fail when event insert aborts")
+	}
+
+	// Verify the ticket row was rolled back (no orphan domain state).
+	if _, err := st.GetTicket(ctx, "CO-ROLLBACK"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("GetTicket(CO-ROLLBACK) = %v, want ErrNotFound", err)
+	}
+	// Verify no event row was committed either.
+	events, err := st.EventsSince(ctx, EventCursor{})
+	if err != nil {
+		t.Fatalf("EventsSince: %v", err)
+	}
+	if len(events) != 0 {
+		t.Fatalf("expected 0 events after rollback, got %d", len(events))
+	}
+}
+
+func TestEventsSinceBySeqAndTimestamp(t *testing.T) {
+	ctx := context.Background()
+	st, _ := openTestStore(t)
+
+	// Deterministic clock so timestamp ordering is exact without sleeping.
+	base := time.Date(2026, 12, 24, 18, 0, 0, 0, time.UTC)
+	var tick atomic.Int64
+	st.now = func() time.Time {
+		n := tick.Add(1)
+		return base.Add(time.Duration(n) * time.Second)
+	}
+
+	var created []Event
+	for i := 1; i <= 5; i++ {
+		ev, err := st.CreateTicket(ctx, Ticket{
+			ID:     fmt.Sprintf("CO-%03d", i),
+			Title:  fmt.Sprintf("Ticket %d", i),
+			Status: "Ready",
+		}, "boss")
+		if err != nil {
+			t.Fatalf("CreateTicket %d: %v", i, err)
+		}
+		created = append(created, ev)
+	}
+
+	// Catch-up by sequence number.
+	bySeq, err := st.EventsSince(ctx, EventCursor{Seq: 2})
+	if err != nil {
+		t.Fatalf("EventsSince(Seq=2): %v", err)
+	}
+	if len(bySeq) != 3 || bySeq[0].Seq != 3 || bySeq[1].Seq != 4 || bySeq[2].Seq != 5 {
+		t.Fatalf("EventsSince(Seq=2) got seqs %v, want [3 4 5]", eventSeqs(bySeq))
+	}
+
+	// Catch-up by timestamp (after event #3).
+	byTime, err := st.EventsSince(ctx, EventCursor{Since: created[2].CreatedAt})
+	if err != nil {
+		t.Fatalf("EventsSince(Since=ev3): %v", err)
+	}
+	if len(byTime) != 2 || byTime[0].Seq != 4 || byTime[1].Seq != 5 {
+		t.Fatalf("EventsSince(Since=ev3) got seqs %v, want [4 5]", eventSeqs(byTime))
+	}
+
+	// Catch-up with limit.
+	limited, err := st.EventsSince(ctx, EventCursor{Seq: 1, Limit: 2})
+	if err != nil {
+		t.Fatalf("EventsSince(Seq=1, Limit=2): %v", err)
+	}
+	if len(limited) != 2 || limited[0].Seq != 2 || limited[1].Seq != 3 {
+		t.Fatalf("EventsSince(Seq=1, Limit=2) got seqs %v, want [2 3]", eventSeqs(limited))
+	}
+
+	// Convenience wrappers.
+	sinceSeq, err := st.EventsSinceSeq(ctx, 4)
+	if err != nil || len(sinceSeq) != 1 || sinceSeq[0].Seq != 5 {
+		t.Fatalf("EventsSinceSeq(4) = (%v, %v), want [5]", eventSeqs(sinceSeq), err)
+	}
+	sinceTime, err := st.EventsSinceTime(ctx, created[3].CreatedAt)
+	if err != nil || len(sinceTime) != 1 || sinceTime[0].Seq != 5 {
+		t.Fatalf("EventsSinceTime(ev4) = (%v, %v), want [5]", eventSeqs(sinceTime), err)
+	}
+
+	// Ambiguous cursor (both Seq and Since) must fail cleanly.
+	if _, err := st.EventsSince(ctx, EventCursor{Seq: 1, Since: base}); !errors.Is(err, ErrInvalidInput) {
+		t.Fatalf("EventsSince with both Seq and Since err = %v, want ErrInvalidInput", err)
+	}
+}
+
+func TestConcurrentReadWriteStressNoSQLiteBusy(t *testing.T) {
+	ctx := context.Background()
+	st, dbPath := openTestStore(t)
+
+	// Also open a second Store handle to the same database file to verify
+	// cross-handle WAL + busy_timeout + immediate-tx locking never hits SQLITE_BUSY.
+	st2, err := Open(ctx, dbPath)
+	if err != nil {
+		t.Fatalf("Open second handle: %v", err)
+	}
+	defer st2.Close()
+
+	// Seed a seat so writers can write both tickets and knocks.
+	if _, err := st.UpsertSeat(ctx, Seat{
+		ID:     "worker-1",
+		Role:   "Backend Lead",
+		Kind:   "permanent",
+		Status: "working",
+	}, "boss"); err != nil {
+		t.Fatalf("seed seat: %v", err)
+	}
+
+	const (
+		numWriters   = 12
+		writesPerGor = 20
+		numReaders   = 12
+	)
+
+	var (
+		wg          sync.WaitGroup
+		stopReaders atomic.Bool
+		errCh       = make(chan error, 100)
+	)
+	recordErr := func(err error) {
+		select {
+		case errCh <- err:
+		default:
+		}
+	}
+
+	// Launch concurrent readers hammering EventsSince and ListTickets across both handles.
+	for r := 0; r < numReaders; r++ {
+		handle := st
+		if r%2 == 1 {
+			handle = st2
+		}
+		wg.Add(1)
+		go func(h *Store) {
+			defer wg.Done()
+			var lastSeq int64
+			for !stopReaders.Load() {
+				evs, err := h.EventsSinceSeq(ctx, lastSeq)
+				if err != nil {
+					recordErr(fmt.Errorf("reader EventsSinceSeq: %w", err))
+					return
+				}
+				for _, ev := range evs {
+					if ev.Seq <= lastSeq {
+						recordErr(fmt.Errorf("non-monotone event seq: got %d after %d", ev.Seq, lastSeq))
+						return
+					}
+					lastSeq = ev.Seq
+				}
+				if _, err := h.ListTickets(ctx); err != nil {
+					recordErr(fmt.Errorf("reader ListTickets: %w", err))
+					return
+				}
+			}
+		}(handle)
+	}
+
+	// Launch concurrent writers across both handles.
+	var writeWG sync.WaitGroup
+	for w := 0; w < numWriters; w++ {
+		handle := st
+		if w%2 == 1 {
+			handle = st2
+		}
+		writeWG.Add(1)
+		go func(workerID int, h *Store) {
+			defer writeWG.Done()
+			for i := 0; i < writesPerGor; i++ {
+				ticketID := fmt.Sprintf("CO-STRESS-%02d-%03d", workerID, i)
+				if _, err := h.CreateTicket(ctx, Ticket{
+					ID:          ticketID,
+					Title:       "Stress ticket " + ticketID,
+					Department:  "Governance & State",
+					Status:      "In Progress",
+					OwnerSeatID: "worker-1",
+				}, fmt.Sprintf("worker-%d", workerID)); err != nil {
+					recordErr(fmt.Errorf("writer %d CreateTicket %d: %w", workerID, i, err))
+					return
+				}
+			}
+		}(w, handle)
+	}
+
+	writeWG.Wait()
+	stopReaders.Store(true)
+	wg.Wait()
+	close(errCh)
+
+	for err := range errCh {
+		t.Fatalf("concurrent stress error: %v", err)
+	}
+
+	tickets, err := st.ListTickets(ctx)
+	if err != nil {
+		t.Fatalf("ListTickets: %v", err)
+	}
+	wantWrites := numWriters * writesPerGor
+	if len(tickets) != wantWrites {
+		t.Fatalf("ticket count = %d, want %d", len(tickets), wantWrites)
+	}
+
+	// 1 seed seat event + wantWrites ticket events.
+	events, err := st.EventsSince(ctx, EventCursor{})
+	if err != nil {
+		t.Fatalf("EventsSince: %v", err)
+	}
+	wantEvents := 1 + wantWrites
+	if len(events) != wantEvents {
+		t.Fatalf("event count = %d, want %d", len(events), wantEvents)
+	}
+	for i, ev := range events {
+		if ev.Seq != int64(i+1) {
+			t.Fatalf("events[%d].Seq = %d, want %d", i, ev.Seq, i+1)
+		}
+	}
+}
+
+func TestRecordQAVerdictAndOverrideRejectHandoffMismatch(t *testing.T) {
+	ctx := context.Background()
+	st, _ := openTestStore(t)
+
+	if _, err := st.UpsertSeat(ctx, Seat{ID: "dev-1", Role: "Backend Lead"}, "boss"); err != nil {
+		t.Fatalf("UpsertSeat: %v", err)
+	}
+	if _, err := st.CreateTicket(ctx, Ticket{ID: "CO-100", Title: "First"}, "boss"); err != nil {
+		t.Fatalf("CreateTicket CO-100: %v", err)
+	}
+	if _, err := st.CreateTicket(ctx, Ticket{ID: "CO-101", Title: "Second"}, "boss"); err != nil {
+		t.Fatalf("CreateTicket CO-101: %v", err)
+	}
+	if _, err := st.CreateHandoff(ctx, Handoff{
+		ID:         "h-100",
+		TicketID:   "CO-100",
+		SeatID:     "dev-1",
+		BaseGitSHA: "aaa",
+		HeadSHA:    "bbb",
+	}, "dev-1"); err != nil {
+		t.Fatalf("CreateHandoff: %v", err)
+	}
+
+	seqBefore, err := st.LatestEventSeq(ctx)
+	if err != nil {
+		t.Fatalf("LatestEventSeq: %v", err)
+	}
+
+	// QA verdict with wrong head_sha must fail with ErrInvalidInput.
+	if _, err := st.RecordQAVerdict(ctx, QAVerdict{
+		ID:             "qa-bad-sha",
+		HandoffID:      "h-100",
+		TicketID:       "CO-100",
+		HeadSHA:        "stale-sha",
+		Verdict:        "PASS",
+		ReviewerSeatID: "qa-1",
+	}, "qa-1"); !errors.Is(err, ErrInvalidInput) {
+		t.Fatalf("RecordQAVerdict wrong head_sha err = %v, want ErrInvalidInput", err)
+	}
+
+	// QA verdict with wrong ticket_id must fail with ErrInvalidInput.
+	if _, err := st.RecordQAVerdict(ctx, QAVerdict{
+		ID:             "qa-bad-ticket",
+		HandoffID:      "h-100",
+		TicketID:       "CO-101",
+		HeadSHA:        "bbb",
+		Verdict:        "PASS",
+		ReviewerSeatID: "qa-1",
+	}, "qa-1"); !errors.Is(err, ErrInvalidInput) {
+		t.Fatalf("RecordQAVerdict wrong ticket_id err = %v, want ErrInvalidInput", err)
+	}
+
+	// CEO override with wrong head_sha for linked handoff must fail with ErrInvalidInput.
+	if _, err := st.RecordCEOOverride(ctx, CEOOverride{
+		ID:        "ovr-bad-sha",
+		TicketID:  "CO-100",
+		HandoffID: "h-100",
+		HeadSHA:   "stale-sha",
+		Actor:     "ceo",
+		Reason:    "stale",
+	}, "ceo"); !errors.Is(err, ErrInvalidInput) {
+		t.Fatalf("RecordCEOOverride wrong head_sha err = %v, want ErrInvalidInput", err)
+	}
+
+	seqAfter, err := st.LatestEventSeq(ctx)
+	if err != nil {
+		t.Fatalf("LatestEventSeq after rejected writes: %v", err)
+	}
+	if seqAfter != seqBefore {
+		t.Fatalf("event seq changed from %d to %d on rejected writes", seqBefore, seqAfter)
+	}
+}
+
+func TestOpenHandlesInMemoryEmptyAndSpecialPaths(t *testing.T) {
+	ctx := context.Background()
+
+	if _, err := Open(ctx, "   "); !errors.Is(err, ErrInvalidInput) {
+		t.Fatalf("Open empty path err = %v, want ErrInvalidInput", err)
+	}
+
+	mem, err := Open(ctx, ":memory:")
+	if err != nil {
+		t.Fatalf("Open(:memory:): %v", err)
+	}
+	if _, err := mem.CreateTicket(ctx, Ticket{ID: "CO-MEM", Title: "In memory"}, "boss"); err != nil {
+		t.Fatalf("CreateTicket in memory: %v", err)
+	}
+	if err := mem.Close(); err != nil {
+		t.Fatalf("Close(:memory:): %v", err)
+	}
+	// Double Close must be safe.
+	if err := mem.Close(); err != nil {
+		t.Fatalf("second Close(:memory:): %v", err)
+	}
+
+	specialPath := filepath.Join(t.TempDir(), "dir with spaces #1", "office?.db")
+	sp, err := Open(ctx, specialPath)
+	if err != nil {
+		t.Fatalf("Open(%q): %v", specialPath, err)
+	}
+	defer sp.Close()
+
+	if _, err := sp.CreateTicket(ctx, Ticket{ID: "CO-SP", Title: "Special path"}, "boss"); err != nil {
+		t.Fatalf("CreateTicket special path: %v", err)
+	}
+	if _, err := os.Stat(specialPath); err != nil {
+		t.Fatalf("expected DB file at %q: %v", specialPath, err)
+	}
+}
+
+func TestEventsSinceHandlesNonUTCTimestamp(t *testing.T) {
+	ctx := context.Background()
+	st, _ := openTestStore(t)
+
+	base := time.Date(2026, 12, 24, 20, 0, 0, 0, time.UTC)
+	var n atomic.Int64
+	st.now = func() time.Time {
+		return base.Add(time.Duration(n.Add(1)) * time.Second)
+	}
+
+	ev1, err := st.AppendEvent(ctx, "a", "t", "1", "boss", nil)
+	if err != nil {
+		t.Fatalf("AppendEvent 1: %v", err)
+	}
+	ev2, err := st.AppendEvent(ctx, "b", "t", "2", "boss", nil)
+	if err != nil {
+		t.Fatalf("AppendEvent 2: %v", err)
+	}
+
+	pst := time.FixedZone("PST", -8*3600)
+	got, err := st.EventsSinceTime(ctx, ev1.CreatedAt.In(pst))
+	if err != nil {
+		t.Fatalf("EventsSinceTime PST: %v", err)
+	}
+	if len(got) != 1 || got[0].Seq != ev2.Seq {
+		t.Fatalf("EventsSinceTime PST got %v, want [%d]", eventSeqs(got), ev2.Seq)
+	}
+}
+
+func TestCEODoorPresenceAndReadPoolPragmas(t *testing.T) {
+	ctx := context.Background()
+	st, _ := openTestStore(t)
+
+	// Verify readDB enforces query_only = 1 and foreign_keys = 1.
+	var qo, fk int
+	if err := st.readDB.QueryRowContext(ctx, `PRAGMA query_only`).Scan(&qo); err != nil {
+		t.Fatalf("readDB PRAGMA query_only: %v", err)
+	}
+	if qo != 1 {
+		t.Fatalf("readDB query_only = %d, want 1", qo)
+	}
+	if err := st.readDB.QueryRowContext(ctx, `PRAGMA foreign_keys`).Scan(&fk); err != nil {
+		t.Fatalf("readDB PRAGMA foreign_keys: %v", err)
+	}
+	if fk != 1 {
+		t.Fatalf("readDB foreign_keys = %d, want 1", fk)
+	}
+
+	if _, err := st.SetCEODoor(ctx, false, "ceo"); err != nil {
+		t.Fatalf("SetCEODoor: %v", err)
+	}
+	visit := time.Date(2026, 12, 24, 22, 30, 0, 0, time.UTC)
+	if _, err := st.TouchCEOPresence(ctx, visit, "ceo"); err != nil {
+		t.Fatalf("TouchCEOPresence: %v", err)
+	}
+	got, err := st.GetCEOState(ctx)
+	if err != nil {
+		t.Fatalf("GetCEOState: %v", err)
+	}
+	if got.DoorOpen {
+		t.Fatalf("DoorOpen = true, want false")
+	}
+	if !got.LastPresenceAt.Equal(visit) {
+		t.Fatalf("LastPresenceAt = %v, want %v", got.LastPresenceAt, visit)
+	}
+
+	// Verify ErrNotFound on missing records and ErrInvalidInput on empty actor.
+	if _, err := st.GetSeat(ctx, "nope"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("GetSeat(nope) = %v, want ErrNotFound", err)
+	}
+	if _, err := st.GetTicket(ctx, "nope"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("GetTicket(nope) = %v, want ErrNotFound", err)
+	}
+	if _, err := st.GetBoardCard(ctx, "nope"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("GetBoardCard(nope) = %v, want ErrNotFound", err)
+	}
+	if _, err := st.GetKnock(ctx, "nope"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("GetKnock(nope) = %v, want ErrNotFound", err)
+	}
+	if _, err := st.GetKnockLedger(ctx, "nope"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("GetKnockLedger(nope) = %v, want ErrNotFound", err)
+	}
+	if _, err := st.GetHandoff(ctx, "nope"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("GetHandoff(nope) = %v, want ErrNotFound", err)
+	}
+	if _, err := st.GetAudit(ctx, "nope"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("GetAudit(nope) = %v, want ErrNotFound", err)
+	}
+	if _, err := st.UpdateTicketStatus(ctx, "nope", "Done", "boss"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("UpdateTicketStatus(nope) = %v, want ErrNotFound", err)
+	}
+	if _, err := st.ResolveKnock(ctx, "nope", "bounced", "no", "boss"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("ResolveKnock(nope) = %v, want ErrNotFound", err)
+	}
+	if _, err := st.UpdateHandoffStatus(ctx, "nope", "merged", "boss"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("UpdateHandoffStatus(nope) = %v, want ErrNotFound", err)
+	}
+	if _, err := st.CreateTicket(ctx, Ticket{ID: "CO-NO-ACTOR", Title: "Bad"}, ""); !errors.Is(err, ErrInvalidInput) {
+		t.Fatalf("CreateTicket empty actor = %v, want ErrInvalidInput", err)
+	}
+}
+
+func eventSeqs(events []Event) []int64 {
+	out := make([]int64, len(events))
+	for i, ev := range events {
+		out[i] = ev.Seq
+	}
+	return out
+}
