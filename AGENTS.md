@@ -16,6 +16,19 @@ Follow these rules in all GitHub issues, PR descriptions, code reviews, comments
 - **DRY (Don't Repeat Yourself):** Say each fact once in the right place and link to it instead of copying it.
 - **10th-grade reading level:** Use short sentences and everyday words. Keep exact file paths, CLI flags, API routes, error names, and commands, and explain technical terms simply in plain words.
 
+## Issue Delivery Workflow (Standing Rule)
+
+Follow these steps for every issue:
+
+1. Build the issue on a feature branch using TDD and the rules in this file (no silent deferral or deviation).
+2. Open the PR as `shaggy-cyber-office[bot]` to kick off reviews (Griffin, CodeRabbit, Jeff).
+3. Check every review comment on its merits. Fix real bugs and push back with evidence on wrong or out-of-scope suggestions until reviews come back clean and approved.
+4. Before merging or closing the issue, post a plain-English **Results Write-Up** (following the style rule above) that covers:
+   - What changed, what was added, and what was deleted
+   - What the code reviews found (what was fixed vs. pushed back on)
+   - Final test results and final changes ready for merge
+5. Never merge the PR or close the issue on your own. Jeff is the final merge gate.
+
 ## Historical artifacts (do not edit)
 
 These paths are point-in-time records or generated output. Do **not** edit them to address review feedback,
