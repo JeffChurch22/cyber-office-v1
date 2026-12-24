@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"math"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -67,7 +68,16 @@ func (a *fakeACPAgent) Authenticate(context.Context, sdk.AuthenticateRequest) (s
 	return sdk.AuthenticateResponse{}, nil
 }
 
-func (a *fakeACPAgent) Initialize(_ context.Context, params sdk.InitializeRequest) (sdk.InitializeResponse, error) {
+func (a *fakeACPAgent) Initialize(ctx context.Context, params sdk.InitializeRequest) (sdk.InitializeResponse, error) {
+	if delayStr := os.Getenv("ACP_HELPER_INIT_DELAY"); delayStr != "" {
+		if d, err := time.ParseDuration(delayStr); err == nil && d > 0 {
+			select {
+			case <-time.After(d):
+			case <-ctx.Done():
+				return sdk.InitializeResponse{}, ctx.Err()
+			}
+		}
+	}
 	if a.recDir != "" {
 		rec := recordedInit{
 			ProtocolVersion: params.ProtocolVersion,
@@ -194,6 +204,26 @@ func (a *fakeACPAgent) Prompt(ctx context.Context, params sdk.PromptRequest) (sd
 		_ = a.conn.SessionUpdate(ctx, sdk.SessionNotification{
 			SessionId: params.SessionId,
 			Update:    sdk.UpdateAgentMessageText("PERM:" + outcome),
+		})
+		return sdk.PromptResponse{StopReason: sdk.StopReasonEndTurn}, nil
+
+	case text == "flood":
+		for i := 0; i < 15; i++ {
+			_ = a.conn.SessionUpdate(ctx, sdk.SessionNotification{
+				SessionId: params.SessionId,
+				Update:    sdk.UpdateAgentMessageText("chunk"),
+			})
+		}
+		return sdk.PromptResponse{StopReason: sdk.StopReasonEndTurn}, nil
+
+	case text == "crash":
+		go func() {
+			time.Sleep(25 * time.Millisecond)
+			os.Exit(1)
+		}()
+		_ = a.conn.SessionUpdate(ctx, sdk.SessionNotification{
+			SessionId: params.SessionId,
+			Update:    sdk.UpdateAgentMessageText("CRASHING"),
 		})
 		return sdk.PromptResponse{StopReason: sdk.StopReasonEndTurn}, nil
 
@@ -966,4 +996,372 @@ func TestEndToEndFakeAgyACPHandshakeStreamingFileGuardsAndPermissions(t *testing
 			t.Fatalf("permCalls = %d, want 1", permCalls)
 		}
 	})
+}
+
+func TestReadTextFileOverflowLimitDoesNotPanic(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "lines.txt")
+	if err := os.WriteFile(path, []byte("a\nb\nc\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	auth, err := NewRootPathAuthorizer(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := DefaultConnectionConfig()
+	cfg.Cwd = dir
+	cfg.PathAuthorizer = auth
+	c := NewClient(cfg)
+
+	line := 2
+	maxLimit := math.MaxInt
+	resp, err := c.client.ReadTextFile(context.Background(), sdk.ReadTextFileRequest{
+		Path:  path,
+		Line:  &line,
+		Limit: &maxLimit,
+	})
+	if err != nil {
+		t.Fatalf("ReadTextFile(line=2, limit=math.MaxInt) error: %v", err)
+	}
+	if resp.Content != "b\nc\n" {
+		t.Fatalf("content = %q, want %q", resp.Content, "b\nc\n")
+	}
+
+	line = 1
+	resp, err = c.client.ReadTextFile(context.Background(), sdk.ReadTextFileRequest{
+		Path:  path,
+		Line:  &line,
+		Limit: &maxLimit,
+	})
+	if err != nil {
+		t.Fatalf("ReadTextFile(line=1, limit=math.MaxInt) error: %v", err)
+	}
+	if resp.Content != "a\nb\nc\n" {
+		t.Fatalf("content = %q, want %q", resp.Content, "a\nb\nc\n")
+	}
+}
+
+func TestConnectContextDoesNotKillSubprocess(t *testing.T) {
+	installFakeACPServer(t)
+
+	cfg := DefaultConnectionConfig()
+	cfg.Cwd = t.TempDir()
+	c := NewClient(cfg)
+
+	connCtx, cancel := context.WithCancel(context.Background())
+	if err := c.Connect(connCtx); err != nil {
+		cancel()
+		t.Fatalf("Connect: %v", err)
+	}
+	defer c.Close()
+
+	cancel()
+	time.Sleep(100 * time.Millisecond)
+
+	if !c.IsConnected() {
+		t.Fatal("expected IsConnected() == true after Connect context was cancelled")
+	}
+	ch, err := c.StreamMessage(context.Background(), &MessageRequest{Message: "still-alive"})
+	if err != nil {
+		t.Fatalf("StreamMessage after Connect context cancel: %v", err)
+	}
+	if got := joinedText(collectStream(t, ch)); got != "hello from agy: still-alive" {
+		t.Fatalf("streamed text = %q, want %q", got, "hello from agy: still-alive")
+	}
+}
+
+func TestConnectAppliesConnectionTimeoutToInitialize(t *testing.T) {
+	installFakeACPServer(t)
+
+	cfg := DefaultConnectionConfig()
+	cfg.Cwd = t.TempDir()
+	cfg.ConnectionTimeout = 50 * time.Millisecond
+	cfg.Env = []string{"ACP_HELPER_INIT_DELAY=500ms"}
+	c := NewClient(cfg)
+	defer c.Close()
+
+	err := c.Connect(context.Background())
+	if err == nil {
+		t.Fatal("expected Connect to time out during Initialize")
+	}
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("Connect err = %v, want context.DeadlineExceeded", err)
+	}
+	if c.IsConnected() {
+		t.Fatal("expected IsConnected() == false after timed-out Connect")
+	}
+}
+
+func TestSubprocessExitClearsConnectedAndAllowsReconnect(t *testing.T) {
+	installFakeACPServer(t)
+
+	cfg := DefaultConnectionConfig()
+	cfg.Cwd = t.TempDir()
+	c := NewClient(cfg)
+	defer c.Close()
+
+	ctx := context.Background()
+	if err := c.Connect(ctx); err != nil {
+		t.Fatalf("Connect: %v", err)
+	}
+
+	ch, err := c.StreamMessage(ctx, &MessageRequest{Message: "crash"})
+	if err != nil {
+		t.Fatalf("StreamMessage(crash): %v", err)
+	}
+	_ = collectStream(t, ch)
+
+	deadline := time.Now().Add(3 * time.Second)
+	for c.IsConnected() && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if c.IsConnected() {
+		t.Fatal("expected IsConnected() == false after subprocess exited")
+	}
+
+	// Disconnect after unexpected exit should be a clean no-op.
+	if err := c.Disconnect(); err != nil {
+		t.Fatalf("Disconnect after crash: %v", err)
+	}
+
+	// Caller should be able to reconnect cleanly and run another turn.
+	if err := c.Connect(ctx); err != nil {
+		t.Fatalf("reconnect Connect: %v", err)
+	}
+	ch, err = c.StreamMessage(ctx, &MessageRequest{Message: "reconnected"})
+	if err != nil {
+		t.Fatalf("StreamMessage(reconnected): %v", err)
+	}
+	if got := joinedText(collectStream(t, ch)); got != "hello from agy: reconnected" {
+		t.Fatalf("streamed text after reconnect = %q, want %q", got, "hello from agy: reconnected")
+	}
+}
+
+func TestRequestPermissionRejectsInvalidHandlerResponses(t *testing.T) {
+	req := sdk.RequestPermissionRequest{
+		SessionId: "sess-1",
+		Options: []sdk.PermissionOption{
+			{OptionId: "allow-1", Name: "Allow once", Kind: sdk.PermissionOptionKindAllowOnce},
+			{OptionId: "reject-1", Name: "Reject once", Kind: sdk.PermissionOptionKindRejectOnce},
+		},
+	}
+	cases := []struct {
+		name string
+		resp sdk.RequestPermissionResponse
+	}{
+		{
+			name: "both_selected_and_cancelled_set",
+			resp: sdk.RequestPermissionResponse{
+				Outcome: sdk.RequestPermissionOutcome{
+					Selected:  &sdk.RequestPermissionOutcomeSelected{OptionId: "allow-1", Outcome: "selected"},
+					Cancelled: &sdk.RequestPermissionOutcomeCancelled{Outcome: "cancelled"},
+				},
+			},
+		},
+		{
+			name: "selected_empty_option_id",
+			resp: sdk.RequestPermissionResponse{
+				Outcome: sdk.NewRequestPermissionOutcomeSelected(""),
+			},
+		},
+		{
+			name: "selected_unoffered_option_id",
+			resp: sdk.RequestPermissionResponse{
+				Outcome: sdk.NewRequestPermissionOutcomeSelected("unknown-id"),
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := DefaultConnectionConfig()
+			cfg.PermissionHandler = PermissionHandlerFunc(func(context.Context, sdk.RequestPermissionRequest) (sdk.RequestPermissionResponse, error) {
+				return tc.resp, nil
+			})
+			c := NewClient(cfg)
+			if _, err := c.client.RequestPermission(context.Background(), req); err == nil {
+				t.Fatalf("expected error for invalid permission response %+v", tc.resp)
+			}
+		})
+	}
+}
+
+func TestTypedNilCallbacksFailClosed(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "file.txt")
+	if err := os.WriteFile(path, []byte("secret"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	var nilAuthFunc PathAuthorizerFunc
+	if err := nilAuthFunc.AuthorizePath(context.Background(), FileOpRead, path); !errors.Is(err, ErrPathDenied) {
+		t.Fatalf("nil PathAuthorizerFunc err = %v, want ErrPathDenied", err)
+	}
+
+	var nilPermFunc PermissionHandlerFunc
+	opts := []sdk.PermissionOption{
+		{OptionId: "allow-1", Name: "Allow once", Kind: sdk.PermissionOptionKindAllowOnce},
+		{OptionId: "reject-1", Name: "Reject once", Kind: sdk.PermissionOptionKindRejectOnce},
+	}
+	resp, err := nilPermFunc.HandlePermission(context.Background(), sdk.RequestPermissionRequest{Options: opts})
+	if err != nil {
+		t.Fatalf("nil PermissionHandlerFunc error: %v", err)
+	}
+	if resp.Outcome.Selected == nil || resp.Outcome.Selected.OptionId != "reject-1" {
+		t.Fatalf("nil PermissionHandlerFunc outcome = %+v, want selected reject-1", resp.Outcome)
+	}
+
+	recDir := installFakeACPServer(t)
+	var nilRootAuth *RootPathAuthorizer
+	cfg := DefaultConnectionConfig()
+	cfg.Cwd = dir
+	cfg.PathAuthorizer = nilAuthFunc
+	cfg.PermissionHandler = nilPermFunc
+	c := NewClient(cfg)
+	if _, err := c.client.ReadTextFile(context.Background(), sdk.ReadTextFileRequest{Path: path}); !errors.Is(err, ErrPathDenied) {
+		t.Fatalf("ReadTextFile with typed-nil authorizer err = %v, want ErrPathDenied", err)
+	}
+	if got, err := c.client.RequestPermission(context.Background(), sdk.RequestPermissionRequest{Options: opts}); err != nil || got.Outcome.Selected == nil || got.Outcome.Selected.OptionId != "reject-1" {
+		t.Fatalf("RequestPermission with typed-nil handler = (%+v, %v), want selected reject-1", got.Outcome, err)
+	}
+	if err := c.Connect(context.Background()); err != nil {
+		t.Fatalf("Connect with typed-nil callbacks: %v", err)
+	}
+	defer c.Close()
+
+	initBytes, err := os.ReadFile(filepath.Join(recDir, "init.json"))
+	if err != nil {
+		t.Fatalf("read init.json: %v", err)
+	}
+	var initRec recordedInit
+	if err := json.Unmarshal(initBytes, &initRec); err != nil {
+		t.Fatalf("unmarshal init.json: %v", err)
+	}
+	if initRec.ReadTextFile || initRec.WriteTextFile {
+		t.Fatalf("FS capabilities = (%v, %v), want (false, false) for typed-nil authorizer", initRec.ReadTextFile, initRec.WriteTextFile)
+	}
+
+	cfg2 := DefaultConnectionConfig()
+	cfg2.Cwd = dir
+	cfg2.PathAuthorizer = nilRootAuth
+	c2 := NewClient(cfg2)
+	if c2.config.PathAuthorizer != nil {
+		t.Fatal("expected typed-nil *RootPathAuthorizer to normalize to nil")
+	}
+}
+
+func TestWriteTextFileRejectsDirectoryAndReplacesAtomically(t *testing.T) {
+	dir := t.TempDir()
+	target := filepath.Join(dir, "existing.txt")
+	if err := os.WriteFile(target, []byte("old"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	subDir := filepath.Join(dir, "folder")
+	if err := os.Mkdir(subDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	auth, err := NewRootPathAuthorizer(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := DefaultConnectionConfig()
+	cfg.Cwd = dir
+	cfg.PathAuthorizer = auth
+	c := NewClient(cfg)
+
+	if _, err := c.client.WriteTextFile(context.Background(), sdk.WriteTextFileRequest{Path: subDir, Content: "x"}); err == nil {
+		t.Fatal("expected error writing to directory")
+	}
+
+	if _, err := c.client.WriteTextFile(context.Background(), sdk.WriteTextFileRequest{Path: target, Content: "new-content"}); err != nil {
+		t.Fatalf("WriteTextFile overwrite: %v", err)
+	}
+	got, err := os.ReadFile(target)
+	if err != nil || string(got) != "new-content" {
+		t.Fatalf("content = (%q, %v), want new-content", string(got), err)
+	}
+	if runtime.GOOS != "windows" {
+		info, err := os.Stat(target)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if info.Mode().Perm() != 0o600 {
+			t.Fatalf("mode = %o, want 0600 preserved", info.Mode().Perm())
+		}
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range entries {
+		if strings.HasPrefix(e.Name(), ".acp-tmp-") {
+			t.Fatalf("leftover temp file found: %s", e.Name())
+		}
+	}
+}
+
+func TestStreamMessageTerminalSendReturnsOnContextCancel(t *testing.T) {
+	installFakeACPServer(t)
+
+	cfg := DefaultConnectionConfig()
+	cfg.Cwd = t.TempDir()
+	c := NewClient(cfg)
+	defer c.Close()
+
+	if err := c.Connect(context.Background()); err != nil {
+		t.Fatalf("Connect: %v", err)
+	}
+
+	streamCtx, cancel := context.WithCancel(context.Background())
+	ch, err := c.StreamMessage(streamCtx, &MessageRequest{Message: "flood"})
+	if err != nil {
+		cancel()
+		t.Fatalf("StreamMessage(flood): %v", err)
+	}
+
+	// Wait until respChan is completely full without draining it.
+	fillDeadline := time.Now().Add(2 * time.Second)
+	for len(ch) < cap(ch) && time.Now().Before(fillDeadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if len(ch) < cap(ch) {
+		cancel()
+		t.Fatalf("expected respChan to fill (%d/%d)", len(ch), cap(ch))
+	}
+
+	// Cancel without reading; terminal error/done send must exit and run defer.
+	cancel()
+	kiroClient := c.client.(*KiroClient)
+	cleanupDeadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(cleanupDeadline) {
+		kiroClient.respMu.RLock()
+		cleared := kiroClient.streamDone == nil && kiroClient.respChan == nil
+		kiroClient.respMu.RUnlock()
+		if cleared {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatal("stream goroutine stayed blocked on terminal send after streamCtx cancellation")
+}
+
+func TestClearStreamSlotPreservesNewerStream(t *testing.T) {
+	k := &KiroClient{}
+	oldDone := make(chan struct{})
+	newDone := make(chan struct{})
+	newCh := make(chan *StreamingResponse, 1)
+
+	k.respChan = newCh
+	k.streamDone = newDone
+
+	k.clearStreamSlot(oldDone)
+	if k.respChan != newCh || k.streamDone != newDone {
+		t.Fatal("clearStreamSlot cleared a newer stream's channel")
+	}
+
+	k.clearStreamSlot(newDone)
+	if k.respChan != nil || k.streamDone != nil {
+		t.Fatal("clearStreamSlot failed to clear matching stream channel")
+	}
 }

@@ -54,8 +54,11 @@ type PathAuthorizer interface {
 // PathAuthorizerFunc adapts a plain function to PathAuthorizer.
 type PathAuthorizerFunc func(ctx context.Context, op FileOp, path string) error
 
-// AuthorizePath calls f(ctx, op, path).
+// AuthorizePath calls f(ctx, op, path), or denies access when f is nil.
 func (f PathAuthorizerFunc) AuthorizePath(ctx context.Context, op FileOp, path string) error {
+	if f == nil {
+		return fmt.Errorf("%w: no path authorizer configured", ErrPathDenied)
+	}
 	return f(ctx, op, path)
 }
 
@@ -68,8 +71,11 @@ type PermissionHandler interface {
 // PermissionHandlerFunc adapts a plain function to PermissionHandler.
 type PermissionHandlerFunc func(ctx context.Context, req acp.RequestPermissionRequest) (acp.RequestPermissionResponse, error)
 
-// HandlePermission calls f(ctx, req).
+// HandlePermission calls f(ctx, req), or denies by default when f is nil.
 func (f PermissionHandlerFunc) HandlePermission(ctx context.Context, req acp.RequestPermissionRequest) (acp.RequestPermissionResponse, error) {
+	if f == nil {
+		return defaultDenyPermission(req.Options), nil
+	}
 	return f(ctx, req)
 }
 

@@ -2,6 +2,8 @@ package acp
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -31,14 +33,16 @@ var newACPCommand = func(ctx context.Context, binary string, args []string) *exe
 
 // KiroACPClient implements the Client interface using the official ACP SDK.
 type KiroACPClient struct {
-	config    *ConnectionConfig
-	conn      *acp.ClientSideConnection
-	cmd       *exec.Cmd
-	stdin     io.WriteCloser
-	connected bool
-	mu        sync.RWMutex
-	client    acp.Client
-	sessionID string
+	config     *ConnectionConfig
+	conn       *acp.ClientSideConnection
+	cmd        *exec.Cmd
+	stdin      io.WriteCloser
+	procCancel context.CancelFunc
+	procDone   chan struct{}
+	connected  bool
+	mu         sync.RWMutex
+	client     acp.Client
+	sessionID  string
 }
 
 // KiroClient implements the acp.Client interface for permission, file, and session callbacks.
@@ -61,17 +65,33 @@ func (k *KiroClient) RequestPermission(ctx context.Context, params acp.RequestPe
 		if err != nil {
 			return acp.RequestPermissionResponse{}, err
 		}
-		if resp.Outcome.Selected == nil && resp.Outcome.Cancelled == nil {
-			return acp.RequestPermissionResponse{}, fmt.Errorf("invalid permission response: outcome must be selected or cancelled")
+		hasSelected := resp.Outcome.Selected != nil
+		hasCancelled := resp.Outcome.Cancelled != nil
+		if hasSelected == hasCancelled {
+			return acp.RequestPermissionResponse{}, fmt.Errorf("invalid permission response: outcome must be either selected or cancelled")
 		}
-		if err := resp.Validate(); err != nil {
-			return acp.RequestPermissionResponse{}, fmt.Errorf("invalid permission response: %w", err)
+		// acp.RequestPermissionResponse.Validate() is a no-op in acp-go-sdk v0.13.5,
+		// so verify that a selected optionId is non-empty and was offered.
+		if hasSelected {
+			optID := resp.Outcome.Selected.OptionId
+			if optID == "" || !hasPermissionOption(params.Options, optID) {
+				return acp.RequestPermissionResponse{}, fmt.Errorf("invalid permission response: option %q was not offered", optID)
+			}
 		}
 		return resp, nil
 	}
 
 	logging.Info("denying permission request by default (no permission handler configured)")
 	return defaultDenyPermission(params.Options), nil
+}
+
+func hasPermissionOption(options []acp.PermissionOption, id acp.PermissionOptionId) bool {
+	for _, opt := range options {
+		if opt.OptionId == id {
+			return true
+		}
+	}
+	return false
 }
 
 // defaultDenyPermission picks a reject option when offered, or cancels the prompt.
@@ -114,18 +134,46 @@ func (k *KiroClient) ReadTextFile(ctx context.Context, params acp.ReadTextFileRe
 		return acp.ReadTextFileResponse{}, err
 	}
 
-	f, err := os.Open(resolved)
+	lstat := os.Lstat
+	openFile := os.OpenFile
+	target := resolved
+	if rootAuth, ok := k.pathAuthorizer.(*RootPathAuthorizer); ok {
+		root, rel, err := rootAuth.openRootFor(resolved)
+		if err != nil {
+			return acp.ReadTextFileResponse{}, err
+		}
+		defer root.Close()
+		lstat = root.Lstat
+		openFile = root.OpenFile
+		target = rel
+	}
+	if err := ctx.Err(); err != nil {
+		return acp.ReadTextFileResponse{}, err
+	}
+
+	info, err := lstat(target)
+	if err != nil {
+		return acp.ReadTextFileResponse{}, fmt.Errorf("inspecting text file: %w", err)
+	}
+	if info.Mode()&os.ModeSymlink != 0 {
+		return acp.ReadTextFileResponse{}, fmt.Errorf("%w: refusing to read symlink %q", ErrPathDenied, params.Path)
+	}
+	if !info.Mode().IsRegular() {
+		return acp.ReadTextFileResponse{}, fmt.Errorf("reading text file: %q is not a regular file", params.Path)
+	}
+
+	f, err := openFile(target, os.O_RDONLY|openNoFollowNonBlock, 0)
 	if err != nil {
 		return acp.ReadTextFileResponse{}, fmt.Errorf("reading text file: %w", err)
 	}
 	defer f.Close()
 
-	info, err := f.Stat()
+	info, err = f.Stat()
 	if err != nil {
 		return acp.ReadTextFileResponse{}, fmt.Errorf("inspecting text file: %w", err)
 	}
-	if info.IsDir() {
-		return acp.ReadTextFileResponse{}, fmt.Errorf("reading text file: %q is a directory", params.Path)
+	if !info.Mode().IsRegular() {
+		return acp.ReadTextFileResponse{}, fmt.Errorf("reading text file: %q is not a regular file", params.Path)
 	}
 
 	data, err := io.ReadAll(io.LimitReader(f, maxTextFileBytes+1))
@@ -158,25 +206,86 @@ func (k *KiroClient) WriteTextFile(ctx context.Context, params acp.WriteTextFile
 		return acp.WriteTextFileResponse{}, err
 	}
 
-	if err := os.MkdirAll(filepath.Dir(resolved), 0o755); err != nil {
-		return acp.WriteTextFileResponse{}, fmt.Errorf("creating parent directory: %w", err)
+	var root *os.Root
+	rel := resolved
+	if rootAuth, ok := k.pathAuthorizer.(*RootPathAuthorizer); ok {
+		var openErr error
+		root, rel, openErr = rootAuth.openRootFor(resolved)
+		if openErr != nil {
+			return acp.WriteTextFileResponse{}, openErr
+		}
+		defer root.Close()
 	}
 
-	if info, statErr := os.Lstat(resolved); statErr == nil {
-		if info.Mode()&os.ModeSymlink != 0 {
-			return acp.WriteTextFileResponse{}, fmt.Errorf("%w: refusing to write through symlink %q", ErrPathDenied, params.Path)
-		}
-		if info.IsDir() {
-			return acp.WriteTextFileResponse{}, fmt.Errorf("writing text file: %q is a directory", params.Path)
-		}
-	} else if !errors.Is(statErr, os.ErrNotExist) {
-		return acp.WriteTextFileResponse{}, fmt.Errorf("inspecting target path: %w", statErr)
-	}
-
-	if err := os.WriteFile(resolved, []byte(params.Content), 0o644); err != nil {
-		return acp.WriteTextFileResponse{}, fmt.Errorf("writing text file: %w", err)
+	if err := writeRegularFile(ctx, root, rel, resolved, params.Path, []byte(params.Content)); err != nil {
+		return acp.WriteTextFileResponse{}, err
 	}
 	return acp.WriteTextFileResponse{}, nil
+}
+
+// writeRegularFile writes content to a temp file in the target directory and
+// renames it into place so concurrent readers never see a torn file.
+func writeRegularFile(ctx context.Context, root *os.Root, rel, fullPath, rawPath string, content []byte) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	lstat := os.Lstat
+	mkdirAll := os.MkdirAll
+	openFile := os.OpenFile
+	rename := os.Rename
+	remove := os.Remove
+	target := fullPath
+	if root != nil {
+		lstat = root.Lstat
+		mkdirAll = root.MkdirAll
+		openFile = root.OpenFile
+		rename = root.Rename
+		remove = root.Remove
+		target = rel
+	}
+
+	if dir := filepath.Dir(target); dir != "." {
+		if err := mkdirAll(dir, 0o755); err != nil {
+			return fmt.Errorf("creating parent directory: %w", err)
+		}
+	}
+
+	perm := os.FileMode(0o644)
+	if info, statErr := lstat(target); statErr == nil {
+		if info.Mode()&os.ModeSymlink != 0 {
+			return fmt.Errorf("%w: refusing to write through symlink %q", ErrPathDenied, rawPath)
+		}
+		if !info.Mode().IsRegular() {
+			return fmt.Errorf("writing text file: %q is not a regular file", rawPath)
+		}
+		perm = info.Mode().Perm()
+	} else if !errors.Is(statErr, os.ErrNotExist) {
+		return fmt.Errorf("inspecting target path: %w", statErr)
+	}
+
+	var rnd [16]byte
+	if _, err := rand.Read(rnd[:]); err != nil {
+		return fmt.Errorf("generating temp filename: %w", err)
+	}
+	tmpPath := filepath.Join(filepath.Dir(target), ".acp-tmp-"+hex.EncodeToString(rnd[:]))
+	f, err := openFile(tmpPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY|openNoFollowNonBlock, perm)
+	if err != nil {
+		return fmt.Errorf("creating temp file: %w", err)
+	}
+	if _, err := f.Write(content); err != nil {
+		_ = f.Close()
+		_ = remove(tmpPath)
+		return fmt.Errorf("writing text file: %w", err)
+	}
+	if err := f.Close(); err != nil {
+		_ = remove(tmpPath)
+		return fmt.Errorf("closing temp file: %w", err)
+	}
+	if err := rename(tmpPath, target); err != nil {
+		_ = remove(tmpPath)
+		return fmt.Errorf("replacing text file: %w", err)
+	}
+	return nil
 }
 
 // sliceLines returns the requested 1-based line range while keeping original line endings.
@@ -196,7 +305,7 @@ func sliceLines(content string, line, limit *int) string {
 		return ""
 	}
 	end := len(lines)
-	if limit != nil && start+*limit < end {
+	if limit != nil && *limit < end-start {
 		end = start + *limit
 	}
 	return strings.Join(lines[start:end], "")
@@ -292,6 +401,8 @@ func NewClient(config *ConnectionConfig) *KiroACPClient {
 	if len(config.Env) > 0 {
 		cfgCopy.Env = append([]string(nil), config.Env...)
 	}
+	cfgCopy.PathAuthorizer = normalizePathAuthorizer(cfgCopy.PathAuthorizer)
+	cfgCopy.PermissionHandler = normalizePermissionHandler(cfgCopy.PermissionHandler)
 
 	return &KiroACPClient{
 		config:    &cfgCopy,
@@ -301,6 +412,27 @@ func NewClient(config *ConnectionConfig) *KiroACPClient {
 			permissionHandler: cfgCopy.PermissionHandler,
 		},
 	}
+}
+
+func normalizePathAuthorizer(a PathAuthorizer) PathAuthorizer {
+	switch v := a.(type) {
+	case PathAuthorizerFunc:
+		if v == nil {
+			return nil
+		}
+	case *RootPathAuthorizer:
+		if v == nil {
+			return nil
+		}
+	}
+	return a
+}
+
+func normalizePermissionHandler(h PermissionHandler) PermissionHandler {
+	if v, ok := h.(PermissionHandlerFunc); ok && v == nil {
+		return nil
+	}
+	return h
 }
 
 // command builds, without starting it, the `agy acp` subprocess for the configured
@@ -378,19 +510,27 @@ func (c *KiroACPClient) Connect(ctx context.Context) error {
 		logging.Warn("already connected to ACP", "agent", c.config.Agent)
 		return ErrAlreadyConnected
 	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 
-	cmd := c.command(ctx)
+	// Give the subprocess its own lifetime context so a caller's per-turn context
+	// ending does not kill the live ACP connection; Disconnect cancels it on forced exit.
+	procCtx, procCancel := context.WithCancel(context.Background())
+	cmd := c.command(procCtx)
 
 	// Get pipes for stdin/stdout communication
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
+		procCancel()
 		logging.Error("failed to create stdin pipe", "agent", c.config.Agent, "error", err)
 		return fmt.Errorf("failed to create stdin pipe: %w", err)
 	}
 
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
-		stdin.Close()
+		_ = stdin.Close()
+		procCancel()
 		logging.Error("failed to create stdout pipe", "agent", c.config.Agent, "error", err)
 		return fmt.Errorf("failed to create stdout pipe: %w", err)
 	}
@@ -398,8 +538,9 @@ func (c *KiroACPClient) Connect(ctx context.Context) error {
 	logging.Debug("starting agy acp process", "binary", binary, "agent", c.config.Agent)
 
 	if err := cmd.Start(); err != nil {
-		stdin.Close()
-		stdout.Close()
+		_ = stdin.Close()
+		_ = stdout.Close()
+		procCancel()
 		logging.Error("failed to start agy acp", "binary", binary, "agent", c.config.Agent, "error", err)
 		return fmt.Errorf("failed to start agy acp: %w", err)
 	}
@@ -408,8 +549,15 @@ func (c *KiroACPClient) Connect(ctx context.Context) error {
 
 	conn := acp.NewClientSideConnection(c.client, stdin, stdout)
 
+	initCtx := ctx
+	if c.config.ConnectionTimeout > 0 {
+		var initCancel context.CancelFunc
+		initCtx, initCancel = context.WithTimeout(ctx, c.config.ConnectionTimeout)
+		defer initCancel()
+	}
+
 	allowFS := c.config.PathAuthorizer != nil
-	_, err = conn.Initialize(ctx, acp.InitializeRequest{
+	_, err = conn.Initialize(initCtx, acp.InitializeRequest{
 		ProtocolVersion: acp.ProtocolVersionNumber,
 		ClientCapabilities: acp.ClientCapabilities{
 			Fs: acp.FileSystemCapabilities{
@@ -420,77 +568,117 @@ func (c *KiroACPClient) Connect(ctx context.Context) error {
 	})
 	if err != nil {
 		_ = stdin.Close()
+		procCancel()
 		_ = cmd.Process.Kill()
 		_ = cmd.Wait()
+		if ctxErr := initCtx.Err(); ctxErr != nil && !errors.Is(err, ctxErr) {
+			err = fmt.Errorf("%w: %w", ctxErr, err)
+		}
 		logging.Error("failed to initialize ACP connection", "agent", c.config.Agent, "error", err)
 		return fmt.Errorf("failed to initialize ACP connection: %w", err)
 	}
 
+	procDone := make(chan struct{})
 	c.conn = conn
 	c.cmd = cmd
 	c.stdin = stdin
+	c.procCancel = procCancel
+	c.procDone = procDone
 	c.connected = true
+
+	go c.watchProcess(cmd, stdin, procCancel, procDone)
 
 	logging.Info("ACP connection established successfully", "agent", c.config.Agent)
 	return nil
 }
 
+// watchProcess waits for the ACP subprocess to exit, releases its context, and
+// clears connection state if this process is still the active connection.
+func (c *KiroACPClient) watchProcess(cmd *exec.Cmd, stdin io.WriteCloser, procCancel context.CancelFunc, procDone chan struct{}) {
+	defer close(procDone)
+	if err := cmd.Wait(); err != nil {
+		logging.Warn("ACP process exited with error", "error", err)
+	} else {
+		logging.Debug("ACP process exited gracefully")
+	}
+	procCancel()
+	_ = stdin.Close()
+
+	c.mu.Lock()
+	if c.cmd == cmd {
+		c.cmd = nil
+		c.conn = nil
+		c.stdin = nil
+		c.procCancel = nil
+		c.procDone = nil
+		c.sessionID = ""
+		c.connected = false
+	}
+	c.mu.Unlock()
+}
+
 // Disconnect closes the connection to the ACP server.
 func (c *KiroACPClient) Disconnect() error {
 	c.mu.Lock()
-	defer c.mu.Unlock()
-
 	logging.Info("disconnecting ACP connection")
 
 	if !c.connected {
+		c.mu.Unlock()
 		logging.Debug("already disconnected")
 		return nil
 	}
 
-	if c.stdin != nil {
-		_ = c.stdin.Close()
-		c.stdin = nil
+	cmd := c.cmd
+	stdin := c.stdin
+	procCancel := c.procCancel
+	procDone := c.procDone
+
+	c.cmd = nil
+	c.conn = nil
+	c.stdin = nil
+	c.procCancel = nil
+	c.procDone = nil
+	c.sessionID = ""
+	c.connected = false
+	// Release c.mu before waiting so watchProcess cannot deadlock clearing state.
+	c.mu.Unlock()
+
+	if stdin != nil {
+		_ = stdin.Close()
 	}
 
-	if c.cmd != nil && c.cmd.Process != nil {
-		logging.Debug("terminating ACP process", "pid", c.cmd.Process.Pid)
-
-		done := make(chan error, 1)
-		go func() {
-			done <- c.cmd.Wait()
-		}()
+	if cmd != nil && cmd.Process != nil && procDone != nil {
+		logging.Debug("terminating ACP process", "pid", cmd.Process.Pid)
 
 		// Closing stdin lets the ACP server exit cleanly on EOF across all OSes.
 		// Signal SIGTERM as a follow-up on platforms that support it.
-		if err := c.cmd.Process.Signal(syscall.SIGTERM); err != nil {
+		if err := cmd.Process.Signal(syscall.SIGTERM); err != nil {
 			// On Windows, SIGTERM is unsupported; give EOF a brief moment before Kill.
 			select {
-			case <-done:
+			case <-procDone:
 			case <-time.After(250 * time.Millisecond):
-				_ = c.cmd.Process.Kill()
-				<-done
+				if procCancel != nil {
+					procCancel()
+				}
+				_ = cmd.Process.Kill()
+				<-procDone
 			}
 		} else {
 			select {
-			case err := <-done:
-				if err != nil {
-					logging.Warn("process exited with error", "error", err)
-				} else {
-					logging.Debug("process exited gracefully")
-				}
+			case <-procDone:
+				logging.Debug("process exited gracefully")
 			case <-time.After(3 * time.Second):
 				logging.Warn("graceful shutdown timeout, force killing process")
-				_ = c.cmd.Process.Kill()
-				<-done
+				if procCancel != nil {
+					procCancel()
+				}
+				_ = cmd.Process.Kill()
+				<-procDone
 			}
 		}
-
-		c.cmd = nil
+	} else if procCancel != nil {
+		procCancel()
 	}
-
-	c.conn = nil
-	c.sessionID = ""
-	c.connected = false
 
 	logging.Info("ACP connection closed")
 	return nil
@@ -647,10 +835,7 @@ func (c *KiroACPClient) StreamMessage(ctx context.Context, req *MessageRequest) 
 				// Close streamDone first to unblock any active SessionUpdate send,
 				// then take the write lock so no sender can touch respChan after close.
 				close(streamDone)
-				kiroClient.respMu.Lock()
-				kiroClient.respChan = nil
-				kiroClient.streamDone = nil
-				kiroClient.respMu.Unlock()
+				kiroClient.clearStreamSlot(streamDone)
 			}()
 		}
 
@@ -669,10 +854,13 @@ func (c *KiroACPClient) StreamMessage(ctx context.Context, req *MessageRequest) 
 		})
 		if promptErr != nil {
 			logging.Error("streaming prompt failed", "session_id", sessionID, "error", promptErr)
-			respChan <- &StreamingResponse{
+			select {
+			case respChan <- &StreamingResponse{
 				Type:      "error",
 				Error:     fmt.Sprintf("failed to send prompt: %v", promptErr),
 				Timestamp: time.Now(),
+			}:
+			case <-streamCtx.Done():
 			}
 			return
 		}
@@ -681,14 +869,27 @@ func (c *KiroACPClient) StreamMessage(ctx context.Context, req *MessageRequest) 
 		// callbacks (which forward text chunks to respChan) have completed
 		// by the time Prompt() returns. Send the completion signal.
 		logging.Info("streaming completed", "session_id", sessionID)
-		respChan <- &StreamingResponse{
+		select {
+		case respChan <- &StreamingResponse{
 			Type:      "done",
 			Content:   "",
 			Timestamp: time.Now(),
+		}:
+		case <-streamCtx.Done():
 		}
 	}()
 
 	return respChan, nil
+}
+
+// clearStreamSlot clears the active stream channel only if streamDone still owns it.
+func (k *KiroClient) clearStreamSlot(streamDone <-chan struct{}) {
+	k.respMu.Lock()
+	if k.streamDone == streamDone {
+		k.respChan = nil
+		k.streamDone = nil
+	}
+	k.respMu.Unlock()
 }
 
 // Close closes the client and cleans up resources.

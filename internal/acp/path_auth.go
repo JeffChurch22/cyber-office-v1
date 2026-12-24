@@ -61,6 +61,30 @@ func (a *RootPathAuthorizer) AuthorizePath(ctx context.Context, _ FileOp, path s
 	return fmt.Errorf("%w: %q is outside allowed folders", ErrPathDenied, path)
 }
 
+// openRootFor opens the matching allowed root with os.OpenRoot and returns the
+// root handle along with resolved's path relative to that root.
+func (a *RootPathAuthorizer) openRootFor(resolved string) (*os.Root, string, error) {
+	if a == nil || len(a.roots) == 0 {
+		return nil, "", fmt.Errorf("%w: no allowed roots configured", ErrPathDenied)
+	}
+	for _, root := range a.roots {
+		if !isWithinRoot(root, resolved) {
+			continue
+		}
+		r, err := os.OpenRoot(root)
+		if err != nil {
+			return nil, "", fmt.Errorf("opening allowed root: %w", err)
+		}
+		rel, err := filepath.Rel(root, resolved)
+		if err != nil {
+			_ = r.Close()
+			return nil, "", fmt.Errorf("%w: resolving relative path: %v", ErrPathDenied, err)
+		}
+		return r, rel, nil
+	}
+	return nil, "", fmt.Errorf("%w: %q is outside allowed folders", ErrPathDenied, resolved)
+}
+
 // resolvePath converts an absolute path into its cleaned, symlink-resolved path.
 // It walks components left to right so symlink + `..` tricks and dangling symlinks
 // resolve to their real destination before authorization checks run.
@@ -94,6 +118,9 @@ func resolvePath(raw string) (string, error) {
 
 		next := filepath.Join(cur, seg)
 		info, err := os.Lstat(next)
+		if err == nil && info.Mode()&os.ModeIrregular != 0 {
+			return "", fmt.Errorf("%w: unsupported reparse point or irregular path component %q in %q", ErrPathDenied, next, raw)
+		}
 		if err == nil && info.Mode()&os.ModeSymlink != 0 {
 			symlinkCount++
 			if symlinkCount > maxSymlinkDepth {
