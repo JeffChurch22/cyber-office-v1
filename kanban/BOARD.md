@@ -47,38 +47,38 @@
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | ---: | :--- |
 | [CO-001](tickets/CO-001-fork-jbrinkman-kairon-establish-cyber-office-repo-layout.md) | Fork jbrinkman/kairon & Establish Cyber Office Repo Layout | `M0` | Platform & Harness | `P0` | `Standard` | Backend Lead | `gemini-4-hydrogen-medium` | 2 | — |
 | [CO-002](tickets/CO-002-implement-agy-headless-inference-backend-internal-inference-agyc.md) | Implement agy Headless Inference Backend (internal/inference/agycli.go) | `M0` | Platform & Harness | `P0` | `Architectural` | Backend Lead | `gemini-4-neon-high` | 5 | CO-001 |
-| [CO-003](tickets/CO-003-warm-multi-turn-stream-session-adapter-agy-input-format-stream-j.md) | Warm Multi-Turn Stream Session Adapter (agy --input-format stream-json) | `M0` | Platform & Harness | `P0` | `Architectural` | Backend Lead | `gemini-4-neon-high` | 5 | CO-002 |
-| [CO-004](tickets/CO-004-port-acp-interactive-client-from-kiro-cli-acp-to-agy-acp-interna.md) | Port ACP Interactive Client from kiro-cli acp to agy acp (internal/acp/client.go) | `M0` | Platform & Harness | `P0` | `Architectural` | Backend Lead | `gemini-4-neon-high` | 5 | CO-001 |
-| [CO-005](tickets/CO-005-migrate-worker-manager-unattended-intake-spawners-to-agy.md) | Migrate Worker Manager & Unattended Intake Spawners to agy | `M0` | Platform & Harness | `P0` | `Standard` | Backend Lead | `gemini-4-neon-medium` | 5 | CO-002, CO-003 |
-| [CO-006](tickets/CO-006-subscription-quota-monitor-dept-budgets-gemini-4-shadow-pricing.md) | Subscription Quota Monitor, Dept Budgets & Gemini 4 Shadow Pricing | `M0` | Platform & Harness | `P1` | `Standard` | Staff (Down-Tier) | `gemini-4-hydrogen-medium` | 3 | CO-002 |
-| [CO-007](tickets/CO-007-sqlite-office-state-store-append-only-event-log-internal-store.md) | SQLite Office State Store & Append-Only Event Log (internal/store/) | `M1` | Governance & State | `P0` | `Architectural` | Architect | `gemini-4-carbon-high` | 5 | CO-001 |
-| [CO-008](tickets/CO-008-three-way-territory-guard-personal-project-handoff-tray.md) | Three-Way Territory Guard (Personal / Project / Handoff Tray) | `M1` | Governance & State | `P0` | `Architectural` | Backend Lead | `gemini-4-neon-high` | 5 | CO-005, CO-007 |
-| [CO-009](tickets/CO-009-git-worktree-handoff-tray-deterministic-qa-gated-merge-service.md) | Git Worktree Handoff Tray & Deterministic QA-Gated Merge Service | `M1` | Governance & State | `P0` | `Standard` | Backend Lead | `gemini-4-neon-medium` | 5 | CO-008 |
-| [CO-010](tickets/CO-010-contractor-ephemeral-hot-desk-ticket-close-access-revocation.md) | Contractor Ephemeral Hot-Desk & Ticket-Close Access Revocation | `M1` | Governance & State | `P1` | `Standard` | Staff (Down-Tier) | `gemini-4-hydrogen-medium` | 3 | CO-008 |
-| [CO-011](tickets/CO-011-permanent-seat-succession-engine-inherit-archive-selective.md) | Permanent Seat Succession Engine (Inherit / Archive / Selective) | `M1` | Governance & State | `P1` | `Standard` | Backend Lead | `gemini-4-hydrogen-medium` | 3 | CO-007, CO-008 |
-| [CO-012](tickets/CO-012-machine-enforced-role-charter-schema-kiro-agents-compiler.md) | Machine-Enforced Role Charter Schema & .kiro -> .agents Compiler | `M2` | Charters & Audit Firm | `P0` | `Architectural` | Architect | `gemini-4-carbon-high` | 5 | CO-005, CO-008 |
-| [CO-013](tickets/CO-013-boss-orchestrator-charter-cheap-tier-decision-helpers-krew-lead.md) | Boss / Orchestrator Charter & Cheap-Tier Decision Helpers (krew-lead Evolution) | `M2` | Charters & Audit Firm | `P0` | `Architectural` | Boss | `gemini-4-carbon-high` | 5 | CO-012 |
-| [CO-014](tickets/CO-014-qa-verifier-charter-un-overrulable-veto-invariant-validator-evol.md) | QA Verifier Charter & Un-Overrulable Veto Invariant (validator Evolution) | `M2` | Charters & Audit Firm | `P0` | `Architectural` | QA Verifier | `gemini-4-neon-high` | 5 | CO-009, CO-012 |
-| [CO-015](tickets/CO-015-architect-spec-charter-non-mergeable-prototype-sandbox.md) | Architect / Spec Charter & Non-Mergeable Prototype Sandbox | `M2` | Charters & Audit Firm | `P1` | `Standard` | Architect | `gemini-4-carbon-high` | 3 | CO-012 |
-| [CO-016](tickets/CO-016-working-department-leads-staff-tiered-delegation-engine.md) | Working Department Leads, Staff & Tiered Delegation Engine | `M2` | Charters & Audit Firm | `P0` | `Standard` | Backend Lead | `gemini-4-neon-high` | 5 | CO-012, CO-013, CO-014 |
-| [CO-017](tickets/CO-017-ceo-knock-gate-budget-debt-ledger-boss-has-a-word-workflow.md) | CEO Knock Gate, Budget/Debt Ledger & 'Boss Has a Word' Workflow | `M2` | Charters & Audit Firm | `P0` | `Architectural` | Backend Lead | `gemini-4-neon-high` | 5 | CO-007, CO-013 |
-| [CO-018](tickets/CO-018-unified-three-board-projection-engine-roll-up-company-department.md) | Unified Three-Board Projection Engine (Roll-Up, Company & Department Boards) | `M3` | Charters & Audit Firm | `P0` | `Standard` | Backend Lead | `gemini-4-hydrogen-medium` | 3 | CO-007, CO-009 |
-| [CO-019](tickets/CO-019-zero-cost-away-staging-exception-based-standup-briefing-generato.md) | Zero-Cost Away Staging & Exception-Based Standup Briefing Generator | `M3` | Charters & Audit Firm | `P1` | `Standard` | Backend Lead | `gemini-4-hydrogen-medium` | 3 | CO-007, CO-018 |
-| [CO-020](tickets/CO-020-private-room-ad-hoc-multi-agent-meeting-coordinator.md) | Private Room Ad-Hoc Multi-Agent Meeting Coordinator | `M3` | Charters & Audit Firm | `P2` | `Standard` | Staff (Down-Tier) | `gemini-4-hydrogen-medium` | 3 | CO-003, CO-018 |
-| [CO-021](tickets/CO-021-frozen-sha-ticket-replay-candidate-model-shadow-trial-runner.md) | Frozen-SHA Ticket Replay & Candidate Model Shadow-Trial Runner | `M3` | Charters & Audit Firm | `P1` | `Architectural` | QA Verifier | `gemini-4-neon-high` | 5 | CO-006, CO-009, CO-014 |
-| [CO-022](tickets/CO-022-two-person-outside-audit-firm-blind-fresh-eyes-returning-auditor.md) | Two-Person Outside Audit Firm (Blind Fresh-Eyes + Returning Auditor) | `M3` | Charters & Audit Firm | `P1` | `Architectural` | Outside Audit Firm | `gemini-4-carbon-high` | 5 | CO-011, CO-012, CO-021 |
-| [CO-023](tickets/CO-023-office-http-websocket-daemon-kairon-office-serve.md) | Office HTTP + WebSocket Daemon (kairon office serve) | `M4` | Daemon & Takeover API | `P0` | `Architectural` | Backend Lead | `gemini-4-neon-high` | 5 | CO-004, CO-017, CO-018, CO-019 |
-| [CO-024](tickets/CO-024-workstation-staged-surface-publisher-preview-proxy.md) | Workstation Staged-Surface Publisher & Preview Proxy | `M4` | Daemon & Takeover API | `P0` | `Standard` | Backend Lead | `gemini-4-hydrogen-medium` | 3 | CO-023 |
-| [CO-025](tickets/CO-025-explicit-fpv-control-takeover-diff-attribution-behavior-mode-ses.md) | Explicit FPV Control Takeover, Diff Attribution & Behavior-Mode Session Bridge | `M4` | Daemon & Takeover API | `P0` | `Architectural` | Backend Lead | `gemini-4-neon-high` | 8 | CO-004, CO-023, CO-024 |
-| [CO-026](tickets/CO-026-scaffold-webxr-ready-pc-spatial-shell-web-vite-react-ts-r3f.md) | Scaffold WebXR-Ready PC Spatial Shell (web/ — Vite + React + TS + R3F) | `M5` | Spatial Shell & FPV UI | `P0` | `Architectural` | Frontend Lead | `gemini-4-neon-high` | 5 | CO-001, CO-023 |
-| [CO-027](tickets/CO-027-build-office-spatial-layout-commons-clusters-private-rooms-ceo-o.md) | Build Office Spatial Layout: Commons, Clusters, Private Rooms & CEO Office | `M5` | Spatial Shell & FPV UI | `P0` | `Standard` | Frontend Lead | `gemini-4-neon-medium` | 5 | CO-026 |
-| [CO-028](tickets/CO-028-in-world-diegetic-wall-kanban-boards-roll-up-company-department.md) | In-World Diegetic Wall Kanban Boards (Roll-Up, Company & Department) | `M5` | Spatial Shell & FPV UI | `P0` | `Standard` | Frontend Lead | `gemini-4-hydrogen-high` | 5 | CO-018, CO-027 |
-| [CO-029](tickets/CO-029-gta-5-style-sit-down-fpv-workstation-mode-embedded-monaco-previe.md) | GTA 5-Style Sit-Down FPV Workstation Mode & Embedded Monaco/Preview | `M5` | Spatial Shell & FPV UI | `P0` | `Architectural` | Frontend Lead | `gemini-4-neon-high` | 8 | CO-024, CO-027 |
-| [CO-030](tickets/CO-030-live-takeover-hud-zero-friction-watch-narrate-step-away-switcher.md) | Live Takeover HUD & Zero-Friction 'Watch / Narrate / Step Away' Switcher | `M5` | Spatial Shell & FPV UI | `P0` | `Standard` | Frontend Lead | `gemini-4-neon-medium` | 5 | CO-025, CO-029 |
-| [CO-031](tickets/CO-031-ceo-office-command-suite-open-door-signal-audit-succession-desk.md) | CEO Office Command Suite, Open-Door Signal & Audit/Succession Desk | `M5` | Spatial Shell & FPV UI | `P1` | `Standard` | Frontend Lead | `gemini-4-hydrogen-high` | 5 | CO-017, CO-022, CO-028, CO-029 |
-| [CO-032](tickets/CO-032-end-to-end-v1-job-lifecycle-proof-boss-tiered-lead-fpv-qa-pass.md) | End-to-End v1 Job Lifecycle Proof (Boss -> Tiered Lead -> FPV -> QA Pass) | `M6` | QA & Launch Gate | `P0` | `Architectural` | QA Verifier | `gemini-4-neon-high` | 5 | CO-014, CO-016, CO-030, CO-031 |
-| [CO-033](tickets/CO-033-governance-territory-knock-budget-red-team-suite.md) | Governance, Territory & Knock-Budget Red-Team Suite | `M6` | QA & Launch Gate | `P0` | `Architectural` | QA Verifier | `gemini-4-carbon-high` | 5 | CO-010, CO-017, CO-022, CO-032 |
-| [CO-034](tickets/CO-034-single-command-kairon-office-up-launcher-cold-restart-proof-v1-r.md) | Single-Command kairon office up Launcher, Cold-Restart Proof & v1 Runbook | `M6` | QA & Launch Gate | `P1` | `Standard` | Boss | `gemini-4-hydrogen-medium` | 3 | CO-032, CO-033 |
+| [CO-003](tickets/CO-003-keep-agy-sessions-open-across-turns-stream-json.md) | Keep agy Sessions Open Across Turns (stream-json) | `M0` | Platform & Harness | `P0` | `Architectural` | Backend Lead | `gemini-4-neon-high` | 5 | CO-002 |
+| [CO-004](tickets/CO-004-switch-live-agent-chat-from-kiro-cli-to-agy-acp-client.md) | Switch Live Agent Chat from kiro-cli to agy (ACP Client) | `M0` | Platform & Harness | `P0` | `Architectural` | Backend Lead | `gemini-4-neon-high` | 5 | CO-001 |
+| [CO-005](tickets/CO-005-switch-worker-and-intake-spawners-to-agy.md) | Switch Worker and Intake Spawners to agy | `M0` | Platform & Harness | `P0` | `Standard` | Backend Lead | `gemini-4-neon-medium` | 5 | CO-002, CO-003 |
+| [CO-006](tickets/CO-006-track-quota-department-budgets-and-gemini-4-cost-estimates.md) | Track Quota, Department Budgets, and Gemini 4 Cost Estimates | `M0` | Platform & Harness | `P1` | `Standard` | Staff (Down-Tier) | `gemini-4-hydrogen-medium` | 3 | CO-002 |
+| [CO-007](tickets/CO-007-add-sqlite-state-database-and-append-only-event-log.md) | Add SQLite State Database and Append-Only Event Log | `M1` | Governance & State | `P0` | `Architectural` | Architect | `gemini-4-carbon-high` | 5 | CO-001 |
+| [CO-008](tickets/CO-008-enforce-three-way-file-ownership-rules.md) | Enforce Three-Way File Ownership Rules | `M1` | Governance & State | `P0` | `Architectural` | Backend Lead | `gemini-4-neon-high` | 5 | CO-005, CO-007 |
+| [CO-009](tickets/CO-009-build-git-handoff-tray-and-qa-gated-merge-service.md) | Build Git Handoff Tray and QA-Gated Merge Service | `M1` | Governance & State | `P0` | `Standard` | Backend Lead | `gemini-4-neon-medium` | 5 | CO-008 |
+| [CO-010](tickets/CO-010-give-contractors-temporary-desks-and-revoke-access-on-close.md) | Give Contractors Temporary Desks and Revoke Access on Close | `M1` | Governance & State | `P1` | `Standard` | Staff (Down-Tier) | `gemini-4-hydrogen-medium` | 3 | CO-008 |
+| [CO-011](tickets/CO-011-add-agent-succession-modes-inherit-archive-or-selective.md) | Add Agent Succession Modes (Inherit, Archive, or Selective) | `M1` | Governance & State | `P1` | `Standard` | Backend Lead | `gemini-4-hydrogen-medium` | 3 | CO-007, CO-008 |
+| [CO-012](tickets/CO-012-define-role-charters-and-compile-them-to-antigravity-agents.md) | Define Role Charters and Compile Them to Antigravity Agents | `M2` | Charters & Audit Firm | `P0` | `Architectural` | Architect | `gemini-4-carbon-high` | 5 | CO-005, CO-008 |
+| [CO-013](tickets/CO-013-create-boss-orchestrator-charter-and-6-cheap-decision-helpers.md) | Create Boss / Orchestrator Charter and 6 Cheap Decision Helpers | `M2` | Charters & Audit Firm | `P0` | `Architectural` | Boss | `gemini-4-carbon-high` | 5 | CO-012 |
+| [CO-014](tickets/CO-014-create-qa-verifier-charter-with-un-overrulable-veto.md) | Create QA Verifier Charter with Un-Overrulable Veto | `M2` | Charters & Audit Firm | `P0` | `Architectural` | QA Verifier | `gemini-4-neon-high` | 5 | CO-009, CO-012 |
+| [CO-015](tickets/CO-015-create-architect-spec-charter-and-non-mergeable-sandbox.md) | Create Architect / Spec Charter and Non-Mergeable Sandbox | `M2` | Charters & Audit Firm | `P1` | `Standard` | Architect | `gemini-4-carbon-high` | 3 | CO-012 |
+| [CO-016](tickets/CO-016-add-department-leads-staff-charters-and-tiered-delegation.md) | Add Department Leads, Staff Charters, and Tiered Delegation | `M2` | Charters & Audit Firm | `P0` | `Standard` | Backend Lead | `gemini-4-neon-high` | 5 | CO-012, CO-013, CO-014 |
+| [CO-017](tickets/CO-017-add-ceo-knock-gate-debt-ledger-and-boss-has-a-word.md) | Add CEO Knock Gate, Debt Ledger, and 'Boss Has a Word' | `M2` | Charters & Audit Firm | `P0` | `Architectural` | Backend Lead | `gemini-4-neon-high` | 5 | CO-007, CO-013 |
+| [CO-018](tickets/CO-018-build-three-board-view-engine-roll-up-company-and-department.md) | Build Three-Board View Engine (Roll-Up, Company, and Department) | `M3` | Charters & Audit Firm | `P0` | `Standard` | Backend Lead | `gemini-4-hydrogen-medium` | 3 | CO-007, CO-009 |
+| [CO-019](tickets/CO-019-add-zero-cost-away-staging-and-standup-briefing.md) | Add Zero-Cost Away Staging and Standup Briefing | `M3` | Charters & Audit Firm | `P1` | `Standard` | Backend Lead | `gemini-4-hydrogen-medium` | 3 | CO-007, CO-018 |
+| [CO-020](tickets/CO-020-add-private-room-ad-hoc-meeting-runner.md) | Add Private Room Ad-Hoc Meeting Runner | `M3` | Charters & Audit Firm | `P2` | `Standard` | Staff (Down-Tier) | `gemini-4-hydrogen-medium` | 3 | CO-003, CO-018 |
+| [CO-021](tickets/CO-021-replay-finished-tickets-to-shadow-test-new-models.md) | Replay Finished Tickets to Shadow-Test New Models | `M3` | Charters & Audit Firm | `P1` | `Architectural` | QA Verifier | `gemini-4-neon-high` | 5 | CO-006, CO-009, CO-014 |
+| [CO-022](tickets/CO-022-build-two-person-outside-audit-firm-blind-returning.md) | Build Two-Person Outside Audit Firm (Blind + Returning) | `M3` | Charters & Audit Firm | `P1` | `Architectural` | Outside Audit Firm | `gemini-4-carbon-high` | 5 | CO-011, CO-012, CO-021 |
+| [CO-023](tickets/CO-023-build-local-office-server-and-websocket-daemon-kairon-office-ser.md) | Build Local Office Server and WebSocket Daemon (kairon office serve) | `M4` | Daemon & Takeover API | `P0` | `Architectural` | Backend Lead | `gemini-4-neon-high` | 5 | CO-004, CO-017, CO-018, CO-019 |
+| [CO-024](tickets/CO-024-stage-desk-screen-content-and-safe-preview-proxy.md) | Stage Desk Screen Content and Safe Preview Proxy | `M4` | Daemon & Takeover API | `P0` | `Standard` | Backend Lead | `gemini-4-hydrogen-medium` | 3 | CO-023 |
+| [CO-025](tickets/CO-025-add-desk-control-takeover-diff-attribution-and-watch-modes.md) | Add Desk Control Takeover, Diff Attribution, and Watch Modes | `M4` | Daemon & Takeover API | `P0` | `Architectural` | Backend Lead | `gemini-4-neon-high` | 8 | CO-004, CO-023, CO-024 |
+| [CO-026](tickets/CO-026-set-up-3d-office-web-app-with-2d-low-power-toggle-web.md) | Set Up 3D Office Web App with 2D Low-Power Toggle (web/) | `M5` | Spatial Shell & FPV UI | `P0` | `Architectural` | Frontend Lead | `gemini-4-neon-high` | 5 | CO-001, CO-023 |
+| [CO-027](tickets/CO-027-build-3d-office-layout-and-floor-plan-editor.md) | Build 3D Office Layout and Floor-Plan Editor | `M5` | Spatial Shell & FPV UI | `P0` | `Standard` | Frontend Lead | `gemini-4-neon-medium` | 5 | CO-026 |
+| [CO-028](tickets/CO-028-mount-readable-kanban-boards-on-the-3d-office-walls.md) | Mount Readable Kanban Boards on the 3D Office Walls | `M5` | Spatial Shell & FPV UI | `P0` | `Standard` | Frontend Lead | `gemini-4-hydrogen-high` | 5 | CO-018, CO-027 |
+| [CO-029](tickets/CO-029-add-gta-style-sit-down-desk-view-with-code-editor-and-preview.md) | Add GTA-Style Sit-Down Desk View with Code Editor and Preview | `M5` | Spatial Shell & FPV UI | `P0` | `Architectural` | Frontend Lead | `gemini-4-neon-high` | 8 | CO-024, CO-027 |
+| [CO-030](tickets/CO-030-add-live-takeover-controls-and-watch-narrate-step-away-switcher.md) | Add Live Takeover Controls and Watch/Narrate/Step-Away Switcher | `M5` | Spatial Shell & FPV UI | `P0` | `Standard` | Frontend Lead | `gemini-4-neon-medium` | 5 | CO-025, CO-029 |
+| [CO-031](tickets/CO-031-build-ceo-office-console-door-toggle-and-audit-succession-desk.md) | Build CEO Office Console, Door Toggle, and Audit/Succession Desk | `M5` | Spatial Shell & FPV UI | `P1` | `Standard` | Frontend Lead | `gemini-4-hydrogen-high` | 5 | CO-017, CO-022, CO-028, CO-029 |
+| [CO-032](tickets/CO-032-prove-the-full-v1-job-flow-end-to-end.md) | Prove the Full v1 Job Flow End to End | `M6` | QA & Launch Gate | `P0` | `Architectural` | QA Verifier | `gemini-4-neon-high` | 5 | CO-014, CO-016, CO-030, CO-031 |
+| [CO-033](tickets/CO-033-run-security-and-governance-red-team-tests.md) | Run Security and Governance Red-Team Tests | `M6` | QA & Launch Gate | `P0` | `Architectural` | QA Verifier | `gemini-4-carbon-high` | 5 | CO-010, CO-017, CO-022, CO-032 |
+| [CO-034](tickets/CO-034-add-one-command-launcher-kairon-office-up-restart-test-and-runbo.md) | Add One-Command Launcher (kairon office up), Restart Test, and Runbook | `M6` | QA & Launch Gate | `P1` | `Standard` | Boss | `gemini-4-hydrogen-medium` | 3 | CO-032, CO-033 |
 
 ## 4. Department Boards
 
@@ -90,10 +90,10 @@ Kairon fork baseline, `agy` headless/stream/ACP adapters, permission scoping, an
 | :--- | :--- | :--- | :--- | ---: | :--- |
 | [CO-001](tickets/CO-001-fork-jbrinkman-kairon-establish-cyber-office-repo-layout.md) | Fork jbrinkman/kairon & Establish Cyber Office Repo Layout | `Ready` | `P0` | 2 | `gemini-4-hydrogen-medium` |
 | [CO-002](tickets/CO-002-implement-agy-headless-inference-backend-internal-inference-agyc.md) | Implement agy Headless Inference Backend (internal/inference/agycli.go) | `Backlog` | `P0` | 5 | `gemini-4-neon-high` |
-| [CO-003](tickets/CO-003-warm-multi-turn-stream-session-adapter-agy-input-format-stream-j.md) | Warm Multi-Turn Stream Session Adapter (agy --input-format stream-json) | `Backlog` | `P0` | 5 | `gemini-4-neon-high` |
-| [CO-004](tickets/CO-004-port-acp-interactive-client-from-kiro-cli-acp-to-agy-acp-interna.md) | Port ACP Interactive Client from kiro-cli acp to agy acp (internal/acp/client.go) | `Backlog` | `P0` | 5 | `gemini-4-neon-high` |
-| [CO-005](tickets/CO-005-migrate-worker-manager-unattended-intake-spawners-to-agy.md) | Migrate Worker Manager & Unattended Intake Spawners to agy | `Backlog` | `P0` | 5 | `gemini-4-neon-medium` |
-| [CO-006](tickets/CO-006-subscription-quota-monitor-dept-budgets-gemini-4-shadow-pricing.md) | Subscription Quota Monitor, Dept Budgets & Gemini 4 Shadow Pricing | `Backlog` | `P1` | 3 | `gemini-4-hydrogen-medium` |
+| [CO-003](tickets/CO-003-keep-agy-sessions-open-across-turns-stream-json.md) | Keep agy Sessions Open Across Turns (stream-json) | `Backlog` | `P0` | 5 | `gemini-4-neon-high` |
+| [CO-004](tickets/CO-004-switch-live-agent-chat-from-kiro-cli-to-agy-acp-client.md) | Switch Live Agent Chat from kiro-cli to agy (ACP Client) | `Backlog` | `P0` | 5 | `gemini-4-neon-high` |
+| [CO-005](tickets/CO-005-switch-worker-and-intake-spawners-to-agy.md) | Switch Worker and Intake Spawners to agy | `Backlog` | `P0` | 5 | `gemini-4-neon-medium` |
+| [CO-006](tickets/CO-006-track-quota-department-budgets-and-gemini-4-cost-estimates.md) | Track Quota, Department Budgets, and Gemini 4 Cost Estimates | `Backlog` | `P1` | 3 | `gemini-4-hydrogen-medium` |
 
 ### Governance & State (Lead: Backend Lead)
 
@@ -101,11 +101,11 @@ SQLite event log, three-way territory guards, Git worktree Handoff Tray, contrac
 
 | ID | Title | Status | Priority | Pts | Model |
 | :--- | :--- | :--- | :--- | ---: | :--- |
-| [CO-007](tickets/CO-007-sqlite-office-state-store-append-only-event-log-internal-store.md) | SQLite Office State Store & Append-Only Event Log (internal/store/) | `Backlog` | `P0` | 5 | `gemini-4-carbon-high` |
-| [CO-008](tickets/CO-008-three-way-territory-guard-personal-project-handoff-tray.md) | Three-Way Territory Guard (Personal / Project / Handoff Tray) | `Backlog` | `P0` | 5 | `gemini-4-neon-high` |
-| [CO-009](tickets/CO-009-git-worktree-handoff-tray-deterministic-qa-gated-merge-service.md) | Git Worktree Handoff Tray & Deterministic QA-Gated Merge Service | `Backlog` | `P0` | 5 | `gemini-4-neon-medium` |
-| [CO-010](tickets/CO-010-contractor-ephemeral-hot-desk-ticket-close-access-revocation.md) | Contractor Ephemeral Hot-Desk & Ticket-Close Access Revocation | `Backlog` | `P1` | 3 | `gemini-4-hydrogen-medium` |
-| [CO-011](tickets/CO-011-permanent-seat-succession-engine-inherit-archive-selective.md) | Permanent Seat Succession Engine (Inherit / Archive / Selective) | `Backlog` | `P1` | 3 | `gemini-4-hydrogen-medium` |
+| [CO-007](tickets/CO-007-add-sqlite-state-database-and-append-only-event-log.md) | Add SQLite State Database and Append-Only Event Log | `Backlog` | `P0` | 5 | `gemini-4-carbon-high` |
+| [CO-008](tickets/CO-008-enforce-three-way-file-ownership-rules.md) | Enforce Three-Way File Ownership Rules | `Backlog` | `P0` | 5 | `gemini-4-neon-high` |
+| [CO-009](tickets/CO-009-build-git-handoff-tray-and-qa-gated-merge-service.md) | Build Git Handoff Tray and QA-Gated Merge Service | `Backlog` | `P0` | 5 | `gemini-4-neon-medium` |
+| [CO-010](tickets/CO-010-give-contractors-temporary-desks-and-revoke-access-on-close.md) | Give Contractors Temporary Desks and Revoke Access on Close | `Backlog` | `P1` | 3 | `gemini-4-hydrogen-medium` |
+| [CO-011](tickets/CO-011-add-agent-succession-modes-inherit-archive-or-selective.md) | Add Agent Succession Modes (Inherit, Archive, or Selective) | `Backlog` | `P1` | 3 | `gemini-4-hydrogen-medium` |
 
 ### Charters & Audit Firm (Lead: Architect)
 
@@ -113,17 +113,17 @@ Machine-enforced role charters, tiered delegation, knock gate/debt ledger, multi
 
 | ID | Title | Status | Priority | Pts | Model |
 | :--- | :--- | :--- | :--- | ---: | :--- |
-| [CO-012](tickets/CO-012-machine-enforced-role-charter-schema-kiro-agents-compiler.md) | Machine-Enforced Role Charter Schema & .kiro -> .agents Compiler | `Backlog` | `P0` | 5 | `gemini-4-carbon-high` |
-| [CO-013](tickets/CO-013-boss-orchestrator-charter-cheap-tier-decision-helpers-krew-lead.md) | Boss / Orchestrator Charter & Cheap-Tier Decision Helpers (krew-lead Evolution) | `Backlog` | `P0` | 5 | `gemini-4-carbon-high` |
-| [CO-014](tickets/CO-014-qa-verifier-charter-un-overrulable-veto-invariant-validator-evol.md) | QA Verifier Charter & Un-Overrulable Veto Invariant (validator Evolution) | `Backlog` | `P0` | 5 | `gemini-4-neon-high` |
-| [CO-015](tickets/CO-015-architect-spec-charter-non-mergeable-prototype-sandbox.md) | Architect / Spec Charter & Non-Mergeable Prototype Sandbox | `Backlog` | `P1` | 3 | `gemini-4-carbon-high` |
-| [CO-016](tickets/CO-016-working-department-leads-staff-tiered-delegation-engine.md) | Working Department Leads, Staff & Tiered Delegation Engine | `Backlog` | `P0` | 5 | `gemini-4-neon-high` |
-| [CO-017](tickets/CO-017-ceo-knock-gate-budget-debt-ledger-boss-has-a-word-workflow.md) | CEO Knock Gate, Budget/Debt Ledger & 'Boss Has a Word' Workflow | `Backlog` | `P0` | 5 | `gemini-4-neon-high` |
-| [CO-018](tickets/CO-018-unified-three-board-projection-engine-roll-up-company-department.md) | Unified Three-Board Projection Engine (Roll-Up, Company & Department Boards) | `Backlog` | `P0` | 3 | `gemini-4-hydrogen-medium` |
-| [CO-019](tickets/CO-019-zero-cost-away-staging-exception-based-standup-briefing-generato.md) | Zero-Cost Away Staging & Exception-Based Standup Briefing Generator | `Backlog` | `P1` | 3 | `gemini-4-hydrogen-medium` |
-| [CO-020](tickets/CO-020-private-room-ad-hoc-multi-agent-meeting-coordinator.md) | Private Room Ad-Hoc Multi-Agent Meeting Coordinator | `Backlog` | `P2` | 3 | `gemini-4-hydrogen-medium` |
-| [CO-021](tickets/CO-021-frozen-sha-ticket-replay-candidate-model-shadow-trial-runner.md) | Frozen-SHA Ticket Replay & Candidate Model Shadow-Trial Runner | `Backlog` | `P1` | 5 | `gemini-4-neon-high` |
-| [CO-022](tickets/CO-022-two-person-outside-audit-firm-blind-fresh-eyes-returning-auditor.md) | Two-Person Outside Audit Firm (Blind Fresh-Eyes + Returning Auditor) | `Backlog` | `P1` | 5 | `gemini-4-carbon-high` |
+| [CO-012](tickets/CO-012-define-role-charters-and-compile-them-to-antigravity-agents.md) | Define Role Charters and Compile Them to Antigravity Agents | `Backlog` | `P0` | 5 | `gemini-4-carbon-high` |
+| [CO-013](tickets/CO-013-create-boss-orchestrator-charter-and-6-cheap-decision-helpers.md) | Create Boss / Orchestrator Charter and 6 Cheap Decision Helpers | `Backlog` | `P0` | 5 | `gemini-4-carbon-high` |
+| [CO-014](tickets/CO-014-create-qa-verifier-charter-with-un-overrulable-veto.md) | Create QA Verifier Charter with Un-Overrulable Veto | `Backlog` | `P0` | 5 | `gemini-4-neon-high` |
+| [CO-015](tickets/CO-015-create-architect-spec-charter-and-non-mergeable-sandbox.md) | Create Architect / Spec Charter and Non-Mergeable Sandbox | `Backlog` | `P1` | 3 | `gemini-4-carbon-high` |
+| [CO-016](tickets/CO-016-add-department-leads-staff-charters-and-tiered-delegation.md) | Add Department Leads, Staff Charters, and Tiered Delegation | `Backlog` | `P0` | 5 | `gemini-4-neon-high` |
+| [CO-017](tickets/CO-017-add-ceo-knock-gate-debt-ledger-and-boss-has-a-word.md) | Add CEO Knock Gate, Debt Ledger, and 'Boss Has a Word' | `Backlog` | `P0` | 5 | `gemini-4-neon-high` |
+| [CO-018](tickets/CO-018-build-three-board-view-engine-roll-up-company-and-department.md) | Build Three-Board View Engine (Roll-Up, Company, and Department) | `Backlog` | `P0` | 3 | `gemini-4-hydrogen-medium` |
+| [CO-019](tickets/CO-019-add-zero-cost-away-staging-and-standup-briefing.md) | Add Zero-Cost Away Staging and Standup Briefing | `Backlog` | `P1` | 3 | `gemini-4-hydrogen-medium` |
+| [CO-020](tickets/CO-020-add-private-room-ad-hoc-meeting-runner.md) | Add Private Room Ad-Hoc Meeting Runner | `Backlog` | `P2` | 3 | `gemini-4-hydrogen-medium` |
+| [CO-021](tickets/CO-021-replay-finished-tickets-to-shadow-test-new-models.md) | Replay Finished Tickets to Shadow-Test New Models | `Backlog` | `P1` | 5 | `gemini-4-neon-high` |
+| [CO-022](tickets/CO-022-build-two-person-outside-audit-firm-blind-returning.md) | Build Two-Person Outside Audit Firm (Blind + Returning) | `Backlog` | `P1` | 5 | `gemini-4-carbon-high` |
 
 ### Daemon & Takeover API (Lead: Backend Lead)
 
@@ -131,9 +131,9 @@ Local HTTP/WebSocket daemon, workstation screen staging, and live FPV takeover/d
 
 | ID | Title | Status | Priority | Pts | Model |
 | :--- | :--- | :--- | :--- | ---: | :--- |
-| [CO-023](tickets/CO-023-office-http-websocket-daemon-kairon-office-serve.md) | Office HTTP + WebSocket Daemon (kairon office serve) | `Backlog` | `P0` | 5 | `gemini-4-neon-high` |
-| [CO-024](tickets/CO-024-workstation-staged-surface-publisher-preview-proxy.md) | Workstation Staged-Surface Publisher & Preview Proxy | `Backlog` | `P0` | 3 | `gemini-4-hydrogen-medium` |
-| [CO-025](tickets/CO-025-explicit-fpv-control-takeover-diff-attribution-behavior-mode-ses.md) | Explicit FPV Control Takeover, Diff Attribution & Behavior-Mode Session Bridge | `Backlog` | `P0` | 8 | `gemini-4-neon-high` |
+| [CO-023](tickets/CO-023-build-local-office-server-and-websocket-daemon-kairon-office-ser.md) | Build Local Office Server and WebSocket Daemon (kairon office serve) | `Backlog` | `P0` | 5 | `gemini-4-neon-high` |
+| [CO-024](tickets/CO-024-stage-desk-screen-content-and-safe-preview-proxy.md) | Stage Desk Screen Content and Safe Preview Proxy | `Backlog` | `P0` | 3 | `gemini-4-hydrogen-medium` |
+| [CO-025](tickets/CO-025-add-desk-control-takeover-diff-attribution-and-watch-modes.md) | Add Desk Control Takeover, Diff Attribution, and Watch Modes | `Backlog` | `P0` | 8 | `gemini-4-neon-high` |
 
 ### Spatial Shell & FPV UI (Lead: Frontend Lead)
 
@@ -141,12 +141,12 @@ WebXR-ready React Three Fiber 3D office, diegetic wall Kanban boards, GTA-style 
 
 | ID | Title | Status | Priority | Pts | Model |
 | :--- | :--- | :--- | :--- | ---: | :--- |
-| [CO-026](tickets/CO-026-scaffold-webxr-ready-pc-spatial-shell-web-vite-react-ts-r3f.md) | Scaffold WebXR-Ready PC Spatial Shell (web/ — Vite + React + TS + R3F) | `Backlog` | `P0` | 5 | `gemini-4-neon-high` |
-| [CO-027](tickets/CO-027-build-office-spatial-layout-commons-clusters-private-rooms-ceo-o.md) | Build Office Spatial Layout: Commons, Clusters, Private Rooms & CEO Office | `Backlog` | `P0` | 5 | `gemini-4-neon-medium` |
-| [CO-028](tickets/CO-028-in-world-diegetic-wall-kanban-boards-roll-up-company-department.md) | In-World Diegetic Wall Kanban Boards (Roll-Up, Company & Department) | `Backlog` | `P0` | 5 | `gemini-4-hydrogen-high` |
-| [CO-029](tickets/CO-029-gta-5-style-sit-down-fpv-workstation-mode-embedded-monaco-previe.md) | GTA 5-Style Sit-Down FPV Workstation Mode & Embedded Monaco/Preview | `Backlog` | `P0` | 8 | `gemini-4-neon-high` |
-| [CO-030](tickets/CO-030-live-takeover-hud-zero-friction-watch-narrate-step-away-switcher.md) | Live Takeover HUD & Zero-Friction 'Watch / Narrate / Step Away' Switcher | `Backlog` | `P0` | 5 | `gemini-4-neon-medium` |
-| [CO-031](tickets/CO-031-ceo-office-command-suite-open-door-signal-audit-succession-desk.md) | CEO Office Command Suite, Open-Door Signal & Audit/Succession Desk | `Backlog` | `P1` | 5 | `gemini-4-hydrogen-high` |
+| [CO-026](tickets/CO-026-set-up-3d-office-web-app-with-2d-low-power-toggle-web.md) | Set Up 3D Office Web App with 2D Low-Power Toggle (web/) | `Backlog` | `P0` | 5 | `gemini-4-neon-high` |
+| [CO-027](tickets/CO-027-build-3d-office-layout-and-floor-plan-editor.md) | Build 3D Office Layout and Floor-Plan Editor | `Backlog` | `P0` | 5 | `gemini-4-neon-medium` |
+| [CO-028](tickets/CO-028-mount-readable-kanban-boards-on-the-3d-office-walls.md) | Mount Readable Kanban Boards on the 3D Office Walls | `Backlog` | `P0` | 5 | `gemini-4-hydrogen-high` |
+| [CO-029](tickets/CO-029-add-gta-style-sit-down-desk-view-with-code-editor-and-preview.md) | Add GTA-Style Sit-Down Desk View with Code Editor and Preview | `Backlog` | `P0` | 8 | `gemini-4-neon-high` |
+| [CO-030](tickets/CO-030-add-live-takeover-controls-and-watch-narrate-step-away-switcher.md) | Add Live Takeover Controls and Watch/Narrate/Step-Away Switcher | `Backlog` | `P0` | 5 | `gemini-4-neon-medium` |
+| [CO-031](tickets/CO-031-build-ceo-office-console-door-toggle-and-audit-succession-desk.md) | Build CEO Office Console, Door Toggle, and Audit/Succession Desk | `Backlog` | `P1` | 5 | `gemini-4-hydrogen-high` |
 
 ### QA & Launch Gate (Lead: QA Verifier)
 
@@ -154,9 +154,9 @@ End-to-end lifecycle proof, governance red-team suite, single-command launcher, 
 
 | ID | Title | Status | Priority | Pts | Model |
 | :--- | :--- | :--- | :--- | ---: | :--- |
-| [CO-032](tickets/CO-032-end-to-end-v1-job-lifecycle-proof-boss-tiered-lead-fpv-qa-pass.md) | End-to-End v1 Job Lifecycle Proof (Boss -> Tiered Lead -> FPV -> QA Pass) | `Backlog` | `P0` | 5 | `gemini-4-neon-high` |
-| [CO-033](tickets/CO-033-governance-territory-knock-budget-red-team-suite.md) | Governance, Territory & Knock-Budget Red-Team Suite | `Backlog` | `P0` | 5 | `gemini-4-carbon-high` |
-| [CO-034](tickets/CO-034-single-command-kairon-office-up-launcher-cold-restart-proof-v1-r.md) | Single-Command kairon office up Launcher, Cold-Restart Proof & v1 Runbook | `Backlog` | `P1` | 3 | `gemini-4-hydrogen-medium` |
+| [CO-032](tickets/CO-032-prove-the-full-v1-job-flow-end-to-end.md) | Prove the Full v1 Job Flow End to End | `Backlog` | `P0` | 5 | `gemini-4-neon-high` |
+| [CO-033](tickets/CO-033-run-security-and-governance-red-team-tests.md) | Run Security and Governance Red-Team Tests | `Backlog` | `P0` | 5 | `gemini-4-carbon-high` |
+| [CO-034](tickets/CO-034-add-one-command-launcher-kairon-office-up-restart-test-and-runbo.md) | Add One-Command Launcher (kairon office up), Restart Test, and Runbook | `Backlog` | `P1` | 3 | `gemini-4-hydrogen-medium` |
 
 ## 5. Explicit v2 Non-Goals (Out of Scope for v1)
 

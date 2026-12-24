@@ -17,21 +17,18 @@ blocks: ["CO-002", "CO-004", "CO-007", "CO-026"]
 
 # CO-001: Fork jbrinkman/kairon & Establish Cyber Office Repo Layout
 
-**Milestone:** `M0` — Fork Foundation & agy Harness Swap  
-**Department:** Platform & Harness  
-**Owner Role:** Backend Lead | **Model:** `gemini-4-hydrogen-medium` | **Estimate:** 2 pts  
-**Status:** `Ready` | **Priority:** `P0` | **Fast-Lane:** `Standard`  
-**Kairon Basis:** `reuse`
+**Owner:** Backend Lead | **Model:** `gemini-4-hydrogen-medium` | **Size:** 2 pts  
+**Depends on:** None | **Unblocks:** `CO-002`, `CO-004`, `CO-007`, `CO-026`
 
-## Summary
+## What we're building
 
 Import the MIT-licensed jbrinkman/kairon baseline into the Cyber Office repository and establish clean directory boundaries for runtime office state (`.office/`), charters, and the future PC web shell (`web/`). Confirm the unmodified Go test suite and build pass before modifying any `kiro-cli` seams.
 
-## Technical Spec
+## How it works
 
 Preserve upstream MIT LICENSE and full Go module layout (`cmd/kairon`, `internal/*`, `Taskfile.yml`). Add `.office/` (desks, handoff tray, archives, SQLite DB, logs) and `.worktrees/` entries to `.gitignore`. Keep Kairon's existing `.kairon/` config/specs/evals layout intact so upstream guard and eval tooling continues working without structural churn. Document Go 1.26+, `gh`, and `agy` prerequisites.
 
-## Kairon Reference Paths
+## Existing code to build on
 
 - `cmd/kairon`
 - `internal/boundary`
@@ -56,24 +53,21 @@ Preserve upstream MIT LICENSE and full Go module layout (`cmd/kairon`, `internal
 - `internal/watcher`
 - `Taskfile.yml`
 
-## Vision Doc Traceability
-
-- Summary (spatial OS shell on top of real OS)
-- Ground-up designed agents, Google tooling
-- Scope: personal now, product-shaped later
-
-## Dependencies
-
-- **Depends on:** None (Ready to start)
-- **Blocks:** `CO-002`, `CO-004`, `CO-007`, `CO-026`
-
-## Acceptance Criteria
+## Done when
 
 - [ ] Repository contains MIT LICENSE, upstream attribution to jbrinkman/kairon, and complete `cmd/kairon` + `internal/*` packages.
 - [ ] `.gitignore` excludes `.office/runtime/`, `.office/archives/`, `.worktrees/`, and SQLite WAL/SHM files while tracking `charters/` and `.kairon/`.
 - [ ] `go test ./...` passes cleanly on the unmodified baseline with zero skipped regressions.
 - [ ] `go build ./cmd/kairon` produces a runnable binary reporting `--version`.
 
-## QA Handoff Verification
+## How to test
 
 Run `go test ./... && go build -o /tmp/kairon-bin ./cmd/kairon && /tmp/kairon-bin --version` inside the clean verification worktree and attach exit status 0 log.
+
+<details>
+<summary>Vision notes</summary>
+
+- Summary (spatial OS shell on top of real OS)
+- Ground-up designed agents, Google tooling
+- Scope: personal now, product-shaped later
+</details>

@@ -29,6 +29,54 @@ def yaml_quote(val: str) -> str:
     return f'"{escaped}"'
 
 
+def _render_ticket_sections(ticket: dict) -> list[str]:
+    kpaths = ticket["kairon_basis"]["paths"]
+    deps_str = ", ".join(f"`{d}`" for d in ticket["depends_on"]) if ticket["depends_on"] else "None"
+    blocks_str = ", ".join(f"`{b}`" for b in ticket["blocks"]) if ticket["blocks"] else "None"
+
+    lines = [
+        f'**Owner:** {ticket["owner_role"]} | **Model:** `{ticket["agy_model"]}` | **Size:** {ticket["estimate_pts"]} pts  ',
+        f"**Depends on:** {deps_str} | **Unblocks:** {blocks_str}",
+        "",
+        "## What we're building",
+        "",
+        ticket["summary"],
+        "",
+        "## How it works",
+        "",
+        ticket["technical_spec"],
+        "",
+    ]
+    if kpaths:
+        lines.extend(["## Existing code to build on", ""])
+        for p in kpaths:
+            lines.append(f"- `{p}`")
+        lines.append("")
+
+    lines.extend(["## Done when", ""])
+    for ac in ticket["acceptance_criteria"]:
+        lines.append(f"- [ ] {ac}")
+
+    lines.extend([
+        "",
+        "## How to test",
+        "",
+        ticket["qa_verification"],
+        "",
+        "<details>",
+        "<summary>Vision notes</summary>",
+        "",
+    ])
+    for ref in ticket["vision_refs"]:
+        lines.append(f"- {ref}")
+    lines.extend(["</details>", ""])
+    return lines
+
+
+def render_issue_body(ticket: dict) -> str:
+    return "\n".join(_render_ticket_sections(ticket))
+
+
 def render_ticket_md(ticket: dict, milestone_titles: dict[str, str]) -> str:
     deps_yaml = "[" + ", ".join(yaml_quote(d) for d in ticket["depends_on"]) + "]"
     blocks_yaml = "[" + ", ".join(yaml_quote(b) for b in ticket["blocks"]) + "]"
@@ -55,50 +103,8 @@ def render_ticket_md(ticket: dict, milestone_titles: dict[str, str]) -> str:
         "",
         f'# {ticket["id"]}: {ticket["title"]}',
         "",
-        f'**Milestone:** `{ticket["milestone"]}` — {milestone_titles[ticket["milestone"]]}  ',
-        f'**Department:** {ticket["department"]}  ',
-        f'**Owner Role:** {ticket["owner_role"]} | **Model:** `{ticket["agy_model"]}` | **Estimate:** {ticket["estimate_pts"]} pts  ',
-        f'**Status:** `{ticket["status"]}` | **Priority:** `{ticket["priority"]}` | **Fast-Lane:** `{ticket["fast_lane_class"]}`  ',
-        f'**Kairon Basis:** `{ticket["kairon_basis"]["action"]}`',
-        "",
-        "## Summary",
-        "",
-        ticket["summary"],
-        "",
-        "## Technical Spec",
-        "",
-        ticket["technical_spec"],
-        "",
-        "## Kairon Reference Paths",
-        "",
     ]
-    if kpaths:
-        for p in kpaths:
-            lines.append(f"- `{p}`")
-    else:
-        lines.append("- *(net new — no upstream Kairon file modified)*")
-
-    lines.extend(["", "## Vision Doc Traceability", ""])
-    for ref in ticket["vision_refs"]:
-        lines.append(f"- {ref}")
-
-    lines.extend(["", "## Dependencies", ""])
-    deps_str = ", ".join(f"`{d}`" for d in ticket["depends_on"]) if ticket["depends_on"] else "None (Ready to start)"
-    blocks_str = ", ".join(f"`{b}`" for b in ticket["blocks"]) if ticket["blocks"] else "None"
-    lines.append(f"- **Depends on:** {deps_str}")
-    lines.append(f"- **Blocks:** {blocks_str}")
-
-    lines.extend(["", "## Acceptance Criteria", ""])
-    for ac in ticket["acceptance_criteria"]:
-        lines.append(f"- [ ] {ac}")
-
-    lines.extend([
-        "",
-        "## QA Handoff Verification",
-        "",
-        ticket["qa_verification"],
-        "",
-    ])
+    lines.extend(_render_ticket_sections(ticket))
     return "\n".join(lines)
 
 
@@ -268,7 +274,7 @@ def build_github_seed(data: dict, ticket_files: dict[str, str]) -> dict:
             "labels": issue_labels,
             "depends_on": t["depends_on"],
             "blocks": t["blocks"],
-            "body": render_ticket_md(t, milestone_titles),
+            "body": render_issue_body(t),
             "ticket_file": f'kanban/tickets/{ticket_files[t["id"]]}',
         })
 

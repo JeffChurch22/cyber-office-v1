@@ -7,6 +7,15 @@ tests, `README.md`, `CONTRIBUTING.md`, `docs/`, agent prompts, skills, scripts a
 listed set of paths is **not** live. Those are described below. Only the paths explicitly named in this file are
 frozen. Markdown is **not** frozen as a category.
 
+## Writing and Engineering Style (Standing Rule)
+
+Follow these rules in all GitHub issues, PR descriptions, code reviews, comments, docs, specs, and commit notes:
+
+- **KISS (Keep It Simple):** Use the simplest design and wording that gets the job done.
+- **YAGNI (You Aren't Gonna Need It):** Skip extra features, filler, and "just in case" text.
+- **DRY (Don't Repeat Yourself):** Say each fact once in the right place and link to it instead of copying it.
+- **10th-grade reading level:** Use short sentences and everyday words. Keep exact file paths, CLI flags, API routes, error names, and commands, and explain technical terms simply in plain words.
+
 ## Historical artifacts (do not edit)
 
 These paths are point-in-time records or generated output. Do **not** edit them to address review feedback,
