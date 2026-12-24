@@ -14,28 +14,33 @@ import (
 	"github.com/jbrinkman/kairon/internal/stageoutput"
 )
 
-func TestKiroArgsIsAutomatedAndNeverTrustsAllTools(t *testing.T) {
+func TestAgyArgsIsAutomatedAndNeverBypassesPermissions(t *testing.T) {
 	t.Parallel()
-	argv := KiroArgs(AgentAutomated, "Canonicalize owner/repo#42")
-	want := []string{"chat", "--agent", "planner-automated", "--no-interactive", "Canonicalize owner/repo#42"}
+	argv := AgyArgs(AgentAutomated, "Canonicalize owner/repo#42")
+	want := []string{
+		"-p", "Canonicalize owner/repo#42",
+		"--agent", "planner-automated",
+		"--output-format", "json",
+		"--json-schema", stageoutput.JSONSchema(),
+	}
 	if !slices.Equal(argv, want) {
 		t.Errorf("argv = %v, want %v", argv, want)
 	}
 	for _, a := range argv {
-		if strings.Contains(a, "trust") {
-			t.Errorf("argv contains %q; the manifest's allowedTools must bound the run", a)
+		if strings.Contains(a, "trust") || strings.Contains(a, "dangerously") {
+			t.Errorf("argv contains %q; unattended intake must stay scoped", a)
 		}
 	}
-	if KiroCommand != "kiro-cli" {
-		t.Errorf("KiroCommand = %q, want kiro-cli", KiroCommand)
+	if AgyCommand != "agy" {
+		t.Errorf("AgyCommand = %q, want agy", AgyCommand)
 	}
 }
 
 func TestAutomatedCommandRunsPlannerAutomatedInDir(t *testing.T) {
 	t.Parallel()
 	cmd := AutomatedCommand("do it", "/work/tree")
-	if got := cmd.Args; !slices.Equal(got, append([]string{KiroCommand}, KiroArgs(AgentAutomated, "do it")...)) {
-		t.Errorf("args = %v, want kiro-cli with the automated argv", got)
+	if got := cmd.Args; !slices.Equal(got, append([]string{AgyCommand}, AgyArgs(AgentAutomated, "do it")...)) {
+		t.Errorf("args = %v, want agy with the automated argv", got)
 	}
 	if cmd.Dir != "/work/tree" {
 		t.Errorf("dir = %q, want /work/tree", cmd.Dir)
@@ -43,6 +48,84 @@ func TestAutomatedCommandRunsPlannerAutomatedInDir(t *testing.T) {
 	if cmd.Process != nil {
 		t.Error("AutomatedCommand must not start the process")
 	}
+}
+
+func TestAutomatedCommandUsesAgyJSONSchema(t *testing.T) {
+	t.Parallel()
+	cmd := AutomatedCommand("Canonicalize owner/repo#42", "/work/tree")
+	if len(cmd.Args) == 0 || cmd.Args[0] != "agy" {
+		t.Fatalf("argv[0] = %q, want %q (full argv: %v)", cmd.Args[0], "agy", cmd.Args)
+	}
+	for _, forbidden := range []string{"kiro-cli", "--trust-all-tools", "--dangerously-skip-permissions"} {
+		if slices.Contains(cmd.Args, forbidden) {
+			t.Errorf("argv contains forbidden %q: %v", forbidden, cmd.Args)
+		}
+	}
+	wantPairs := [][2]string{
+		{"-p", "Canonicalize owner/repo#42"},
+		{"--agent", AgentAutomated},
+		{"--output-format", "json"},
+	}
+	for _, pair := range wantPairs {
+		idx := slices.Index(cmd.Args, pair[0])
+		if idx < 0 || idx+1 >= len(cmd.Args) || cmd.Args[idx+1] != pair[1] {
+			t.Errorf("argv missing %s %q: %v", pair[0], pair[1], cmd.Args)
+		}
+	}
+	schemaIdx := slices.Index(cmd.Args, "--json-schema")
+	if schemaIdx < 0 || schemaIdx+1 >= len(cmd.Args) {
+		t.Fatalf("argv missing --json-schema <schema>: %v", cmd.Args)
+	}
+	if !strings.HasPrefix(strings.TrimSpace(cmd.Args[schemaIdx+1]), "{") {
+		t.Errorf("--json-schema value does not look like a JSON object: %q", cmd.Args[schemaIdx+1])
+	}
+	if cmd.Dir != "/work/tree" {
+		t.Errorf("dir = %q, want /work/tree", cmd.Dir)
+	}
+}
+
+func TestParseAutomatedReply(t *testing.T) {
+	t.Parallel()
+
+	t.Run("unwraps agy json structured_output", func(t *testing.T) {
+		raw := `{"conversation_id":"c1","status":"SUCCESS","response":"ignored","structured_output":{"schema_version":1,"stage":"planner","result":"canonical","source":{"kind":"github_issue","ref":"owner/repo#42"},"generated":"2026-10-21T12:00:00Z","body":"# Title\n\nBody\n"}}`
+		got, err := ParseAutomatedReply(raw)
+		if err != nil {
+			t.Fatalf("ParseAutomatedReply: %v", err)
+		}
+		if !strings.Contains(got, `"schema_version":1`) {
+			t.Errorf("unwrapped = %q, want structured_output JSON", got)
+		}
+	})
+
+	t.Run("falls back to response when structured_output is null", func(t *testing.T) {
+		raw := `{"conversation_id":"c1","status":"SUCCESS","response":"schema_version: 1\n","structured_output":null}`
+		got, err := ParseAutomatedReply(raw)
+		if err != nil {
+			t.Fatalf("ParseAutomatedReply: %v", err)
+		}
+		if got != "schema_version: 1\n" {
+			t.Errorf("unwrapped = %q, want response text", got)
+		}
+	})
+
+	t.Run("returns error on non-SUCCESS agy status", func(t *testing.T) {
+		raw := `{"conversation_id":"","status":"ERROR","error":"unknown model"}`
+		if _, err := ParseAutomatedReply(raw); err == nil || !strings.Contains(err.Error(), "unknown model") {
+			t.Errorf("ParseAutomatedReply err = %v, want error mentioning unknown model", err)
+		}
+	})
+
+	t.Run("passes plain YAML through with ANSI stripped", func(t *testing.T) {
+		raw := "\x1b[32mschema_version: 1\x1b[0m\n"
+		got, err := ParseAutomatedReply(raw)
+		if err != nil {
+			t.Fatalf("ParseAutomatedReply: %v", err)
+		}
+		if got != "schema_version: 1\n" {
+			t.Errorf("got = %q, want stripped YAML", got)
+		}
+	})
 }
 
 func TestAutomatedPromptNamesRepoIssueAndAttempt(t *testing.T) {

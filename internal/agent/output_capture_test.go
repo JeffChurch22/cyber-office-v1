@@ -130,3 +130,85 @@ func TestCaptureWriterConcurrentWrites(t *testing.T) {
 		}
 	}
 }
+
+func TestCaptureWriterParsesStepUpdateEventsAndPreservesRawLog(t *testing.T) {
+	t.Parallel()
+
+	capture := NewOutputCapture(10)
+	var rawLog strings.Builder
+	writer := NewCaptureWriter(&rawLog, capture, "[agent issue-42] ")
+
+	initLine := `{"event":"init","conversation_id":"conv-9","init":{"model":"gemini-4-neon","agent":"krew-lead"}}` + "\n"
+	step1 := `{"event":"step_update","conversation_id":"conv-9","step_update":{"step_index":1,"state":"ACTIVE","step_type":"tool_call","tool_name":"read_file","tool_info":{"name":"read_file","parameters":{"path":"README.md"}},"usage":{"input_tokens":100,"output_tokens":20}}}` + "\n"
+	step2 := "\x1b[32m" + `{"event":"step_update","conversation_id":"conv-9","step_update":{"step_index":2,"state":"DONE","step_type":"agent_response","text_delta":"Updated manager.go","duration_seconds":0.42,"subagent_info":{"subagents":[{"type_name":"research","role":"Codebase Researcher","conversation_id":"sub-1"}]}}}` + "\x1b[0m\n"
+	plainLine := "plain stderr warning\n"
+	resultLine := `{"event":"result","conversation_id":"conv-9","result":{"conversation_id":"conv-9","status":"SUCCESS","response":"done"}}` + "\n"
+
+	// Split a step_update across two Write calls to test partial line buffering.
+	mid := len(step1) / 2
+	for _, chunk := range []string{initLine, step1[:mid], step1[mid:], step2, plainLine, resultLine} {
+		if _, err := writer.Write([]byte(chunk)); err != nil {
+			t.Fatalf("Write: %v", err)
+		}
+	}
+	writer.Flush()
+
+	wantRaw := initLine + step1 + step2 + plainLine + resultLine
+	if rawLog.String() != wantRaw {
+		t.Errorf("raw log was modified:\n got: %q\nwant: %q", rawLog.String(), wantRaw)
+	}
+
+	events := capture.GetStepUpdates()
+	if len(events) != 2 {
+		t.Fatalf("got %d step_update events, want 2: %+v", len(events), events)
+	}
+	if events[0].ConversationID != "conv-9" || events[0].StepIndex != 1 || events[0].ToolName != "read_file" || events[0].Source != "[agent issue-42]" {
+		t.Errorf("events[0] = %+v, want conv-9 step 1 read_file", events[0])
+	}
+	if events[0].Usage == nil || events[0].Usage.InputTokens != 100 || events[0].Usage.OutputTokens != 20 {
+		t.Errorf("events[0].Usage = %+v, want 100/20", events[0].Usage)
+	}
+	if events[0].ToolInfo == nil || events[0].ToolInfo.Name != "read_file" {
+		t.Errorf("events[0].ToolInfo = %+v, want read_file", events[0].ToolInfo)
+	}
+	if events[1].StepIndex != 2 || events[1].State != "DONE" || events[1].TextDelta != "Updated manager.go" {
+		t.Errorf("events[1] = %+v, want step 2 DONE text_delta", events[1])
+	}
+	if events[1].SubagentInfo == nil || len(events[1].SubagentInfo.Subagents) != 1 || events[1].SubagentInfo.Subagents[0].TypeName != "research" {
+		t.Errorf("events[1].SubagentInfo = %+v, want 1 research subagent", events[1].SubagentInfo)
+	}
+	if len(events[0].Raw) == 0 || len(events[1].Raw) == 0 {
+		t.Error("step_update events missing Raw JSON")
+	}
+
+	lines := capture.GetLines()
+	if len(lines) != 5 {
+		t.Fatalf("got %d captured lines, want 5: %v", len(lines), lines)
+	}
+	if !strings.Contains(lines[1], "step 1 ACTIVE tool_call") || !strings.Contains(lines[1], "read_file") {
+		t.Errorf("lines[1] = %q, want readable step 1 summary", lines[1])
+	}
+	if !strings.Contains(lines[2], "Updated manager.go") {
+		t.Errorf("lines[2] = %q, want text_delta summary", lines[2])
+	}
+	if lines[3] != "[agent issue-42] plain stderr warning" {
+		t.Errorf("lines[3] = %q, want plain stderr warning", lines[3])
+	}
+}
+
+func TestOutputCaptureStepUpdatesRingBuffer(t *testing.T) {
+	t.Parallel()
+
+	capture := NewOutputCapture(2)
+	capture.AddStepUpdate(StepUpdateEvent{StepIndex: 1})
+	capture.AddStepUpdate(StepUpdateEvent{StepIndex: 2})
+	capture.AddStepUpdate(StepUpdateEvent{StepIndex: 3})
+
+	got := capture.GetStepUpdates()
+	if len(got) != 2 {
+		t.Fatalf("got %d events, want 2", len(got))
+	}
+	if got[0].StepIndex != 2 || got[1].StepIndex != 3 {
+		t.Errorf("ring buffer order = [%d, %d], want [2, 3]", got[0].StepIndex, got[1].StepIndex)
+	}
+}

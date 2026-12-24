@@ -11,7 +11,7 @@ import (
 var seq atomic.Int64
 
 // ReplyCommand returns a real process that prints reply on standard output,
-// standing in for one kiro-cli run. The reply is written to a file in dir so no
+// standing in for one agy run. The reply is written to a file in dir so no
 // quoting reaches the shell.
 func ReplyCommand(dir, reply string) *exec.Cmd {
 	path := filepath.Join(dir, fmt.Sprintf("reply-%d.txt", seq.Add(1)))
@@ -32,7 +32,7 @@ func BlockingCommand(dir, reply, release string) *exec.Cmd {
 }
 
 // FailingCommand is a process that writes msg to standard error and exits 3,
-// as kiro-cli does when it is not logged in.
+// as agy does when it is not logged in.
 func FailingCommand(msg string) *exec.Cmd {
 	return exec.Command("sh", "-c", `echo "$1" >&2; exit 3`, "sh", msg)
 }

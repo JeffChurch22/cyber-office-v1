@@ -12,6 +12,9 @@ import (
 func TestAgentCommandPutsRunningKaironOnPath(t *testing.T) {
 	t.Chdir(t.TempDir())
 	m := NewManager(&config.Config{})
-	cmd := m.agentCommand(7, "o/r", "issue-7", t.TempDir(), "/in.yaml", io.Discard)
+	cmd, err := m.agentCommand(7, "o/r", "issue-7", t.TempDir(), "/in.yaml", io.Discard)
+	if err != nil {
+		t.Fatalf("agentCommand: %v", err)
+	}
 	kaironbintest.AssertEnv(t, cmd.Env)
 }

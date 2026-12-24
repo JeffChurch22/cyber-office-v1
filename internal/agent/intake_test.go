@@ -25,7 +25,7 @@ const handWritten = "## Problem\n\nExport is slow.\n\nMake it faster please."
 
 // intakeHarness runs the real boundary, intake, commit and failure code over a
 // githubtest.Fake. Each intake attempt is a real `sh` process that prints the
-// reply the test chose, so nothing reaches gh, git or kiro-cli.
+// reply the test chose, so nothing reaches gh, git or agy.
 type intakeHarness struct {
 	t    *testing.T
 	m    *Manager
@@ -381,7 +381,7 @@ func TestIntake_RetriesWithPreviousFailureThenPunchesOut(t *testing.T) {
 	}
 }
 
-// A process that fails (kiro-cli missing or not logged in) is retried as an
+// A process that fails (agy missing or not logged in) is retried as an
 // invoke failure, then punched out with that error.
 func TestIntake_InvokeFailureIsRetriedThenPunchedOut(t *testing.T) {
 	h := newIntakeHarness(t, 1)

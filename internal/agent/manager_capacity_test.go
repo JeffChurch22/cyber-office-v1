@@ -25,7 +25,7 @@ const capWait = 10 * time.Second
 
 // capHarness runs a production-constructed Manager over a githubtest.Fake with
 // the worktree, process start, monitor and PR check replaced. Nothing here can
-// reach gh, git or kiro-cli.
+// reach gh, git or agy.
 type capHarness struct {
 	t         *testing.T
 	m         *Manager

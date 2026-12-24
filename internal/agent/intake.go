@@ -291,13 +291,16 @@ func (m *Manager) launchIntakeAttempt(a *Agent) {
 		}
 	}
 
-	go m.monitorIntake(a, cmd, &reply)
+	go m.monitorIntake(a, cmd, &reply, capture)
 }
 
 // monitorIntake waits for one attempt and acts on its reply.
-func (m *Manager) monitorIntake(a *Agent, cmd interface{ Wait() error }, reply *bytes.Buffer) {
+func (m *Manager) monitorIntake(a *Agent, cmd interface{ Wait() error }, reply *bytes.Buffer, capture *CaptureWriter) {
 	run := a.intake
 	werr := cmd.Wait()
+	if capture != nil {
+		capture.Flush()
+	}
 	removePIDMarker(run.issue)
 
 	m.mu.RLock()
@@ -310,13 +313,20 @@ func (m *Manager) monitorIntake(a *Agent, cmd interface{ Wait() error }, reply *
 		return
 	}
 	if werr != nil {
-		err := fmt.Errorf("%s exited: %w (see %s)", planner.KiroCommand, werr, intakeLogPath(run.issue))
+		err := fmt.Errorf("%s exited: %w (see %s)", planner.AgyCommand, werr, intakeLogPath(run.issue))
+		m.intakeAttemptFailed(a, planner.InvokeFailure(attempt, err), failure.Recoverable)
+		return
+	}
+
+	docReply, parseErr := planner.ParseAutomatedReply(reply.String())
+	if parseErr != nil {
+		err := fmt.Errorf("%s failed: %w (see %s)", planner.AgyCommand, parseErr, intakeLogPath(run.issue))
 		m.intakeAttemptFailed(a, planner.InvokeFailure(attempt, err), failure.Recoverable)
 		return
 	}
 
 	out, err := m.plannerBoundary(run).Process(run.ctx, planner.Request{
-		Reply:   planner.StripANSI(reply.String()),
+		Reply:   docReply,
 		Attempt: attempt,
 		Target:  provenance.Target{Number: run.issue, ObservedRevision: revision},
 	})
@@ -373,7 +383,7 @@ func (m *Manager) intakeAttemptFailed(a *Agent, fc guard.FailureContext, d failu
 
 	target := failure.Target{Repo: m.config.Repo, Issue: run.issue, FailLabel: failure.FailedLabel(m.config.Label)}
 	remedy := fmt.Sprintf("Read the intake log at %s to see why planning failed, fix the cause (the issue text, "+
-		"or the kiro-cli login), then run `validate %d` in the Kairon TUI.", intakeLogPath(run.issue), run.issue)
+		"or the agy login), then run `validate %d` in the Kairon TUI.", intakeLogPath(run.issue), run.issue)
 	if err := failure.PunchOut(stoppable{m.github, run.ctx}, target, runID, fc, remedy); err != nil {
 		if run.ctx.Err() != nil {
 			m.endIntake(a, IntakeResult{Outcome: IntakeStopped})

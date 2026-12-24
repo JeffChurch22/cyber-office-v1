@@ -1,7 +1,9 @@
 package planner
 
 import (
+	"encoding/json"
 	"errors"
+	"io"
 	"regexp"
 	"strings"
 )
@@ -28,12 +30,12 @@ const (
 var openFence = regexp.MustCompile("^```(?:yaml|yml)[ \t]*$")
 
 // Extract returns the stage-output document text from an agent reply: the
-// whole reply, or the content of one yaml or yml fence that is the whole
-// reply. Blank lines around the document or the fence are ignored. Anything
-// else before or after it (prose, a second fence, a second document) returns
-// ErrExtraneousText, and an empty reply or a fence that is never closed
-// returns ErrNoDocument. Extract does not parse the document; that is
-// stageoutput.Parse's job.
+// whole reply (YAML or a single JSON stage-output object), or the content of
+// one yaml or yml fence that is the whole reply. Blank lines around the
+// document or the fence are ignored. Anything else before or after it (prose,
+// a second fence, a second document) returns ErrExtraneousText, and an empty
+// reply or a fence that is never closed returns ErrNoDocument. Extract does
+// not parse the document; that is stageoutput.Parse's job.
 func Extract(reply string) (string, error) {
 	lines := strings.Split(strings.ReplaceAll(reply, "\r\n", "\n"), "\n")
 	lines = trimBlankLines(lines)
@@ -62,12 +64,35 @@ func Extract(reply string) (string, error) {
 		if len(lines) == 0 {
 			return "", ErrNoDocument
 		}
+	} else if trimmed := strings.TrimSpace(strings.Join(lines, "\n")); strings.HasPrefix(trimmed, "{") {
+		if err := checkSingleJSONDocument(trimmed); err != nil {
+			return "", err
+		}
+		return trimmed + "\n", nil
 	}
 
 	if err := checkSingleDocument(lines); err != nil {
 		return "", err
 	}
 	return strings.Join(lines, "\n") + "\n", nil
+}
+
+// checkSingleJSONDocument verifies that s is exactly one JSON object carrying
+// schema_version with no trailing text or second object.
+func checkSingleJSONDocument(s string) error {
+	var obj map[string]json.RawMessage
+	dec := json.NewDecoder(strings.NewReader(s))
+	if err := dec.Decode(&obj); err != nil || obj == nil {
+		return ErrExtraneousText
+	}
+	var trailing any
+	if err := dec.Decode(&trailing); err != io.EOF {
+		return ErrExtraneousText
+	}
+	if _, ok := obj["schema_version"]; !ok {
+		return ErrExtraneousText
+	}
+	return nil
 }
 
 // checkSingleDocument verifies that lines hold one YAML mapping that opens with
