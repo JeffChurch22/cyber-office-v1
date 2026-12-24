@@ -1,6 +1,7 @@
 package planner
 
 import (
+	"encoding/json"
 	"errors"
 	"go/ast"
 	"go/parser"
@@ -17,14 +18,39 @@ import (
 func TestAgyArgsIsAutomatedAndNeverBypassesPermissions(t *testing.T) {
 	t.Parallel()
 	argv := AgyArgs(AgentAutomated, "Canonicalize owner/repo#42")
-	want := []string{
+	settingsIdx := slices.Index(argv, "--settings")
+	if settingsIdx < 0 || settingsIdx+1 >= len(argv) {
+		t.Fatalf("argv missing --settings <json>: %v", argv)
+	}
+	wantPrefix := []string{
 		"-p", "Canonicalize owner/repo#42",
 		"--agent", "planner-automated",
 		"--output-format", "json",
 		"--json-schema", stageoutput.JSONSchema(),
 	}
-	if !slices.Equal(argv, want) {
-		t.Errorf("argv = %v, want %v", argv, want)
+	if !slices.Equal(argv[:len(wantPrefix)], wantPrefix) {
+		t.Errorf("argv prefix = %v, want %v", argv[:len(wantPrefix)], wantPrefix)
+	}
+	var settings struct {
+		AgentMode               string `json:"agentMode"`
+		ToolPermission          string `json:"toolPermission"`
+		AllowNonWorkspaceAccess bool   `json:"allowNonWorkspaceAccess"`
+		Permissions             struct {
+			Allow []string `json:"allow"`
+			Deny  []string `json:"deny"`
+		} `json:"permissions"`
+	}
+	if err := json.Unmarshal([]byte(argv[settingsIdx+1]), &settings); err != nil {
+		t.Fatalf("unmarshal --settings JSON: %v", err)
+	}
+	if settings.AgentMode != "" || settings.ToolPermission != "request-review" || settings.AllowNonWorkspaceAccess {
+		t.Errorf("unexpected intake settings posture: %+v", settings)
+	}
+	if !slices.Contains(settings.Permissions.Allow, "read_file(.)") || !slices.Contains(settings.Permissions.Allow, "command(gh issue view)") {
+		t.Errorf("intake permissions.allow = %v, want read_file(.) and command(gh issue view)", settings.Permissions.Allow)
+	}
+	if !slices.Contains(settings.Permissions.Deny, "write_file(*)") {
+		t.Errorf("intake permissions.deny = %v, want write_file(*)", settings.Permissions.Deny)
 	}
 	for _, a := range argv {
 		if strings.Contains(a, "trust") || strings.Contains(a, "dangerously") {
@@ -39,14 +65,38 @@ func TestAgyArgsIsAutomatedAndNeverBypassesPermissions(t *testing.T) {
 func TestAutomatedCommandRunsPlannerAutomatedInDir(t *testing.T) {
 	t.Parallel()
 	cmd := AutomatedCommand("do it", "/work/tree")
-	if got := cmd.Args; !slices.Equal(got, append([]string{AgyCommand}, AgyArgs(AgentAutomated, "do it")...)) {
-		t.Errorf("args = %v, want agy with the automated argv", got)
+	if cmd.Args[0] != AgyCommand {
+		t.Errorf("argv[0] = %q, want %q", cmd.Args[0], AgyCommand)
+	}
+	settingsIdx := slices.Index(cmd.Args, "--settings")
+	if settingsIdx < 0 || settingsIdx+1 >= len(cmd.Args) {
+		t.Fatalf("argv missing --settings <json>: %v", cmd.Args)
+	}
+	if !strings.Contains(cmd.Args[settingsIdx+1], "read_file(/work/tree)") {
+		t.Errorf("intake --settings = %s, want read_file(/work/tree)", cmd.Args[settingsIdx+1])
 	}
 	if cmd.Dir != "/work/tree" {
 		t.Errorf("dir = %q, want /work/tree", cmd.Dir)
 	}
 	if cmd.Process != nil {
 		t.Error("AutomatedCommand must not start the process")
+	}
+
+	unsafeCmd := AutomatedCommand("do it", "/work/evil)\ncommand(rm)")
+	unsafeIdx := slices.Index(unsafeCmd.Args, "--settings")
+	if unsafeIdx < 0 || unsafeIdx+1 >= len(unsafeCmd.Args) {
+		t.Fatalf("unsafe argv missing --settings: %v", unsafeCmd.Args)
+	}
+	var unsafeSettings struct {
+		Permissions struct {
+			Allow []string `json:"allow"`
+		} `json:"permissions"`
+	}
+	if err := json.Unmarshal([]byte(unsafeCmd.Args[unsafeIdx+1]), &unsafeSettings); err != nil {
+		t.Fatalf("unmarshal unsafe --settings: %v", err)
+	}
+	if slices.Contains(unsafeSettings.Permissions.Allow, "command(rm)") || !slices.Contains(unsafeSettings.Permissions.Allow, "read_file(.)") {
+		t.Errorf("unsafe dir affected permissions.allow: %v", unsafeSettings.Permissions.Allow)
 	}
 }
 
@@ -78,6 +128,10 @@ func TestAutomatedCommandUsesAgyJSONSchema(t *testing.T) {
 	}
 	if !strings.HasPrefix(strings.TrimSpace(cmd.Args[schemaIdx+1]), "{") {
 		t.Errorf("--json-schema value does not look like a JSON object: %q", cmd.Args[schemaIdx+1])
+	}
+	settingsIdx := slices.Index(cmd.Args, "--settings")
+	if settingsIdx < 0 || settingsIdx+1 >= len(cmd.Args) || !strings.HasPrefix(strings.TrimSpace(cmd.Args[settingsIdx+1]), "{") {
+		t.Errorf("argv missing inline JSON --settings: %v", cmd.Args)
 	}
 	if cmd.Dir != "/work/tree" {
 		t.Errorf("dir = %q, want /work/tree", cmd.Dir)

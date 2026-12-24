@@ -5,10 +5,19 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
-	"regexp"
 	"strings"
 	"sync"
 	"sync/atomic"
+	"unicode"
+	"unicode/utf8"
+
+	"github.com/jbrinkman/kairon/internal/planner"
+)
+
+const (
+	maxCapturedLineBytes    = 16 * 1024
+	maxStepUpdateFieldBytes = 4 * 1024
+	maxStepUpdateRawBytes   = 8 * 1024
 )
 
 // StepUpdateUsage holds token counts reported in an agy stream-json step_update.
@@ -65,8 +74,8 @@ type StepUpdateEvent struct {
 	Raw             json.RawMessage   `json:"raw,omitempty"`
 }
 
-// OutputCapture captures and stores agent output with ANSI stripping and
-// structured agy `step_update` events.
+// OutputCapture captures and stores agent output with ANSI stripping,
+// single-line sanitization, bounded memory, and structured agy `step_update` events.
 // Uses index-based ring buffers to avoid O(n) slice shifting on every entry.
 //
 // OutputCapture ALWAYS accumulates data regardless of display state.
@@ -81,7 +90,6 @@ type OutputCapture struct {
 	eventHead  int // next write position for step_update events
 	eventCount int // number of valid event entries (<= maxSize)
 	gen        atomic.Uint64
-	ansiRegex  *regexp.Regexp
 }
 
 // NewOutputCapture creates a new output capture with specified buffer size.
@@ -90,20 +98,19 @@ func NewOutputCapture(maxSize int) *OutputCapture {
 		maxSize = 1
 	}
 	return &OutputCapture{
-		buffer:    make([]string, maxSize),
-		events:    make([]StepUpdateEvent, maxSize),
-		maxSize:   maxSize,
-		ansiRegex: regexp.MustCompile(`\x1b\[[0-9;]*[mK]`),
+		buffer:  make([]string, maxSize),
+		events:  make([]StepUpdateEvent, maxSize),
+		maxSize: maxSize,
 	}
 }
 
-// AddLine adds a line to the ring buffer, stripping ANSI sequences.
+// AddLine adds a bounded line to the ring buffer, stripping ANSI sequences.
 func (oc *OutputCapture) AddLine(line string) {
 	oc.mu.Lock()
 	defer oc.mu.Unlock()
 
-	stripped := oc.ansiRegex.ReplaceAllString(line, "")
-	oc.buffer[oc.head] = stripped
+	clean := truncateUTF8(planner.StripANSI(line), maxCapturedLineBytes)
+	oc.buffer[oc.head] = clean
 	oc.head = (oc.head + 1) % oc.maxSize
 	if oc.count < oc.maxSize {
 		oc.count++
@@ -111,12 +118,12 @@ func (oc *OutputCapture) AddLine(line string) {
 	oc.gen.Add(1)
 }
 
-// AddStepUpdate adds a structured agy step_update event to the ring buffer.
+// AddStepUpdate adds a bounded structured agy step_update event to the ring buffer.
 func (oc *OutputCapture) AddStepUpdate(ev StepUpdateEvent) {
 	oc.mu.Lock()
 	defer oc.mu.Unlock()
 
-	oc.events[oc.eventHead] = ev
+	oc.events[oc.eventHead] = boundStepUpdateEvent(ev)
 	oc.eventHead = (oc.eventHead + 1) % oc.maxSize
 	if oc.eventCount < oc.maxSize {
 		oc.eventCount++
@@ -178,10 +185,57 @@ type agyStreamEnvelope struct {
 }
 
 func (oc *OutputCapture) stripANSI(s string) string {
-	if oc == nil || oc.ansiRegex == nil {
+	return planner.StripANSI(s)
+}
+
+func sanitizeSingleLine(s string) string {
+	s = planner.StripANSI(s)
+	var b strings.Builder
+	b.Grow(len(s))
+	for _, r := range s {
+		switch r {
+		case '\r', '\n', '\t':
+			b.WriteByte(' ')
+		default:
+			if unicode.IsControl(r) {
+				continue
+			}
+			b.WriteRune(r)
+		}
+	}
+	return b.String()
+}
+
+func truncateUTF8(s string, maxBytes int) string {
+	if maxBytes <= 0 || len(s) <= maxBytes {
 		return s
 	}
-	return oc.ansiRegex.ReplaceAllString(s, "")
+	cut := maxBytes
+	for cut > 0 && !utf8.RuneStart(s[cut]) {
+		cut--
+	}
+	return s[:cut]
+}
+
+func boundStepUpdateEvent(ev StepUpdateEvent) StepUpdateEvent {
+	ev.TextDelta = truncateUTF8(ev.TextDelta, maxStepUpdateFieldBytes)
+	if ev.ToolInfo != nil {
+		ti := *ev.ToolInfo
+		ti.Output = truncateUTF8(ti.Output, maxStepUpdateFieldBytes)
+		if len(ti.Parameters) > maxStepUpdateFieldBytes {
+			ti.Parameters = nil
+		}
+		if ti.Error != nil {
+			te := *ti.Error
+			te.Message = truncateUTF8(te.Message, maxStepUpdateFieldBytes)
+			ti.Error = &te
+		}
+		ev.ToolInfo = &ti
+	}
+	if len(ev.Raw) > maxStepUpdateRawBytes {
+		ev.Raw = nil
+	}
+	return ev
 }
 
 // parseStepUpdateLine decodes one NDJSON line emitted by `agy --output-format stream-json`.
@@ -208,27 +262,29 @@ func parseStepUpdateLine(rawLine, source string) (StepUpdateEvent, bool) {
 		ev.ConversationID = env.ConversationID
 	}
 	ev.Source = strings.TrimSpace(source)
-	ev.Raw = append(json.RawMessage(nil), []byte(trimmed)...)
-	return ev, true
+	if len(trimmed) <= maxStepUpdateRawBytes {
+		ev.Raw = append(json.RawMessage(nil), []byte(trimmed)...)
+	}
+	return boundStepUpdateEvent(ev), true
 }
 
-// formatStepUpdateLine builds a readable plain-text summary of a step_update
-// event for OutputCapture's line buffer.
+// formatStepUpdateLine builds a readable, single-line inert plain-text summary
+// of a step_update event for OutputCapture's line buffer.
 func formatStepUpdateLine(ev StepUpdateEvent) string {
 	var header []string
 	header = append(header, fmt.Sprintf("step %d", ev.StepIndex))
-	if ev.State != "" {
-		header = append(header, ev.State)
+	if s := sanitizeSingleLine(ev.State); s != "" {
+		header = append(header, s)
 	}
-	if ev.StepType != "" {
-		header = append(header, ev.StepType)
+	if s := sanitizeSingleLine(ev.StepType); s != "" {
+		header = append(header, s)
 	}
 	prefix := "[" + strings.Join(header, " ") + "]"
-	if ev.TextDelta != "" {
-		return prefix + " " + ev.TextDelta
+	if s := sanitizeSingleLine(ev.TextDelta); s != "" {
+		return prefix + " " + s
 	}
-	if ev.ToolName != "" {
-		return prefix + " " + ev.ToolName
+	if s := sanitizeSingleLine(ev.ToolName); s != "" {
+		return prefix + " " + s
 	}
 	return prefix
 }
@@ -236,11 +292,12 @@ func formatStepUpdateLine(ev StepUpdateEvent) string {
 // CaptureWriter wraps an optional writer to capture output lines and parse
 // agy NDJSON `step_update` events into OutputCapture.
 type CaptureWriter struct {
-	mu      sync.Mutex
-	writer  io.Writer
-	capture *OutputCapture
-	lineBuf []byte
-	prefix  string
+	mu            sync.Mutex
+	writer        io.Writer
+	capture       *OutputCapture
+	lineBuf       []byte
+	lineTruncated bool
+	prefix        string
 }
 
 // NewCaptureWriter creates a writer that captures output while preserving existing behavior.
@@ -253,8 +310,8 @@ func NewCaptureWriter(writer io.Writer, capture *OutputCapture, prefix string) *
 	}
 }
 
-// Write implements io.Writer, capturing lines and structured step_update events
-// while delegating untouched raw bytes to the wrapped writer.
+// Write implements io.Writer, capturing bounded lines and structured step_update
+// events while delegating untouched raw bytes to the wrapped writer.
 func (cw *CaptureWriter) Write(p []byte) (int, error) {
 	cw.mu.Lock()
 	defer cw.mu.Unlock()
@@ -270,12 +327,25 @@ func (cw *CaptureWriter) Write(p []byte) (int, error) {
 		if len(chunk) == 0 {
 			continue
 		}
-
-		cw.lineBuf = append(cw.lineBuf, chunk...)
-		if cw.lineBuf[len(cw.lineBuf)-1] == '\n' {
-			line := bytes.TrimSuffix(cw.lineBuf, []byte("\n"))
-			cw.recordLineLocked(line)
+		hasNewline := chunk[len(chunk)-1] == '\n'
+		payload := chunk
+		if hasNewline {
+			payload = bytes.TrimSuffix(chunk, []byte("\n"))
+		}
+		if remaining := maxCapturedLineBytes - len(cw.lineBuf); remaining > 0 {
+			if len(payload) > remaining {
+				cw.lineBuf = append(cw.lineBuf, payload[:remaining]...)
+				cw.lineTruncated = true
+			} else {
+				cw.lineBuf = append(cw.lineBuf, payload...)
+			}
+		} else if len(payload) > 0 {
+			cw.lineTruncated = true
+		}
+		if hasNewline {
+			cw.recordLineLocked(cw.lineBuf, cw.lineTruncated)
 			cw.lineBuf = cw.lineBuf[:0]
+			cw.lineTruncated = false
 		}
 	}
 
@@ -286,15 +356,28 @@ func (cw *CaptureWriter) Write(p []byte) (int, error) {
 func (cw *CaptureWriter) Flush() {
 	cw.mu.Lock()
 	defer cw.mu.Unlock()
-	if len(cw.lineBuf) == 0 {
+	if len(cw.lineBuf) == 0 && !cw.lineTruncated {
 		return
 	}
-	cw.recordLineLocked(cw.lineBuf)
+	cw.recordLineLocked(cw.lineBuf, cw.lineTruncated)
 	cw.lineBuf = cw.lineBuf[:0]
+	cw.lineTruncated = false
 }
 
-func (cw *CaptureWriter) recordLineLocked(line []byte) {
+func (cw *CaptureWriter) recordLineLocked(line []byte, truncated bool) {
 	if cw.capture == nil {
+		return
+	}
+	if truncated {
+		const suffix = " [truncated]"
+		bodyBudget := maxCapturedLineBytes - len(cw.prefix) - len(suffix)
+		body := sanitizeSingleLine(string(bytes.TrimSuffix(line, []byte("\r"))))
+		if bodyBudget > 0 {
+			body = truncateUTF8(body, bodyBudget)
+		} else {
+			body = ""
+		}
+		cw.capture.AddLine(cw.prefix + body + suffix)
 		return
 	}
 	clean := cw.capture.stripANSI(string(bytes.TrimSuffix(line, []byte("\r"))))

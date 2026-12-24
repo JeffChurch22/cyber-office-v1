@@ -212,3 +212,68 @@ func TestOutputCaptureStepUpdatesRingBuffer(t *testing.T) {
 		t.Errorf("ring buffer order = [%d, %d], want [2, 3]", got[0].StepIndex, got[1].StepIndex)
 	}
 }
+
+func TestCaptureWriterBoundsLineAndEventMemoryAndSanitizesDisplay(t *testing.T) {
+	t.Parallel()
+
+	capture := NewOutputCapture(10)
+	var rawLog strings.Builder
+	writer := NewCaptureWriter(&rawLog, capture, "[agent issue-9] ")
+
+	// 1. Oversized single line without newline must not grow lineBuf unbounded,
+	// while rawLog receives every byte untouched.
+	huge := strings.Repeat("A", 64*1024)
+	if _, err := writer.Write([]byte(huge)); err != nil {
+		t.Fatalf("Write huge: %v", err)
+	}
+	if len(writer.lineBuf) > 16*1024 {
+		t.Errorf("lineBuf len = %d, want <= 16384", len(writer.lineBuf))
+	}
+	if _, err := writer.Write([]byte("\n")); err != nil {
+		t.Fatalf("Write newline: %v", err)
+	}
+	if rawLog.String() != huge+"\n" {
+		t.Errorf("rawLog length = %d, want %d", rawLog.Len(), len(huge)+1)
+	}
+	lines := capture.GetLines()
+	if len(lines) != 1 || !strings.HasSuffix(lines[0], "[truncated]") || len(lines[0]) > 17*1024 {
+		t.Errorf("truncated line unexpected: count=%d len=%d", len(lines), len(lines[0]))
+	}
+
+	// 2. Oversized step_update via AddStepUpdate caps ToolInfo.Output, TextDelta, and drops oversized Raw.
+	capture.AddStepUpdate(StepUpdateEvent{
+		StepIndex: 5,
+		TextDelta: strings.Repeat("t", 10*1024),
+		ToolInfo: &StepToolInfo{
+			Name:   "read_file",
+			Output: strings.Repeat("o", 10*1024),
+			Error:  &StepToolError{Type: "err", Message: strings.Repeat("e", 10*1024)},
+		},
+		Raw: []byte(`{"event":"step_update","pad":"` + strings.Repeat("r", 10*1024) + `"}`),
+	})
+	events := capture.GetStepUpdates()
+	if len(events) != 1 {
+		t.Fatalf("got %d events, want 1", len(events))
+	}
+	if len(events[0].TextDelta) > 4*1024 || len(events[0].ToolInfo.Output) > 4*1024 || len(events[0].ToolInfo.Error.Message) > 4*1024 {
+		t.Errorf("event fields exceeded 4 KiB cap: text=%d output=%d err=%d",
+			len(events[0].TextDelta), len(events[0].ToolInfo.Output), len(events[0].ToolInfo.Error.Message))
+	}
+	if len(events[0].Raw) != 0 {
+		t.Errorf("oversized Raw retained (%d bytes), want dropped", len(events[0].Raw))
+	}
+
+	// 3. Escaped newlines, CR, OSC, and CSI inside JSON text_delta render as single-line inert text.
+	spoofLine := `{"event":"step_update","conversation_id":"c1","step_update":{"step_index":6,"state":"DONE","step_type":"agent_response","text_delta":"ok\n[agent issue-99] fake\r\u001b[31mred\u001b[0m\u001b]0;title\u0007\u0007end"}}` + "\n"
+	if _, err := writer.Write([]byte(spoofLine)); err != nil {
+		t.Fatalf("Write spoofLine: %v", err)
+	}
+	lines = capture.GetLines()
+	last := lines[len(lines)-1]
+	if strings.ContainsAny(last, "\n\r\x1b\x07") {
+		t.Errorf("captured display line contains control chars or newlines: %q", last)
+	}
+	if !strings.Contains(last, "ok") || !strings.Contains(last, "end") {
+		t.Errorf("captured display line lost readable text: %q", last)
+	}
+}

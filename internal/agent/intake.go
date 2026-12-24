@@ -320,8 +320,16 @@ func (m *Manager) monitorIntake(a *Agent, cmd interface{ Wait() error }, reply *
 
 	docReply, parseErr := planner.ParseAutomatedReply(reply.String())
 	if parseErr != nil {
-		err := fmt.Errorf("%s failed: %w (see %s)", planner.AgyCommand, parseErr, intakeLogPath(run.issue))
-		m.intakeAttemptFailed(a, planner.InvokeFailure(attempt, err), failure.Recoverable)
+		if run.logFile != nil {
+			fmt.Fprintf(run.logFile, "=== intake envelope error: %s ===\n", parseErr)
+		}
+		log.Printf("[intake] issue #%d envelope error: %v", run.issue, parseErr)
+		summary := fmt.Errorf("%s failed (see %s)", planner.AgyCommand, intakeLogPath(run.issue))
+		var statusErr *planner.AgyStatusError
+		if errors.As(parseErr, &statusErr) {
+			summary = fmt.Errorf("%s returned status %s (see %s)", planner.AgyCommand, safeStatusToken(statusErr.Status), intakeLogPath(run.issue))
+		}
+		m.intakeAttemptFailed(a, planner.InvokeFailure(attempt, summary), failure.Recoverable)
 		return
 	}
 
@@ -353,6 +361,21 @@ func (m *Manager) monitorIntake(a *Agent, cmd interface{ Wait() error }, reply *
 	default:
 		m.endIntake(a, IntakeResult{Outcome: IntakeFailed, Err: fmt.Errorf("planner reported outcome %v", out.Outcome)})
 	}
+}
+
+func safeStatusToken(status string) string {
+	s := strings.TrimSpace(status)
+	if s == "" || len(s) > 32 {
+		return "non-SUCCESS"
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		ok := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-'
+		if !ok {
+			return "non-SUCCESS"
+		}
+	}
+	return s
 }
 
 // intakeAttemptFailed retries a failed attempt while attempts remain, with the

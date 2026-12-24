@@ -65,10 +65,11 @@ func Extract(reply string) (string, error) {
 			return "", ErrNoDocument
 		}
 	} else if trimmed := strings.TrimSpace(strings.Join(lines, "\n")); strings.HasPrefix(trimmed, "{") {
-		if err := checkSingleJSONDocument(trimmed); err != nil {
+		normalized, err := normalizeSingleJSONDocument(trimmed)
+		if err != nil {
 			return "", err
 		}
-		return trimmed + "\n", nil
+		return normalized + "\n", nil
 	}
 
 	if err := checkSingleDocument(lines); err != nil {
@@ -77,22 +78,158 @@ func Extract(reply string) (string, error) {
 	return strings.Join(lines, "\n") + "\n", nil
 }
 
-// checkSingleJSONDocument verifies that s is exactly one JSON object carrying
-// schema_version with no trailing text or second object.
-func checkSingleJSONDocument(s string) error {
-	var obj map[string]json.RawMessage
+// normalizeSingleJSONDocument verifies that s is exactly one JSON object
+// carrying a top-level schema_version key with no trailing tokens, and re-emits
+// it with JSON string escapes decoded (for example surrogate pairs and \/) so
+// yaml.v3 accepts it. Walking the token stream with UseNumber preserves exact
+// numeric spellings, duplicate keys, nulls, and empty arrays/strings for
+// stageoutput.Parse's strict checks.
+func normalizeSingleJSONDocument(s string) (string, error) {
 	dec := json.NewDecoder(strings.NewReader(s))
-	if err := dec.Decode(&obj); err != nil || obj == nil {
-		return ErrExtraneousText
+	dec.UseNumber()
+
+	var out strings.Builder
+	writeString := func(v string) {
+		var buf strings.Builder
+		enc := json.NewEncoder(&buf)
+		enc.SetEscapeHTML(false)
+		_ = enc.Encode(v)
+		out.WriteString(strings.TrimSuffix(buf.String(), "\n"))
 	}
-	var trailing any
-	if err := dec.Decode(&trailing); err != io.EOF {
-		return ErrExtraneousText
+
+	type container struct {
+		isObject    bool
+		expectKey   bool
+		needComma   bool
+		expectValue bool
 	}
-	if _, ok := obj["schema_version"]; !ok {
-		return ErrExtraneousText
+	var stack []container
+	hasSchemaVersion := false
+	topLevelDone := false
+
+	for {
+		tok, err := dec.Token()
+		if err == io.EOF {
+			break
+		}
+		if err != nil || topLevelDone {
+			return "", ErrExtraneousText
+		}
+
+		if len(stack) == 0 {
+			d, ok := tok.(json.Delim)
+			if !ok || d != '{' {
+				return "", ErrExtraneousText
+			}
+			out.WriteByte('{')
+			stack = append(stack, container{isObject: true, expectKey: true})
+			continue
+		}
+
+		top := &stack[len(stack)-1]
+		if d, ok := tok.(json.Delim); ok {
+			switch d {
+			case '{':
+				if top.isObject && top.expectKey {
+					return "", ErrExtraneousText
+				}
+				if !top.isObject && top.needComma {
+					out.WriteByte(',')
+				}
+				out.WriteByte('{')
+				top.expectValue = false
+				top.needComma = true
+				stack = append(stack, container{isObject: true, expectKey: true})
+			case '[':
+				if top.isObject && top.expectKey {
+					return "", ErrExtraneousText
+				}
+				if !top.isObject && top.needComma {
+					out.WriteByte(',')
+				}
+				out.WriteByte('[')
+				top.expectValue = false
+				top.needComma = true
+				stack = append(stack, container{})
+			case '}':
+				if !top.isObject || top.expectValue {
+					return "", ErrExtraneousText
+				}
+				out.WriteByte('}')
+				stack = stack[:len(stack)-1]
+				if len(stack) == 0 {
+					topLevelDone = true
+				} else {
+					parent := &stack[len(stack)-1]
+					if parent.isObject {
+						parent.expectKey = true
+					}
+					parent.needComma = true
+				}
+			case ']':
+				if top.isObject {
+					return "", ErrExtraneousText
+				}
+				out.WriteByte(']')
+				stack = stack[:len(stack)-1]
+				parent := &stack[len(stack)-1]
+				if parent.isObject {
+					parent.expectKey = true
+				}
+				parent.needComma = true
+			}
+			continue
+		}
+
+		if top.isObject && top.expectKey {
+			key, ok := tok.(string)
+			if !ok {
+				return "", ErrExtraneousText
+			}
+			if top.needComma {
+				out.WriteByte(',')
+			}
+			writeString(key)
+			out.WriteByte(':')
+			if len(stack) == 1 && key == "schema_version" {
+				hasSchemaVersion = true
+			}
+			top.expectKey = false
+			top.expectValue = true
+			top.needComma = false
+			continue
+		}
+
+		if !top.isObject && top.needComma {
+			out.WriteByte(',')
+		}
+		switch v := tok.(type) {
+		case string:
+			writeString(v)
+		case json.Number:
+			out.WriteString(v.String())
+		case bool:
+			if v {
+				out.WriteString("true")
+			} else {
+				out.WriteString("false")
+			}
+		case nil:
+			out.WriteString("null")
+		default:
+			return "", ErrExtraneousText
+		}
+		top.expectValue = false
+		top.needComma = true
+		if top.isObject {
+			top.expectKey = true
+		}
 	}
-	return nil
+
+	if !topLevelDone || len(stack) != 0 || !hasSchemaVersion {
+		return "", ErrExtraneousText
+	}
+	return out.String(), nil
 }
 
 // checkSingleDocument verifies that lines hold one YAML mapping that opens with

@@ -105,6 +105,45 @@ func JSONSchema() string {
 					},
 				},
 			},
+			"allOf": []any{
+				map[string]any{
+					"if": map[string]any{
+						"properties": map[string]any{
+							"result": map[string]any{"const": string(ResultCanonical)},
+						},
+						"required": []string{"result"},
+					},
+					"then": map[string]any{
+						"required": []string{"body"},
+						"properties": map[string]any{
+							"body": map[string]any{
+								"type":      "string",
+								"minLength": 1,
+								"pattern":   `\S`,
+							},
+						},
+						"not": map[string]any{"required": []string{"unresolved"}},
+					},
+				},
+				map[string]any{
+					"if": map[string]any{
+						"properties": map[string]any{
+							"result": map[string]any{"const": string(ResultPunchOut)},
+						},
+						"required": []string{"result"},
+					},
+					"then": map[string]any{
+						"required": []string{"unresolved"},
+						"properties": map[string]any{
+							"unresolved": map[string]any{
+								"type":     "array",
+								"minItems": 1,
+							},
+						},
+						"not": map[string]any{"required": []string{"body"}},
+					},
+				},
+			},
 		}
 		raw, err := json.Marshal(schema)
 		if err != nil {
