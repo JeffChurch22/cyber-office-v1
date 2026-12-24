@@ -153,28 +153,39 @@ func TestWeightedTokens(t *testing.T) {
 	u := Usage{
 		InputTokens:     1000,
 		CacheReadTokens: 1000,
-		OutputTokens:    1000,
-		ThinkingTokens:  1000,
+		OutputTokens:    1000, // includes 600 thinking tokens
+		ThinkingTokens:  600,
 	}
-	// Carbon: 1000*4 + 1000*0.20 + 2000*20 = 44200 weighted units.
+	// Carbon: 1000*4 + 1000*0.20 + 1000*20 = 24200 weighted units (thinking not double-counted).
 	gotCarbon := WeightedTokens("gemini-4-carbon-high", u, prices)
-	if math.Abs(gotCarbon-44200) > 1e-6 {
-		t.Errorf("WeightedTokens(carbon) = %v, want 44200", gotCarbon)
+	if math.Abs(gotCarbon-24200) > 1e-6 {
+		t.Errorf("WeightedTokens(carbon) = %v, want 24200", gotCarbon)
+	}
+	// With ThinkingCountsAsOutput=false, only 400 visible output tokens count.
+	noThink := PriceTable{
+		"gemini-4-carbon-high": {InputUSDPerMTok: 4, OutputUSDPerMTok: 20, CachedInputUSDPerMTok: 0.20, ThinkingCountsAsOutput: BoolPtr(false)},
+	}
+	gotNoThink := WeightedTokens("gemini-4-carbon-high", u, noThink)
+	if math.Abs(gotNoThink-12200) > 1e-6 {
+		t.Errorf("WeightedTokens(carbon, no thinking) = %v, want 12200", gotNoThink)
 	}
 	// Hydrogen is cheaper than Carbon for identical tokens.
 	gotHydrogen := WeightedTokens("gemini-4-hydrogen-medium", u, prices)
 	if !(gotHydrogen > 0 && gotHydrogen < gotCarbon) {
 		t.Errorf("WeightedTokens(hydrogen) = %v, want (0, %v)", gotHydrogen, gotCarbon)
 	}
-	// Unknown model still produces positive fallback weighted burn.
+	// Unknown model still produces positive fallback weighted burn (without double-counting thinking).
 	gotUnknown := WeightedTokens("unknown-model", u, prices)
-	wantUnknown := 1000.0 + 50.0 + 10000.0
+	wantUnknown := 1000.0 + 50.0 + 5000.0
 	if math.Abs(gotUnknown-wantUnknown) > 1e-6 {
 		t.Errorf("WeightedTokens(unknown) = %v, want %v", gotUnknown, wantUnknown)
 	}
-	// Negative token counts yield 0.
+	// Negative token counts or thinking > output yield 0.
 	if got := WeightedTokens("gemini-4-carbon-high", Usage{InputTokens: -5}, prices); got != 0 {
 		t.Errorf("WeightedTokens(negative) = %v, want 0", got)
+	}
+	if got := WeightedTokens("gemini-4-carbon-high", Usage{OutputTokens: 100, ThinkingTokens: 200}, prices); got != 0 {
+		t.Errorf("WeightedTokens(thinking > output) = %v, want 0", got)
 	}
 }
 
@@ -395,4 +406,119 @@ func TestQuotaPoller_ExhaustedAndRaceSafety(t *testing.T) {
 		}()
 	}
 	wg.Wait()
+}
+
+func TestQuotaPoller_RejectsOutOfOrderSnapshot(t *testing.T) {
+	now := time.Date(2026, 12, 24, 12, 0, 0, 0, time.UTC)
+	reset5h := now.Add(4 * time.Hour)
+	resetWeekly := now.Add(96 * time.Hour)
+	poller := NewQuotaPoller(WithQuotaClock(func() time.Time { return now }))
+
+	_ = poller.ObserveSnapshot(QuotaSnapshot{
+		CapturedAt: now,
+		FiveHour:   QuotaWindow{UsedPct: 20, RemainingPct: 80, ResetAt: reset5h},
+		Weekly:     QuotaWindow{UsedPct: 10, RemainingPct: 90, ResetAt: resetWeekly},
+	})
+	poller.RecordUsage("gemini-4-neon-medium", Usage{InputTokens: 1_000_000})
+	_ = poller.ObserveSnapshot(QuotaSnapshot{
+		CapturedAt: now.Add(30 * time.Minute),
+		FiveHour:   QuotaWindow{UsedPct: 40, RemainingPct: 60, ResetAt: reset5h},
+		Weekly:     QuotaWindow{UsedPct: 12, RemainingPct: 88, ResetAt: resetWeekly},
+	})
+	beforeEst, _ := poller.Runway()
+
+	// Delayed snapshot captured earlier (12:15) with lower UsedPct must be rejected without mutating state.
+	err := poller.ObserveSnapshot(QuotaSnapshot{
+		CapturedAt: now.Add(15 * time.Minute),
+		FiveHour:   QuotaWindow{UsedPct: 25, RemainingPct: 75, ResetAt: reset5h},
+		Weekly:     QuotaWindow{UsedPct: 11, RemainingPct: 89, ResetAt: resetWeekly},
+	})
+	if err == nil {
+		t.Fatal("ObserveSnapshot(older) = nil, want error")
+	}
+	latest, ok := poller.Latest()
+	if !ok || latest.FiveHour.UsedPct != 40 || !latest.CapturedAt.Equal(now.Add(30*time.Minute)) {
+		t.Errorf("older snapshot mutated Latest: %+v", latest)
+	}
+	afterEst, _ := poller.Runway()
+	if afterEst.FiveHour.PctPerHour != beforeEst.FiveHour.PctPerHour || afterEst.FiveHour.TokensPerPct != beforeEst.FiveHour.TokensPerPct {
+		t.Errorf("older snapshot mutated calibration: before=%+v after=%+v", beforeEst.FiveHour, afterEst.FiveHour)
+	}
+}
+
+func TestQuotaPoller_SmallDownwardPctCorrectionDoesNotRollover(t *testing.T) {
+	now := time.Date(2026, 12, 24, 12, 0, 0, 0, time.UTC)
+	reset5h := now.Add(4 * time.Hour)
+	resetWeekly := now.Add(96 * time.Hour)
+	poller := NewQuotaPoller(WithQuotaClock(func() time.Time { return now }))
+
+	_ = poller.ObserveSnapshot(QuotaSnapshot{
+		CapturedAt: now,
+		FiveHour:   QuotaWindow{UsedPct: 20, RemainingPct: 80, ResetAt: reset5h},
+		Weekly:     QuotaWindow{UsedPct: 10, RemainingPct: 90, ResetAt: resetWeekly},
+	})
+	poller.RecordUsage("gemini-4-neon-medium", Usage{InputTokens: 1_000_000})
+	_ = poller.ObserveSnapshot(QuotaSnapshot{
+		CapturedAt: now.Add(30 * time.Minute),
+		FiveHour:   QuotaWindow{UsedPct: 40, RemainingPct: 60, ResetAt: reset5h},
+		Weekly:     QuotaWindow{UsedPct: 12, RemainingPct: 88, ResetAt: resetWeekly},
+	})
+	// Burn 1M Neon input tokens (3M weighted units) before a small downward % adjustment in the SAME reset window.
+	poller.RecordUsage("gemini-4-neon-medium", Usage{InputTokens: 1_000_000})
+	if err := poller.ObserveSnapshot(QuotaSnapshot{
+		CapturedAt: now.Add(35 * time.Minute),
+		FiveHour:   QuotaWindow{UsedPct: 39, RemainingPct: 61, ResetAt: reset5h},
+		Weekly:     QuotaWindow{UsedPct: 12, RemainingPct: 88, ResetAt: resetWeekly},
+	}); err != nil {
+		t.Fatalf("ObserveSnapshot correction: %v", err)
+	}
+	// Next tick climbs 39 -> 49 (+10%); calibration must still be active and pctPerHour non-negative.
+	if err := poller.ObserveSnapshot(QuotaSnapshot{
+		CapturedAt: now.Add(45 * time.Minute),
+		FiveHour:   QuotaWindow{UsedPct: 49, RemainingPct: 51, ResetAt: reset5h},
+		Weekly:     QuotaWindow{UsedPct: 12, RemainingPct: 88, ResetAt: resetWeekly},
+	}); err != nil {
+		t.Fatalf("ObserveSnapshot after correction: %v", err)
+	}
+	est, _ := poller.Runway()
+	if est.FiveHour.PctPerHour <= 0 {
+		t.Errorf("expected positive PctPerHour after correction+tick, got %+v", est.FiveHour)
+	}
+	// Because 3M weighted units were preserved instead of wiped as a rollover,
+	// EMA updates from 150k using 3M/10% = 300k -> 225k!
+	if math.Abs(est.FiveHour.TokensPerPct-225_000) > 1e-3 {
+		t.Errorf("TokensPerPct = %v, want 225000 (downward correction wiped tokensSinceTick?)", est.FiveHour.TokensPerPct)
+	}
+}
+
+func TestQuotaPoller_RunwayAgesBetweenPolls(t *testing.T) {
+	now := time.Date(2026, 12, 24, 12, 0, 0, 0, time.UTC)
+	reset5h := now.Add(4 * time.Hour)
+	resetWeekly := now.Add(96 * time.Hour)
+	poller := NewQuotaPoller(WithQuotaClock(func() time.Time { return now }))
+
+	_ = poller.ObserveSnapshot(QuotaSnapshot{
+		CapturedAt: now,
+		FiveHour:   QuotaWindow{UsedPct: 20, RemainingPct: 80, ResetAt: reset5h},
+		Weekly:     QuotaWindow{UsedPct: 10, RemainingPct: 90, ResetAt: resetWeekly},
+	})
+	now = now.Add(30 * time.Minute)
+	_ = poller.ObserveSnapshot(QuotaSnapshot{
+		CapturedAt: now,
+		FiveHour:   QuotaWindow{UsedPct: 40, RemainingPct: 60, ResetAt: reset5h}, // 40%/hr => EmptyIn 1h30m, ResetIn 3h30m
+		Weekly:     QuotaWindow{UsedPct: 12, RemainingPct: 88, ResetAt: resetWeekly},
+	})
+
+	// Advance clock by 20 minutes without polling again.
+	now = now.Add(20 * time.Minute)
+	est, ok := poller.Runway()
+	if !ok {
+		t.Fatal("Runway = false")
+	}
+	if est.FiveHour.ResetIn != 190*time.Minute {
+		t.Errorf("ResetIn = %v, want 3h10m (aged by 20m)", est.FiveHour.ResetIn)
+	}
+	if est.FiveHour.EmptyIn != 70*time.Minute {
+		t.Errorf("EmptyIn = %v, want 1h10m (aged by 20m)", est.FiveHour.EmptyIn)
+	}
 }

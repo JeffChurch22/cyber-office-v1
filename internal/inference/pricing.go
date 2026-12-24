@@ -52,9 +52,13 @@ func (p Price) EffectiveCachedInputUSDPerMTok() float64 {
 // returned table safely.
 func DefaultPriceTable() PriceTable {
 	return PriceTable{
+		"gemini-4-carbon":       {InputUSDPerMTok: 4.00, OutputUSDPerMTok: 20.00, CachedInputUSDPerMTok: 0.20},
 		"gemini-4-carbon-*":     {InputUSDPerMTok: 4.00, OutputUSDPerMTok: 20.00, CachedInputUSDPerMTok: 0.20},
+		"gemini-4-neon":         {InputUSDPerMTok: 3.00, OutputUSDPerMTok: 15.00, CachedInputUSDPerMTok: 0.15},
 		"gemini-4-neon-*":       {InputUSDPerMTok: 3.00, OutputUSDPerMTok: 15.00, CachedInputUSDPerMTok: 0.15},
+		"gemini-4-hydrogen":     {InputUSDPerMTok: 1.50, OutputUSDPerMTok: 7.50, CachedInputUSDPerMTok: 0.075},
 		"gemini-4-hydrogen-*":   {InputUSDPerMTok: 1.50, OutputUSDPerMTok: 7.50, CachedInputUSDPerMTok: 0.075},
+		"gemini-helium":         {InputUSDPerMTok: 1.50, OutputUSDPerMTok: 7.50, CachedInputUSDPerMTok: 0.075},
 		"gemini-helium-*":       {InputUSDPerMTok: 1.50, OutputUSDPerMTok: 7.50, CachedInputUSDPerMTok: 0.075},
 		"gemini-3.5-flash-lite": {InputUSDPerMTok: 0.30, OutputUSDPerMTok: 2.50, CachedInputUSDPerMTok: 0.015},
 		"gemini-2.5-flash-lite": {InputUSDPerMTok: 0.10, OutputUSDPerMTok: 0.40, CachedInputUSDPerMTok: 0.005},
@@ -106,13 +110,26 @@ func (t PriceTable) Lookup(model string) (Price, bool) {
 	return bestPrice, found
 }
 
-// Cost prices u under model across normal input, cached input (95% off by
-// default), output, and thinking tokens (counted as output by default).
+// billableOutputTokens returns the output token count to bill under the Usage
+// contract where OutputTokens includes ThinkingTokens. Callers must verify
+// non-negative counts and ThinkingTokens <= OutputTokens first.
+func billableOutputTokens(u Usage, countsThinking bool) int {
+	if countsThinking {
+		return u.OutputTokens
+	}
+	return u.OutputTokens - u.ThinkingTokens
+}
+
+// Cost prices u under model across non-cached input, cached input (95% off by
+// default; disjoint from InputTokens), and output (which includes
+// ThinkingTokens; thinking counts as output by default).
 // A call that used no tokens spent nothing, so it is Known with USD 0 whatever
-// the model. Negative token counts or unlisted/invalid models yield
-// {USD: 0, Known: false}. A nil or empty table prices nothing.
+// the model. Negative token counts, ThinkingTokens > OutputTokens, or
+// unlisted/invalid models yield {USD: 0, Known: false}. A nil or empty table
+// prices nothing.
 func (t PriceTable) Cost(model string, u Usage) Cost {
-	if u.InputTokens < 0 || u.OutputTokens < 0 || u.ThinkingTokens < 0 || u.CacheReadTokens < 0 {
+	if u.InputTokens < 0 || u.OutputTokens < 0 || u.ThinkingTokens < 0 || u.CacheReadTokens < 0 ||
+		u.ThinkingTokens > u.OutputTokens {
 		return Cost{USD: 0, Known: false}
 	}
 	if u.InputTokens == 0 && u.OutputTokens == 0 && u.ThinkingTokens == 0 && u.CacheReadTokens == 0 {
@@ -125,10 +142,7 @@ func (t PriceTable) Cost(model string, u Usage) Cost {
 	if err := p.validate(); err != nil {
 		return Cost{USD: 0, Known: false}
 	}
-	billableOutput := u.OutputTokens
-	if p.CountsThinkingAsOutput() {
-		billableOutput += u.ThinkingTokens
-	}
+	billableOutput := billableOutputTokens(u, p.CountsThinkingAsOutput())
 	usd := float64(u.InputTokens)*p.InputUSDPerMTok/1_000_000 +
 		float64(billableOutput)*p.OutputUSDPerMTok/1_000_000
 	if u.CacheReadTokens > 0 {

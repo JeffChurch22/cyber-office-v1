@@ -46,6 +46,11 @@ const (
 )
 
 // Usage holds token accounting for one invocation.
+//
+// InputTokens excludes CacheReadTokens (non-cached input vs cached reads,
+// matching `agy`). OutputTokens includes ThinkingTokens (thinking is a subset
+// of output, matching `agy` per https://antigravity.google/docs/cli/headless/).
+// Backends whose raw format differs must normalize into this contract.
 type Usage struct {
 	InputTokens     int         `json:"InputTokens"`
 	OutputTokens    int         `json:"OutputTokens"`

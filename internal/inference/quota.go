@@ -34,6 +34,9 @@ const (
 	QuotaWindowBoth     QuotaWindowKind = "both"
 )
 
+// ErrStaleSnapshot is returned when a snapshot's CapturedAt precedes the latest accepted snapshot.
+var ErrStaleSnapshot = errors.New("quota: snapshot captured_at precedes latest accepted snapshot")
+
 // QuotaWindow holds one quota window's usage percentages and reset timestamp.
 type QuotaWindow struct {
 	UsedPct      float64   `json:"used_pct"`
@@ -432,12 +435,17 @@ func decodeRawQuotaWindow(label string, raw *rawQuotaWindow, now time.Time) (Quo
 }
 
 // WeightedTokens converts token usage into price-weighted burn units so heavy
-// models (Carbon) and output/thinking tokens carry proportionally more weight
-// than cached reads or lighter models (Hydrogen/Helium).
-// For known priced models, units equal shadow micro-dollars (USD * 1e6).
-// For unknown or $0 models, it falls back to 1:0.05:5 input:cached:output weights.
+// models (Carbon) and output tokens carry proportionally more weight than
+// cached reads or lighter models (Hydrogen/Helium).
+//
+// It follows the Usage contract: InputTokens excludes CacheReadTokens, and
+// OutputTokens includes ThinkingTokens. Negative counts or
+// ThinkingTokens > OutputTokens yield 0. For known priced models, units equal
+// shadow micro-dollars (USD * 1e6). For unknown or $0 models, it falls back to
+// 1:0.05:5 input:cached:output weights.
 func WeightedTokens(model string, u Usage, prices PriceTable) float64 {
-	if u.InputTokens < 0 || u.OutputTokens < 0 || u.ThinkingTokens < 0 || u.CacheReadTokens < 0 {
+	if u.InputTokens < 0 || u.OutputTokens < 0 || u.ThinkingTokens < 0 || u.CacheReadTokens < 0 ||
+		u.ThinkingTokens > u.OutputTokens {
 		return 0
 	}
 	if u.InputTokens == 0 && u.OutputTokens == 0 && u.ThinkingTokens == 0 && u.CacheReadTokens == 0 {
@@ -445,17 +453,14 @@ func WeightedTokens(model string, u Usage, prices PriceTable) float64 {
 	}
 	if p, ok := prices.Lookup(model); ok && p.validate() == nil &&
 		(p.InputUSDPerMTok > 0 || p.OutputUSDPerMTok > 0 || p.CachedInputUSDPerMTok > 0) {
-		billableOutput := u.OutputTokens
-		if p.CountsThinkingAsOutput() {
-			billableOutput += u.ThinkingTokens
-		}
+		billableOutput := billableOutputTokens(u, p.CountsThinkingAsOutput())
 		return float64(u.InputTokens)*p.InputUSDPerMTok +
 			float64(u.CacheReadTokens)*p.EffectiveCachedInputUSDPerMTok() +
 			float64(billableOutput)*p.OutputUSDPerMTok
 	}
 	return float64(u.InputTokens) +
 		float64(u.CacheReadTokens)*DefaultCachedInputFactor +
-		float64(u.OutputTokens+u.ThinkingTokens)*fallbackOutputTokenWeight
+		float64(u.OutputTokens)*fallbackOutputTokenWeight
 }
 
 // Poll invokes `agy usage --json`, parses the snapshot, and updates burn-rate
@@ -483,6 +488,8 @@ func (p *QuotaPoller) Poll(ctx context.Context) (QuotaSnapshot, error) {
 
 // ObserveSnapshot validates and records a QuotaSnapshot directly, updating
 // burn-rate calibration against the previous snapshot and recorded token burn.
+// Snapshots whose CapturedAt precedes the latest accepted snapshot return
+// ErrStaleSnapshot without mutating poller state.
 func (p *QuotaPoller) ObserveSnapshot(snap QuotaSnapshot) error {
 	if err := snap.Validate(); err != nil {
 		return err
@@ -506,6 +513,10 @@ func (p *QuotaPoller) ObserveSnapshot(snap QuotaSnapshot) error {
 		p.weekly.pctPerSec = 0
 		return nil
 	}
+	if snap.CapturedAt.Before(p.latest.CapturedAt) {
+		return fmt.Errorf("%w: got %s, latest %s", ErrStaleSnapshot,
+			snap.CapturedAt.Format(time.RFC3339Nano), p.latest.CapturedAt.Format(time.RFC3339Nano))
+	}
 
 	dt := snap.CapturedAt.Sub(p.latest.CapturedAt).Seconds()
 	updateWindowCalibration(&p.fiveHour, p.latest.FiveHour, snap.FiveHour, snap.CapturedAt, dt)
@@ -515,8 +526,9 @@ func (p *QuotaPoller) ObserveSnapshot(snap QuotaSnapshot) error {
 }
 
 func updateWindowCalibration(cal *windowCalibration, prev, curr QuotaWindow, capturedAt time.Time, dtSec float64) {
-	// Detect window rollover (reset timestamp moved forward or % dropped).
-	if curr.ResetAt.After(prev.ResetAt) || curr.UsedPct < prev.UsedPct {
+	// Detect window rollover only when ResetAt actually moves forward, so a small
+	// downward % correction inside the same window does not wipe calibration state.
+	if curr.ResetAt.After(prev.ResetAt) {
 		cal.lastTickAt = capturedAt
 		cal.pctPerSec = 0
 		cal.tokensSinceTick = 0
@@ -547,6 +559,10 @@ func updateWindowCalibration(cal *windowCalibration, prev, curr QuotaWindow, cap
 		cal.lastTickAt = capturedAt
 		cal.tokensSinceTick = 0
 		cal.tokensSincePoll = 0
+	case deltaPct < 0:
+		// Same-window downward % correction: avoid negative burn rates while
+		// preserving tokensSinceTick and lastTickAt for the next upward tick.
+		cal.pctPerSec = 0
 	case cal.tokensPerPct > 0 && cal.tokensSincePoll > 0:
 		// Estimate burn rate from calibrated weighted tokens between coarse % ticks,
 		// while keeping tokensSinceTick intact until the next real % change.
@@ -562,16 +578,39 @@ func updateWindowCalibration(cal *windowCalibration, prev, curr QuotaWindow, cap
 // RecordUsage records token burn between polls to calibrate weighted tokens
 // per 1% of quota for both the 5-hour and weekly windows.
 func (p *QuotaPoller) RecordUsage(model string, u Usage) {
+	p.mu.Lock()
 	wt := WeightedTokens(model, u, p.prices)
 	if wt <= 0 {
+		p.mu.Unlock()
 		return
 	}
-	p.mu.Lock()
 	p.fiveHour.tokensSinceTick += wt
 	p.fiveHour.tokensSincePoll += wt
 	p.weekly.tokensSinceTick += wt
 	p.weekly.tokensSincePoll += wt
 	p.mu.Unlock()
+}
+
+// EstimateQuotaPct converts token usage into estimated 5-hour and weekly quota
+// percentage points using this poller's own weighting price table and
+// calibrated TokensPerPct. Uncalibrated windows return 0.
+func (p *QuotaPoller) EstimateQuotaPct(model string, u Usage) (fiveHourPct, weeklyPct float64) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.fiveHour.tokensPerPct <= 0 && p.weekly.tokensPerPct <= 0 {
+		return 0, 0
+	}
+	wt := WeightedTokens(model, u, p.prices)
+	if wt <= 0 {
+		return 0, 0
+	}
+	if p.fiveHour.tokensPerPct > 0 {
+		fiveHourPct = wt / p.fiveHour.tokensPerPct
+	}
+	if p.weekly.tokensPerPct > 0 {
+		weeklyPct = wt / p.weekly.tokensPerPct
+	}
+	return fiveHourPct, weeklyPct
 }
 
 // Latest returns the most recently observed QuotaSnapshot.
@@ -582,21 +621,25 @@ func (p *QuotaPoller) Latest() (QuotaSnapshot, bool) {
 }
 
 // Runway returns the current calibrated runway estimate (`empty-in` vs `reset-in`)
-// for both the 5-hour and weekly windows.
+// for both the 5-hour and weekly windows, aged to the poller clock.
 func (p *QuotaPoller) Runway() (RunwayEstimate, bool) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if !p.hasLatest {
 		return RunwayEstimate{}, false
 	}
+	now := p.now()
+	if now.Before(p.latest.CapturedAt) {
+		now = p.latest.CapturedAt
+	}
 	return RunwayEstimate{
 		CapturedAt: p.latest.CapturedAt,
-		FiveHour:   computeWindowRunway(p.latest.CapturedAt, p.latest.FiveHour, p.fiveHour, p.fiveHourReservePct),
-		Weekly:     computeWindowRunway(p.latest.CapturedAt, p.latest.Weekly, p.weekly, p.weeklyReservePct),
+		FiveHour:   computeWindowRunway(p.latest.CapturedAt, now, p.latest.FiveHour, p.fiveHour, p.fiveHourReservePct),
+		Weekly:     computeWindowRunway(p.latest.CapturedAt, now, p.latest.Weekly, p.weekly, p.weeklyReservePct),
 	}, true
 }
 
-func computeWindowRunway(now time.Time, win QuotaWindow, cal windowCalibration, reservePct float64) WindowRunway {
+func computeWindowRunway(capturedAt, now time.Time, win QuotaWindow, cal windowCalibration, reservePct float64) WindowRunway {
 	resetIn := win.ResetAt.Sub(now)
 	if resetIn < 0 {
 		resetIn = 0
@@ -621,11 +664,20 @@ func computeWindowRunway(now time.Time, win QuotaWindow, cal windowCalibration, 
 		return out
 	}
 	if cal.pctPerSec > 0 {
-		emptySec := win.RemainingPct / cal.pctPerSec
-		if emptySec > maxSafeDurationSeconds {
-			emptySec = maxSafeDurationSeconds
+		elapsed := now.Sub(capturedAt).Seconds()
+		if elapsed < 0 {
+			elapsed = 0
 		}
-		out.EmptyIn = time.Duration(math.Round(emptySec * float64(time.Second)))
+		projRemaining := win.RemainingPct - cal.pctPerSec*elapsed
+		if projRemaining <= 0 {
+			out.EmptyIn = 0
+		} else {
+			emptySec := projRemaining / cal.pctPerSec
+			if emptySec > maxSafeDurationSeconds {
+				emptySec = maxSafeDurationSeconds
+			}
+			out.EmptyIn = time.Duration(math.Round(emptySec * float64(time.Second)))
+		}
 		out.HasETA = true
 		out.WillExhaustEarly = out.EmptyIn < resetIn
 	}

@@ -202,25 +202,49 @@ func TestDefaultPriceTable_Dec2026Rates(t *testing.T) {
 		{
 			model:     "gemini-4-carbon-high",
 			usage:     Usage{InputTokens: 1_000_000, CacheReadTokens: 1_000_000, OutputTokens: 1_000_000, ThinkingTokens: 500_000},
-			wantUSD:   4.00 + 0.20 + 20.00 + 10.00,
+			wantUSD:   4.00 + 0.20 + 20.00, // thinking is a subset of OutputTokens
+			wantKnown: true,
+		},
+		{
+			model:     "gemini-4-carbon",
+			usage:     Usage{InputTokens: 1_000_000, OutputTokens: 1_000_000},
+			wantUSD:   4.00 + 20.00,
 			wantKnown: true,
 		},
 		{
 			model:     "gemini-4-neon-medium",
 			usage:     Usage{InputTokens: 1_000_000, CacheReadTokens: 1_000_000, OutputTokens: 1_000_000, ThinkingTokens: 1_000_000},
-			wantUSD:   3.00 + 0.15 + 15.00 + 15.00,
+			wantUSD:   3.00 + 0.15 + 15.00,
+			wantKnown: true,
+		},
+		{
+			model:     "gemini-4-neon",
+			usage:     Usage{InputTokens: 1_000_000, OutputTokens: 1_000_000},
+			wantUSD:   3.00 + 15.00,
 			wantKnown: true,
 		},
 		{
 			model:     "gemini-4-hydrogen-medium",
 			usage:     Usage{InputTokens: 1_000_000, CacheReadTokens: 1_000_000, OutputTokens: 1_000_000, ThinkingTokens: 1_000_000},
-			wantUSD:   1.50 + 0.075 + 7.50 + 7.50,
+			wantUSD:   1.50 + 0.075 + 7.50,
+			wantKnown: true,
+		},
+		{
+			model:     "gemini-4-hydrogen",
+			usage:     Usage{InputTokens: 1_000_000, OutputTokens: 1_000_000},
+			wantUSD:   1.50 + 7.50,
 			wantKnown: true,
 		},
 		{
 			model:     "gemini-helium-low",
 			usage:     Usage{InputTokens: 1_000_000, CacheReadTokens: 1_000_000, OutputTokens: 1_000_000},
 			wantUSD:   1.50 + 0.075 + 7.50,
+			wantKnown: true,
+		},
+		{
+			model:     "gemini-helium",
+			usage:     Usage{InputTokens: 1_000_000, OutputTokens: 1_000_000},
+			wantUSD:   1.50 + 7.50,
 			wantKnown: true,
 		},
 		{
@@ -266,25 +290,61 @@ func TestPriceTable_Cost_ThinkingToggleAndDefaultCachedDiscount(t *testing.T) {
 		"default-thinking": {InputUSDPerMTok: 4, OutputUSDPerMTok: 20},
 		"free-thinking":    {InputUSDPerMTok: 4, OutputUSDPerMTok: 20, CachedInputUSDPerMTok: 0.20, ThinkingCountsAsOutput: BoolPtr(false)},
 	}
-	u := Usage{InputTokens: 1_000_000, CacheReadTokens: 1_000_000, OutputTokens: 500_000, ThinkingTokens: 500_000}
+	// Realistic subset-shaped usage: 1M output includes 500k thinking; 1M cached is outside 1M input.
+	u := Usage{InputTokens: 1_000_000, CacheReadTokens: 1_000_000, OutputTokens: 1_000_000, ThinkingTokens: 500_000}
 
-	// Default: ThinkingCountsAsOutput is true and omitted CachedInput defaults to 95% off (5% of $4 = $0.20).
+	// Default: ThinkingCountsAsOutput is true (prices full 1M output) and omitted CachedInput defaults to 95% off (5% of $4 = $0.20).
 	gotDefault := tbl.Cost("default-thinking", u)
-	wantDefault := 4.0 + 0.20 + 10.0 + 10.0
+	wantDefault := 4.0 + 0.20 + 20.0
 	if !gotDefault.Known || math.Abs(gotDefault.USD-wantDefault) > 1e-12 {
 		t.Errorf("default-thinking Cost = %+v, want {USD:%v Known:true}", gotDefault, wantDefault)
 	}
 
-	// ThinkingCountsAsOutput: false excludes thinking tokens from output billing.
+	// ThinkingCountsAsOutput: false subtracts thinking tokens from output billing (500k visible output = $10).
 	gotFree := tbl.Cost("free-thinking", u)
 	wantFree := 4.0 + 0.20 + 10.0
 	if !gotFree.Known || math.Abs(gotFree.USD-wantFree) > 1e-12 {
 		t.Errorf("free-thinking Cost = %+v, want {USD:%v Known:true}", gotFree, wantFree)
 	}
 
-	// Negative token counts never yield a negative cost.
+	// Negative token counts or thinking > output never yield a bogus cost.
 	if gotNeg := tbl.Cost("default-thinking", Usage{InputTokens: -10}); gotNeg.Known || gotNeg.USD != 0 {
 		t.Errorf("negative usage Cost = %+v, want {USD:0 Known:false}", gotNeg)
+	}
+	if gotInvalid := tbl.Cost("default-thinking", Usage{OutputTokens: 100, ThinkingTokens: 200}); gotInvalid.Known || gotInvalid.USD != 0 {
+		t.Errorf("thinking > output Cost = %+v, want {USD:0 Known:false}", gotInvalid)
+	}
+}
+
+func TestPriceTable_Cost_AgyFixtureSemantics(t *testing.T) {
+	tbl := DefaultPriceTable()
+	// Sample from https://antigravity.google/docs/cli/headless/ (and agycli_test.go):
+	// total_tokens (11072) = input_tokens (10415) + output_tokens (657);
+	// thinking_tokens (616) is inside output_tokens; cache_read_tokens (8113) is outside input_tokens.
+	agyJSON := Usage{InputTokens: 10415, CacheReadTokens: 8113, OutputTokens: 657, ThinkingTokens: 616}
+	got := tbl.Cost("gemini-4-neon-medium", agyJSON)
+	want := float64(10415)*3.0/1_000_000 + float64(8113)*0.15/1_000_000 + float64(657)*15.0/1_000_000
+	if !got.Known || math.Abs(got.USD-want) > 1e-12 {
+		t.Errorf("agy JSON Cost = %+v, want {USD:%.12f Known:true}", got, want)
+	}
+
+	// With ThinkingCountsAsOutput=false, only 657-616=41 visible output tokens are billed.
+	tblNoThink := PriceTable{
+		"gemini-4-neon-medium": {InputUSDPerMTok: 3.0, OutputUSDPerMTok: 15.0, CachedInputUSDPerMTok: 0.15, ThinkingCountsAsOutput: BoolPtr(false)},
+	}
+	gotNoThink := tblNoThink.Cost("gemini-4-neon-medium", agyJSON)
+	wantNoThink := float64(10415)*3.0/1_000_000 + float64(8113)*0.15/1_000_000 + float64(41)*15.0/1_000_000
+	if !gotNoThink.Known || math.Abs(gotNoThink.USD-wantNoThink) > 1e-12 {
+		t.Errorf("agy JSON no-thinking Cost = %+v, want {USD:%.12f Known:true}", gotNoThink, wantNoThink)
+	}
+
+	// Turn 2 step_update from agy headless docs: cache_read_tokens (30214) > input_tokens (278),
+	// proving cached reads are disjoint from input_tokens.
+	turn2 := Usage{InputTokens: 278, CacheReadTokens: 30214, OutputTokens: 4, ThinkingTokens: 0}
+	gotTurn2 := tbl.Cost("gemini-4-neon-medium", turn2)
+	wantTurn2 := float64(278)*3.0/1_000_000 + float64(30214)*0.15/1_000_000 + float64(4)*15.0/1_000_000
+	if !gotTurn2.Known || math.Abs(gotTurn2.USD-wantTurn2) > 1e-12 {
+		t.Errorf("agy turn2 Cost = %+v, want {USD:%.12f Known:true}", gotTurn2, wantTurn2)
 	}
 }
 
