@@ -22,3 +22,7 @@ func resumeProcess(pid int) error {
 func terminateProcess(pid int) error {
 	return syscall.Kill(-pid, syscall.SIGTERM)
 }
+
+func killProcessGroup(pid int) error {
+	return syscall.Kill(-pid, syscall.SIGKILL)
+}
