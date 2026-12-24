@@ -7,6 +7,8 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -405,6 +407,21 @@ func TestEventsTableIsImmutable(t *testing.T) {
 	if _, err := st.writeDB.ExecContext(ctx, `DELETE FROM events WHERE seq = ?`, ev.Seq); err == nil {
 		t.Fatalf("expected DELETE on events to be rejected, but succeeded")
 	}
+	if _, err := st.writeDB.ExecContext(
+		ctx,
+		`INSERT OR REPLACE INTO events (seq, event_type, entity_type, entity_id, actor, payload, created_at)
+		 VALUES (?, 'forged', 'seat', 'backend-lead', 'tampered', '{}', ?)`,
+		ev.Seq, formatTime(ev.CreatedAt),
+	); err == nil {
+		t.Fatalf("expected INSERT OR REPLACE on events to be rejected, but succeeded")
+	}
+	got, err := st.EventsSinceSeq(ctx, 0)
+	if err != nil {
+		t.Fatalf("EventsSinceSeq: %v", err)
+	}
+	if len(got) != 1 || got[0].Actor != "ceo" || got[0].EventType != "ceo.direct_task" {
+		t.Fatalf("event row changed after rejected mutations: %+v", got)
+	}
 }
 
 func TestTransactionalRollbackLeavesNoOrphanStateOrEvents(t *testing.T) {
@@ -760,7 +777,7 @@ func TestOpenHandlesInMemoryEmptyAndSpecialPaths(t *testing.T) {
 		t.Fatalf("second Close(:memory:): %v", err)
 	}
 
-	specialPath := filepath.Join(t.TempDir(), "dir with spaces #1", "office?.db")
+	specialPath := filepath.Join(t.TempDir(), "dir with spaces #1", "office%20&1.db")
 	sp, err := Open(ctx, specialPath)
 	if err != nil {
 		t.Fatalf("Open(%q): %v", specialPath, err)
@@ -772,6 +789,23 @@ func TestOpenHandlesInMemoryEmptyAndSpecialPaths(t *testing.T) {
 	}
 	if _, err := os.Stat(specialPath); err != nil {
 		t.Fatalf("expected DB file at %q: %v", specialPath, err)
+	}
+
+	if runtime.GOOS != "windows" {
+		t.Run("question-mark filename", func(t *testing.T) {
+			qPath := filepath.Join(t.TempDir(), "dir with spaces #1", "office?.db")
+			qp, err := Open(ctx, qPath)
+			if err != nil {
+				t.Fatalf("Open(%q): %v", qPath, err)
+			}
+			defer qp.Close()
+			if _, err := qp.CreateTicket(ctx, Ticket{ID: "CO-Q", Title: "Question mark path"}, "boss"); err != nil {
+				t.Fatalf("CreateTicket question-mark path: %v", err)
+			}
+			if _, err := os.Stat(qPath); err != nil {
+				t.Fatalf("expected DB file at %q: %v", qPath, err)
+			}
+		})
 	}
 }
 
@@ -883,4 +917,227 @@ func eventSeqs(events []Event) []int64 {
 		out[i] = ev.Seq
 	}
 	return out
+}
+
+func TestBuildDSNWindowsDrivePath(t *testing.T) {
+	winPath := "C:/Users/jeff/dir with spaces #1/.office/office.db"
+	wantPrefix := "file:///C:/Users/jeff/dir%20with%20spaces%20%231/.office/office.db?"
+
+	for _, readOnly := range []bool{false, true} {
+		dsn := buildDSN(winPath, false, readOnly)
+		if !strings.HasPrefix(dsn, wantPrefix) {
+			t.Fatalf("buildDSN(%q, readOnly=%v) = %q, want prefix %q", winPath, readOnly, dsn, wantPrefix)
+		}
+	}
+
+	lowerDSN := buildDSN("c:/data/office.db", false, false)
+	if !strings.HasPrefix(lowerDSN, "file:///c:/data/office.db?") {
+		t.Fatalf("buildDSN lowercase drive = %q, want prefix %q", lowerDSN, "file:///c:/data/office.db?")
+	}
+
+	posixDSN := buildDSN("/tmp/office.db", false, false)
+	if !strings.HasPrefix(posixDSN, "file:///tmp/office.db?") {
+		t.Fatalf("buildDSN posix = %q, want prefix %q", posixDSN, "file:///tmp/office.db?")
+	}
+}
+
+func TestUpsertEventsMatchStoredRecordAndColumnMoveResetsEntryTime(t *testing.T) {
+	ctx := context.Background()
+	st, _ := openTestStore(t)
+
+	t1 := time.Date(2026, 12, 24, 10, 0, 0, 0, time.UTC)
+	t2 := t1.Add(10 * time.Minute)
+	t3 := t1.Add(20 * time.Minute)
+	t4 := t1.Add(30 * time.Minute)
+	now := t1
+	st.now = func() time.Time { return now }
+
+	// 1. UpsertSeat called repeatedly must keep original created_at in both row and event payload.
+	if _, err := st.UpsertSeat(ctx, Seat{ID: "dev-1", Role: "Backend", Status: "idle"}, "boss"); err != nil {
+		t.Fatalf("first UpsertSeat: %v", err)
+	}
+
+	now = t2
+	evSeat2, err := st.UpsertSeat(ctx, Seat{ID: "dev-1", Role: "Backend Lead", Status: "working"}, "boss")
+	if err != nil {
+		t.Fatalf("second UpsertSeat: %v", err)
+	}
+	var gotSeatEv Seat
+	if err := json.Unmarshal(evSeat2.Payload, &gotSeatEv); err != nil {
+		t.Fatalf("unmarshal seat event: %v", err)
+	}
+	gotSeat, err := st.GetSeat(ctx, "dev-1")
+	if err != nil {
+		t.Fatalf("GetSeat: %v", err)
+	}
+	if !gotSeat.CreatedAt.Equal(t1) || !gotSeatEv.CreatedAt.Equal(t1) {
+		t.Fatalf("seat CreatedAt row=%v event=%v, want both %v", gotSeat.CreatedAt, gotSeatEv.CreatedAt, t1)
+	}
+	if !gotSeatEv.UpdatedAt.Equal(t2) {
+		t.Fatalf("seat event UpdatedAt=%v, want %v", gotSeatEv.UpdatedAt, t2)
+	}
+
+	now = t3
+	evSeat3, err := st.UpsertSeat(ctx, Seat{ID: "dev-1", Role: "Architect", Status: "working", CreatedAt: t2}, "boss")
+	if err != nil {
+		t.Fatalf("third UpsertSeat: %v", err)
+	}
+	if err := json.Unmarshal(evSeat3.Payload, &gotSeatEv); err != nil {
+		t.Fatalf("unmarshal third seat event: %v", err)
+	}
+	if !gotSeatEv.CreatedAt.Equal(t1) {
+		t.Fatalf("third seat event CreatedAt=%v, want preserved %v", gotSeatEv.CreatedAt, t1)
+	}
+
+	// 2. UpdateTicket must preserve stored created_at in both row and event payload.
+	now = t1
+	if _, err := st.CreateTicket(ctx, Ticket{ID: "CO-UPSERT", Title: "Initial", Status: "Ready"}, "boss"); err != nil {
+		t.Fatalf("CreateTicket: %v", err)
+	}
+	now = t2
+	evTkt, err := st.UpdateTicket(ctx, Ticket{ID: "CO-UPSERT", Title: "Updated", Status: "In Progress"}, "boss")
+	if err != nil {
+		t.Fatalf("UpdateTicket: %v", err)
+	}
+	var gotTktEv Ticket
+	if err := json.Unmarshal(evTkt.Payload, &gotTktEv); err != nil {
+		t.Fatalf("unmarshal ticket event: %v", err)
+	}
+	gotTkt, err := st.GetTicket(ctx, "CO-UPSERT")
+	if err != nil {
+		t.Fatalf("GetTicket: %v", err)
+	}
+	if !gotTkt.CreatedAt.Equal(t1) || !gotTktEv.CreatedAt.Equal(t1) {
+		t.Fatalf("ticket CreatedAt row=%v event=%v, want both %v", gotTkt.CreatedAt, gotTktEv.CreatedAt, t1)
+	}
+
+	// 3. UpsertBoardCard on the same column keeps stored card ID and EnteredColumnAt in both row and event.
+	now = t1
+	if _, err := st.UpsertBoardCard(ctx, BoardCard{
+		ID:              "card-A",
+		TicketID:        "CO-UPSERT",
+		ColumnName:      "Ready",
+		EnteredColumnAt: t1,
+	}, "boss"); err != nil {
+		t.Fatalf("first UpsertBoardCard: %v", err)
+	}
+
+	now = t2
+	evCardSameCol, err := st.UpsertBoardCard(ctx, BoardCard{
+		ID:         "card-B",
+		TicketID:   "CO-UPSERT",
+		ColumnName: "Ready",
+		Position:   2,
+	}, "boss")
+	if err != nil {
+		t.Fatalf("second UpsertBoardCard (same col): %v", err)
+	}
+	var gotCardEv BoardCard
+	if err := json.Unmarshal(evCardSameCol.Payload, &gotCardEv); err != nil {
+		t.Fatalf("unmarshal same-col card event: %v", err)
+	}
+	gotCard, err := st.GetBoardCard(ctx, "CO-UPSERT")
+	if err != nil {
+		t.Fatalf("GetBoardCard (same col): %v", err)
+	}
+	if gotCard.ID != "card-A" || gotCardEv.ID != "card-A" {
+		t.Fatalf("card ID row=%q event=%q, want both %q", gotCard.ID, gotCardEv.ID, "card-A")
+	}
+	if !gotCard.EnteredColumnAt.Equal(t1) || !gotCardEv.EnteredColumnAt.Equal(t1) {
+		t.Fatalf("same-col EnteredColumnAt row=%v event=%v, want both %v", gotCard.EnteredColumnAt, gotCardEv.EnteredColumnAt, t1)
+	}
+
+	// 4. Moving a loaded card to a new column (leaving old EnteredColumnAt) resets EnteredColumnAt to update time.
+	now = t3
+	gotCard.ColumnName = "In Progress"
+	evCardMove, err := st.UpsertBoardCard(ctx, gotCard, "boss")
+	if err != nil {
+		t.Fatalf("third UpsertBoardCard (move col): %v", err)
+	}
+	if err := json.Unmarshal(evCardMove.Payload, &gotCardEv); err != nil {
+		t.Fatalf("unmarshal moved card event: %v", err)
+	}
+	gotCard, err = st.GetBoardCard(ctx, "CO-UPSERT")
+	if err != nil {
+		t.Fatalf("GetBoardCard (move col): %v", err)
+	}
+	if !gotCard.EnteredColumnAt.Equal(t3) || !gotCardEv.EnteredColumnAt.Equal(t3) {
+		t.Fatalf("moved EnteredColumnAt row=%v event=%v, want both %v", gotCard.EnteredColumnAt, gotCardEv.EnteredColumnAt, t3)
+	}
+
+	// 5. Moving column with a different ID and stale EnteredColumnAt still keeps stored ID and resets entry time.
+	now = t4
+	evCardMove2, err := st.UpsertBoardCard(ctx, BoardCard{
+		ID:              "card-C",
+		TicketID:        "CO-UPSERT",
+		ColumnName:      "QA",
+		EnteredColumnAt: t1,
+	}, "boss")
+	if err != nil {
+		t.Fatalf("fourth UpsertBoardCard (move col, new ID): %v", err)
+	}
+	if err := json.Unmarshal(evCardMove2.Payload, &gotCardEv); err != nil {
+		t.Fatalf("unmarshal fourth card event: %v", err)
+	}
+	gotCard, err = st.GetBoardCard(ctx, "CO-UPSERT")
+	if err != nil {
+		t.Fatalf("GetBoardCard (fourth): %v", err)
+	}
+	if gotCard.ID != "card-A" || gotCardEv.ID != "card-A" {
+		t.Fatalf("fourth card ID row=%q event=%q, want both %q", gotCard.ID, gotCardEv.ID, "card-A")
+	}
+	if !gotCard.EnteredColumnAt.Equal(t4) || !gotCardEv.EnteredColumnAt.Equal(t4) {
+		t.Fatalf("fourth EnteredColumnAt row=%v event=%v, want both %v", gotCard.EnteredColumnAt, gotCardEv.EnteredColumnAt, t4)
+	}
+}
+
+func TestEventsSinceSameTimestampAndLimitValidation(t *testing.T) {
+	ctx := context.Background()
+	st, _ := openTestStore(t)
+
+	sameTime := time.Date(2026, 12, 24, 19, 0, 0, 0, time.UTC)
+	st.now = func() time.Time { return sameTime }
+
+	ev1, err := st.AppendEvent(ctx, "a", "t", "1", "boss", nil)
+	if err != nil {
+		t.Fatalf("AppendEvent 1: %v", err)
+	}
+	ev2, err := st.AppendEvent(ctx, "b", "t", "2", "boss", nil)
+	if err != nil {
+		t.Fatalf("AppendEvent 2: %v", err)
+	}
+	ev3, err := st.AppendEvent(ctx, "c", "t", "3", "boss", nil)
+	if err != nil {
+		t.Fatalf("AppendEvent 3: %v", err)
+	}
+
+	// Combining Since with Limit > 0 is rejected so callers cannot lose tied rows by paging on timestamp.
+	if _, err := st.EventsSince(ctx, EventCursor{Since: sameTime.Add(-time.Second), Limit: 1}); !errors.Is(err, ErrInvalidInput) {
+		t.Fatalf("EventsSince(Since, Limit>0) err = %v, want ErrInvalidInput", err)
+	}
+
+	// Strict timestamp comparison excludes rows sharing the checkpoint timestamp.
+	sameOrAfter, err := st.EventsSinceTime(ctx, sameTime)
+	if err != nil {
+		t.Fatalf("EventsSinceTime(sameTime): %v", err)
+	}
+	if len(sameOrAfter) != 0 {
+		t.Fatalf("EventsSinceTime(sameTime) got seqs %v, want empty", eventSeqs(sameOrAfter))
+	}
+
+	// Sequence cursor with Limit pages cleanly across tied timestamps without losing events.
+	page1, err := st.EventsSince(ctx, EventCursor{Seq: 0, Limit: 2})
+	if err != nil {
+		t.Fatalf("page1: %v", err)
+	}
+	if len(page1) != 2 || page1[0].Seq != ev1.Seq || page1[1].Seq != ev2.Seq {
+		t.Fatalf("page1 got seqs %v, want [%d %d]", eventSeqs(page1), ev1.Seq, ev2.Seq)
+	}
+	page2, err := st.EventsSince(ctx, EventCursor{Seq: page1[1].Seq, Limit: 2})
+	if err != nil {
+		t.Fatalf("page2: %v", err)
+	}
+	if len(page2) != 1 || page2[0].Seq != ev3.Seq {
+		t.Fatalf("page2 got seqs %v, want [%d]", eventSeqs(page2), ev3.Seq)
+	}
 }

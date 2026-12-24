@@ -79,6 +79,13 @@ BEGIN
     SELECT RAISE(ABORT, 'events table is append-only and immutable');
 END;
 
+CREATE TRIGGER IF NOT EXISTS events_no_replace
+BEFORE INSERT ON events
+WHEN EXISTS (SELECT 1 FROM events WHERE seq = NEW.seq)
+BEGIN
+    SELECT RAISE(ABORT, 'events table is append-only and immutable');
+END;
+
 CREATE TABLE IF NOT EXISTS knocks (
     id              TEXT PRIMARY KEY,
     seat_id         TEXT NOT NULL REFERENCES seats(id) ON DELETE RESTRICT,

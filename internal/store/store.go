@@ -250,10 +250,22 @@ func buildDSN(path string, inMemory, readOnly bool) string {
 
 	u := url.URL{
 		Scheme:   "file",
-		Path:     filepath.ToSlash(path),
+		Path:     fileURIPath(path),
 		RawQuery: q.Encode(),
 	}
 	return u.String()
+}
+
+// fileURIPath turns a filesystem path into a file URI path.
+// Drive-letter paths get a leading "/" so SQLite sees file:///C:/... instead
+// of reading "C:" as the URI authority.
+func fileURIPath(path string) string {
+	p := filepath.ToSlash(path)
+	if len(p) >= 2 && ((p[0] >= 'A' && p[0] <= 'Z') || (p[0] >= 'a' && p[0] <= 'z')) &&
+		p[1] == ':' && (len(p) == 2 || p[2] == '/') {
+		return "/" + p
+	}
+	return p
 }
 
 func loadMigrations() ([]migration, error) {

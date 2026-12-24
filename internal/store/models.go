@@ -67,6 +67,11 @@ type Event struct {
 
 // EventCursor selects where EventsSince starts reading.
 // Set either Seq or Since (not both), or leave both zero to read from the start.
+//
+// Use Seq for exact replay checkpoints and paging (Seq may be paired with Limit).
+// Since is an approximate filter (strictly after Since) and cannot be combined
+// with Limit > 0; timestamps can tie or shift on clock changes, so callers must
+// advance their checkpoint using Event.Seq.
 type EventCursor struct {
 	Seq   int64
 	Since time.Time

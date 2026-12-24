@@ -12,6 +12,12 @@ import (
 
 // --- Seats ---
 
+const seatSelectQuery = `
+	SELECT id, role, department, kind, model, status,
+	       desk_path, conversation_id, active_ticket_id, created_at, updated_at
+	FROM seats WHERE id = ?
+`
+
 // UpsertSeat inserts or updates a seat and logs a seat.upserted event in the same transaction.
 func (s *Store) UpsertSeat(ctx context.Context, seat Seat, actor string) (Event, error) {
 	if strings.TrimSpace(seat.ID) == "" || strings.TrimSpace(seat.Role) == "" {
@@ -58,7 +64,11 @@ func (s *Store) UpsertSeat(ctx context.Context, seat Seat, actor string) (Event,
 		if err != nil {
 			return fmt.Errorf("store: upsert seat %q: %w", seat.ID, err)
 		}
-		ev, err = s.appendEventTx(ctx, tx, "seat.upserted", "seat", seat.ID, actor, seat)
+		stored, err := scanSeat(tx.QueryRowContext(ctx, seatSelectQuery, seat.ID))
+		if err != nil {
+			return err
+		}
+		ev, err = s.appendEventTx(ctx, tx, "seat.upserted", "seat", stored.ID, actor, stored)
 		return err
 	})
 	return ev, err
@@ -66,12 +76,7 @@ func (s *Store) UpsertSeat(ctx context.Context, seat Seat, actor string) (Event,
 
 // GetSeat returns one seat by ID or ErrNotFound.
 func (s *Store) GetSeat(ctx context.Context, id string) (Seat, error) {
-	row := s.readDB.QueryRowContext(ctx, `
-		SELECT id, role, department, kind, model, status,
-		       desk_path, conversation_id, active_ticket_id, created_at, updated_at
-		FROM seats WHERE id = ?
-	`, id)
-	return scanSeat(row)
+	return scanSeat(s.readDB.QueryRowContext(ctx, seatSelectQuery, id))
 }
 
 // ListSeats returns all seats ordered by ID.
@@ -189,6 +194,13 @@ func (s *Store) UpdateTicketStatus(ctx context.Context, ticketID, status, actor 
 	return ev, err
 }
 
+const ticketSelectQuery = `
+	SELECT id, title, description, milestone, department, status, priority,
+	       fast_lane_class, owner_seat_id, owner_role, agy_model,
+	       estimate_pts, worktree_path, base_branch, created_at, updated_at
+	FROM tickets WHERE id = ?
+`
+
 // UpdateTicket updates all mutable fields on an existing ticket and logs a ticket.updated event in the same transaction.
 func (s *Store) UpdateTicket(ctx context.Context, ticket Ticket, actor string) (Event, error) {
 	if strings.TrimSpace(ticket.ID) == "" || strings.TrimSpace(ticket.Title) == "" || strings.TrimSpace(ticket.Status) == "" {
@@ -227,7 +239,11 @@ func (s *Store) UpdateTicket(ctx context.Context, ticket Ticket, actor string) (
 		if rows == 0 {
 			return ErrNotFound
 		}
-		ev, err = s.appendEventTx(ctx, tx, "ticket.updated", "ticket", ticket.ID, actor, ticket)
+		stored, err := scanTicket(tx.QueryRowContext(ctx, ticketSelectQuery, ticket.ID))
+		if err != nil {
+			return err
+		}
+		ev, err = s.appendEventTx(ctx, tx, "ticket.updated", "ticket", stored.ID, actor, stored)
 		return err
 	})
 	return ev, err
@@ -235,13 +251,7 @@ func (s *Store) UpdateTicket(ctx context.Context, ticket Ticket, actor string) (
 
 // GetTicket returns one ticket by ID or ErrNotFound.
 func (s *Store) GetTicket(ctx context.Context, id string) (Ticket, error) {
-	row := s.readDB.QueryRowContext(ctx, `
-		SELECT id, title, description, milestone, department, status, priority,
-		       fast_lane_class, owner_seat_id, owner_role, agy_model,
-		       estimate_pts, worktree_path, base_branch, created_at, updated_at
-		FROM tickets WHERE id = ?
-	`, id)
-	return scanTicket(row)
+	return scanTicket(s.readDB.QueryRowContext(ctx, ticketSelectQuery, id))
 }
 
 // ListTickets returns all tickets ordered by ID.
@@ -269,6 +279,12 @@ func (s *Store) ListTickets(ctx context.Context) ([]Ticket, error) {
 }
 
 // --- Board Cards ---
+
+const boardCardSelectQuery = `
+	SELECT id, ticket_id, column_name, department, owner_badge,
+	       risk_tag, alert_state, position, entered_column_at, updated_at
+	FROM board_cards WHERE ticket_id = ?
+`
 
 // UpsertBoardCard inserts or updates a board card and logs a board_card.upserted event in the same transaction.
 func (s *Store) UpsertBoardCard(ctx context.Context, card BoardCard, actor string) (Event, error) {
@@ -306,7 +322,7 @@ func (s *Store) UpsertBoardCard(ctx context.Context, card BoardCard, actor strin
 				alert_state       = excluded.alert_state,
 				position          = excluded.position,
 				entered_column_at = CASE
-					WHEN board_cards.column_name != excluded.column_name THEN excluded.entered_column_at
+					WHEN board_cards.column_name != excluded.column_name THEN excluded.updated_at
 					ELSE board_cards.entered_column_at
 				END,
 				updated_at        = excluded.updated_at
@@ -317,7 +333,11 @@ func (s *Store) UpsertBoardCard(ctx context.Context, card BoardCard, actor strin
 		if err != nil {
 			return fmt.Errorf("store: upsert board card %q: %w", card.TicketID, err)
 		}
-		ev, err = s.appendEventTx(ctx, tx, "board_card.upserted", "board_card", card.TicketID, actor, card)
+		stored, err := scanBoardCard(tx.QueryRowContext(ctx, boardCardSelectQuery, card.TicketID))
+		if err != nil {
+			return err
+		}
+		ev, err = s.appendEventTx(ctx, tx, "board_card.upserted", "board_card", stored.TicketID, actor, stored)
 		return err
 	})
 	return ev, err
@@ -325,12 +345,7 @@ func (s *Store) UpsertBoardCard(ctx context.Context, card BoardCard, actor strin
 
 // GetBoardCard returns the board card for a ticket or ErrNotFound.
 func (s *Store) GetBoardCard(ctx context.Context, ticketID string) (BoardCard, error) {
-	row := s.readDB.QueryRowContext(ctx, `
-		SELECT id, ticket_id, column_name, department, owner_badge,
-		       risk_tag, alert_state, position, entered_column_at, updated_at
-		FROM board_cards WHERE ticket_id = ?
-	`, ticketID)
-	return scanBoardCard(row)
+	return scanBoardCard(s.readDB.QueryRowContext(ctx, boardCardSelectQuery, ticketID))
 }
 
 // ListBoardCards returns all board cards ordered by department, column, and position.
@@ -1168,13 +1183,18 @@ func (s *Store) AppendEvent(ctx context.Context, eventType, entityType, entityID
 }
 
 // EventsSince returns events in ascending sequence order starting after a
-// sequence number or after a timestamp. Used for away-staging and WebSocket catch-up.
+// sequence number or strictly after a timestamp. Used for away-staging and
+// WebSocket catch-up. Use Seq for paging and replay checkpoints; Since is an
+// approximate filter and cannot be combined with Limit > 0.
 func (s *Store) EventsSince(ctx context.Context, cursor EventCursor) ([]Event, error) {
 	if cursor.Seq < 0 || cursor.Limit < 0 {
 		return nil, fmt.Errorf("%w: seq and limit must be non-negative", ErrInvalidInput)
 	}
 	if cursor.Seq > 0 && !cursor.Since.IsZero() {
 		return nil, fmt.Errorf("%w: specify either Seq or Since, not both", ErrInvalidInput)
+	}
+	if !cursor.Since.IsZero() && cursor.Limit > 0 {
+		return nil, fmt.Errorf("%w: Since cannot be combined with Limit; page using Seq instead", ErrInvalidInput)
 	}
 
 	var (
@@ -1229,7 +1249,9 @@ func (s *Store) EventsSinceSeq(ctx context.Context, afterSeq int64) ([]Event, er
 	return s.EventsSince(ctx, EventCursor{Seq: afterSeq})
 }
 
-// EventsSinceTime returns all events created strictly after since in ascending sequence order.
+// EventsSinceTime returns all events created strictly after since in ascending
+// sequence order. This filter is approximate because timestamps can tie or shift;
+// use EventsSinceSeq with the last processed Event.Seq as a replay checkpoint.
 func (s *Store) EventsSinceTime(ctx context.Context, since time.Time) ([]Event, error) {
 	return s.EventsSince(ctx, EventCursor{Since: since})
 }
