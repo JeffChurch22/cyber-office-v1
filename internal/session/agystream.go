@@ -188,7 +188,7 @@ type AgyStreamSession struct {
 	procCtx    context.Context
 	procCancel context.CancelFunc
 
-	turnMu sync.Mutex // serializes SendTurn / SendRawLine
+	turnSem chan struct{} // buffered(1) semaphore serializing SendTurn / SendRawLine
 
 	mu             sync.Mutex
 	closed         bool
@@ -217,7 +217,9 @@ type AgyStreamSession struct {
 
 	closing      atomic.Bool
 	readerDoneCh chan struct{}
+	stderrDoneCh chan struct{}
 	waitDone     chan struct{}
+	closeDone    chan struct{}
 	closeOnce    sync.Once
 	closeErr     error
 }
@@ -581,10 +583,13 @@ func StartAgyStream(ctx context.Context, cfg AgyStreamConfig) (*AgyStreamSession
 		stderr:         stderrR,
 		procCtx:        procCtx,
 		procCancel:     procCancel,
+		turnSem:        make(chan struct{}, 1),
 		conversationID: cfg.ConversationID,
 		subs:           make(map[*streamSubscriber]struct{}),
 		readerDoneCh:   make(chan struct{}),
+		stderrDoneCh:   make(chan struct{}),
 		waitDone:       make(chan struct{}),
+		closeDone:      make(chan struct{}),
 	}
 
 	var ioWG sync.WaitGroup
@@ -679,6 +684,7 @@ func appendTail(dst, src []byte, limit int) []byte {
 }
 
 func (s *AgyStreamSession) drainStderr() {
+	defer close(s.stderrDoneCh)
 	buf := make([]byte, 4096)
 	for {
 		n, err := s.stderr.Read(buf)
@@ -690,6 +696,16 @@ func (s *AgyStreamSession) drainStderr() {
 		if err != nil {
 			return
 		}
+	}
+}
+
+func (s *AgyStreamSession) waitStderr(ctx context.Context) {
+	timer := time.NewTimer(defaultForceKillWait)
+	defer timer.Stop()
+	select {
+	case <-s.stderrDoneCh:
+	case <-ctx.Done():
+	case <-timer.C:
 	}
 }
 
@@ -799,10 +815,63 @@ func cloneInitPayload(p *AgyInitPayload) *AgyInitPayload {
 	return &cp
 }
 
+func cloneUsage(u *AgyStreamUsage) *AgyStreamUsage {
+	if u == nil {
+		return nil
+	}
+	cp := *u
+	if u.TotalTokens != nil {
+		v := *u.TotalTokens
+		cp.TotalTokens = &v
+	}
+	return &cp
+}
+
 func cloneStreamEvent(ev StreamEvent) StreamEvent {
 	cp := ev
 	if ev.Init != nil {
 		cp.Init = cloneInitPayload(ev.Init)
+	}
+	if ev.StepUpdate != nil {
+		su := *ev.StepUpdate
+		su.Usage = cloneUsage(ev.StepUpdate.Usage)
+		if ev.StepUpdate.ToolInfo != nil {
+			ti := *ev.StepUpdate.ToolInfo
+			if ti.Parameters != nil {
+				ti.Parameters = append(json.RawMessage(nil), ti.Parameters...)
+			}
+			if ti.Error != nil {
+				te := *ti.Error
+				ti.Error = &te
+			}
+			su.ToolInfo = &ti
+		}
+		if ev.StepUpdate.SubagentInfo != nil {
+			si := *ev.StepUpdate.SubagentInfo
+			if si.Subagents != nil {
+				si.Subagents = make([]AgySubagentEntry, len(ev.StepUpdate.SubagentInfo.Subagents))
+				for i, entry := range ev.StepUpdate.SubagentInfo.Subagents {
+					ec := entry
+					if entry.WorkspaceURIs != nil {
+						ec.WorkspaceURIs = append([]string(nil), entry.WorkspaceURIs...)
+					}
+					si.Subagents[i] = ec
+				}
+			}
+			su.SubagentInfo = &si
+		}
+		cp.StepUpdate = &su
+	}
+	if ev.Result != nil {
+		r := *ev.Result
+		r.Usage = cloneUsage(ev.Result.Usage)
+		if r.StructuredOutput != nil {
+			r.StructuredOutput = append(json.RawMessage(nil), r.StructuredOutput...)
+		}
+		if r.JSONSchema != nil {
+			r.JSONSchema = append(json.RawMessage(nil), r.JSONSchema...)
+		}
+		cp.Result = &r
 	}
 	if ev.Raw != nil {
 		cp.Raw = append(json.RawMessage(nil), ev.Raw...)
@@ -870,7 +939,8 @@ func (s *AgyStreamSession) handleEvent(ev StreamEvent) error {
 // Subscribe returns a channel that receives stream-json events and an
 // unsubscribe function. If the `init` event has already arrived, it is replayed
 // once as the first event on the returned channel (even if the stream has since
-// closed). Slow subscribers drop events instead of blocking the subprocess reader.
+// closed). Each subscriber receives an isolated copy of event payloads.
+// Slow subscribers drop events instead of blocking the subprocess reader.
 func (s *AgyStreamSession) Subscribe(bufferSize int) (<-chan StreamEvent, func()) {
 	if bufferSize <= 0 {
 		bufferSize = defaultSubscriberBuffer
@@ -917,7 +987,7 @@ func (s *AgyStreamSession) broadcastLocked(ev StreamEvent) {
 			continue
 		}
 		select {
-		case sub.ch <- ev:
+		case sub.ch <- cloneStreamEvent(ev):
 		default:
 			s.droppedEvents.Add(1)
 		}
@@ -991,8 +1061,12 @@ func (s *AgyStreamSession) sendNormalizedLine(ctx context.Context, norm []byte) 
 		return TurnResult{}, err
 	}
 
-	s.turnMu.Lock()
-	defer s.turnMu.Unlock()
+	select {
+	case s.turnSem <- struct{}{}:
+		defer func() { <-s.turnSem }()
+	case <-ctx.Done():
+		return TurnResult{}, ctx.Err()
+	}
 
 	if err := ctx.Err(); err != nil {
 		return TurnResult{}, err
@@ -1001,9 +1075,13 @@ func (s *AgyStreamSession) sendNormalizedLine(ctx context.Context, norm []byte) 
 	resCh := make(chan *AgyResultPayload, 1)
 	s.mu.Lock()
 	if s.closed || s.readerDone {
+		readerDone := s.readerDone
 		rErr := s.readerErr
-		stderr := s.stderrForError()
 		s.mu.Unlock()
+		if readerDone {
+			s.waitStderr(ctx)
+		}
+		stderr := s.stderrForError()
 		switch {
 		case rErr != nil && errors.Is(rErr, ErrStreamProtocol) && stderr != "":
 			return TurnResult{}, fmt.Errorf("%w: %w (stderr: %s)", ErrStreamClosed, rErr, stderr)
@@ -1039,13 +1117,13 @@ func (s *AgyStreamSession) sendNormalizedLine(ctx context.Context, norm []byte) 
 			// Poison on any write error so later turns cannot append onto a partial line.
 			s.abortAndClose()
 			if s.hasReaderError() {
-				return TurnResult{}, s.unexpectedEOFError()
+				return TurnResult{}, s.unexpectedEOFError(ctx)
 			}
 			return TurnResult{}, fmt.Errorf("%w: writing to stdin: %v", ErrStreamClosed, wErr)
 		}
 	case <-ctx.Done():
 		s.clearPending(resCh)
-		// Abort so a blocked or partial write cannot hold turnMu or corrupt the stream.
+		// Abort so a blocked or partial write cannot hold turnSem or corrupt the stream.
 		s.abortAndClose()
 		waitForDone(writeDone, defaultForceKillWait)
 		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
@@ -1057,7 +1135,7 @@ func (s *AgyStreamSession) sendNormalizedLine(ctx context.Context, norm []byte) 
 	select {
 	case res, ok := <-resCh:
 		if !ok {
-			return TurnResult{}, s.unexpectedEOFError()
+			return TurnResult{}, s.unexpectedEOFError(ctx)
 		}
 		return s.processResult(res)
 	case <-ctx.Done():
@@ -1079,7 +1157,8 @@ func (s *AgyStreamSession) clearPending(target chan *AgyResultPayload) {
 	s.mu.Unlock()
 }
 
-func (s *AgyStreamSession) unexpectedEOFError() error {
+func (s *AgyStreamSession) unexpectedEOFError(ctx context.Context) error {
+	s.waitStderr(ctx)
 	s.mu.Lock()
 	rErr := s.readerErr
 	s.mu.Unlock()
@@ -1274,68 +1353,88 @@ func (s *AgyStreamSession) processResult(res *AgyResultPayload) (TurnResult, err
 // Close closes stdin to request a clean EOF exit, waiting up to ctx's deadline
 // (or GracefulCloseTimeout when ctx has none) before terminating the process group.
 // An already-expired ctx skips the graceful EOF wait and terminates immediately.
-// The final wait for process teardown is bounded so escaped pipe-holding
-// descendants cannot hang Close indefinitely.
+// Shutdown is initiated once, and each caller waits on shared completion or its
+// own ctx. The final wait for process teardown is bounded so escaped
+// pipe-holding descendants cannot hang shutdown indefinitely.
 func (s *AgyStreamSession) Close(ctx context.Context) error {
+	graceDeadline := time.Now().Add(s.cfg.GracefulCloseTimeout)
+	if dl, hasDeadline := ctx.Deadline(); hasDeadline {
+		graceDeadline = dl
+	} else if ctx.Err() != nil {
+		graceDeadline = time.Now()
+	}
+
 	s.closeOnce.Do(func() {
-		s.closing.Store(true)
+		go s.runClose(graceDeadline)
+	})
+
+	select {
+	case <-s.closeDone:
 		s.mu.Lock()
-		s.closed = true
-		stdin := s.stdin
+		err := s.closeErr
 		s.mu.Unlock()
+		return err
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
 
-		if stdin != nil {
-			_ = stdin.Close()
-		}
+func (s *AgyStreamSession) runClose(graceDeadline time.Time) {
+	defer close(s.closeDone)
 
-		waitCtx := ctx
-		var cancel context.CancelFunc
-		if _, hasDeadline := ctx.Deadline(); !hasDeadline {
-			waitCtx, cancel = context.WithTimeout(ctx, s.cfg.GracefulCloseTimeout)
-			defer cancel()
-		}
+	s.closing.Store(true)
+	s.mu.Lock()
+	s.closed = true
+	stdin := s.stdin
+	s.mu.Unlock()
 
-		select {
-		case <-s.waitDone:
-			s.procCancel()
-			s.mu.Lock()
-			s.closeErr = s.waitErr
-			s.mu.Unlock()
-			return
-		case <-waitCtx.Done():
-		}
+	if stdin != nil {
+		_ = stdin.Close()
+	}
 
-		// Graceful EOF expired: terminate process group and escalate to SIGKILL.
-		s.mu.Lock()
-		returned := s.waitReturned
-		pid := 0
-		if s.cmd.Process != nil {
-			pid = s.cmd.Process.Pid
-		}
-		s.mu.Unlock()
-
-		if !returned && pid > 0 {
-			_ = terminateProcess(pid)
-			if !waitForDone(s.waitDone, defaultForceKillWait) {
-				s.procCancel()
-				s.mu.Lock()
-				if !s.waitReturned {
-					_ = killProcessGroup(pid)
-				}
-				s.mu.Unlock()
-				waitForDone(s.waitDone, defaultStreamWaitDelay)
-			}
-		} else {
-			s.procCancel()
-			waitForDone(s.waitDone, defaultStreamWaitDelay)
-		}
-
+	graceWait := time.Until(graceDeadline)
+	if graceWait > 0 {
+		waitForDone(s.waitDone, graceWait)
+	}
+	select {
+	case <-s.waitDone:
 		s.procCancel()
 		s.mu.Lock()
 		s.closeErr = s.waitErr
 		s.mu.Unlock()
-	})
-	return s.closeErr
+		return
+	default:
+	}
+
+	// Graceful EOF expired: terminate process group and escalate to SIGKILL.
+	s.mu.Lock()
+	returned := s.waitReturned
+	pid := 0
+	if s.cmd.Process != nil {
+		pid = s.cmd.Process.Pid
+	}
+	s.mu.Unlock()
+
+	if !returned && pid > 0 {
+		_ = terminateProcess(pid)
+		if !waitForDone(s.waitDone, defaultForceKillWait) {
+			s.procCancel()
+			s.mu.Lock()
+			if !s.waitReturned {
+				_ = killProcessGroup(pid)
+			}
+			s.mu.Unlock()
+			waitForDone(s.waitDone, defaultStreamWaitDelay)
+		}
+	} else {
+		s.procCancel()
+		waitForDone(s.waitDone, defaultStreamWaitDelay)
+	}
+
+	s.procCancel()
+	s.mu.Lock()
+	s.closeErr = s.waitErr
+	s.mu.Unlock()
 }
 
 // DroppedEvents reports how many observer events were dropped due to slow consumers.

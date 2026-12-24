@@ -1248,3 +1248,121 @@ func TestAgyStreamConcurrentCloseAndSendTurn(t *testing.T) {
 		}
 	}
 }
+
+func TestAgyStreamQueuedTurnCancelDoesNotWaitOrAbortActive(t *testing.T) {
+	installFakeAgyStream(t, "hang_mid_turn")
+	sess, err := StartAgyStream(context.Background(), AgyStreamConfig{
+		GracefulCloseTimeout: 200 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatalf("StartAgyStream: %v", err)
+	}
+	defer sess.Close(context.Background())
+
+	activeDone := make(chan error, 1)
+	activeCtx, activeCancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer activeCancel()
+	go func() {
+		_, err := sess.SendTurn(activeCtx, "active")
+		activeDone <- err
+	}()
+
+	// Let the active turn acquire the turn gate.
+	time.Sleep(50 * time.Millisecond)
+
+	queuedCtx, queuedCancel := context.WithTimeout(context.Background(), 120*time.Millisecond)
+	defer queuedCancel()
+	start := time.Now()
+	_, err = sess.SendTurn(queuedCtx, "queued")
+	elapsed := time.Since(start)
+
+	if elapsed > 600*time.Millisecond {
+		t.Fatalf("queued canceled turn blocked on active turn: took %v (err=%v)", elapsed, err)
+	}
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("queued err=%v, want context.DeadlineExceeded", err)
+	}
+	// Canceling the queued turn must not have aborted the active turn.
+	select {
+	case aErr := <-activeDone:
+		t.Fatalf("active turn aborted by queued cancel: %v", aErr)
+	default:
+	}
+	activeCancel()
+	<-activeDone
+}
+
+func TestAgyStreamSubscribersGetIsolatedResultCopies(t *testing.T) {
+	installFakeAgyStream(t, "normal")
+	sess, err := StartAgyStream(context.Background(), AgyStreamConfig{})
+	if err != nil {
+		t.Fatalf("StartAgyStream: %v", err)
+	}
+	defer sess.Close(context.Background())
+
+	ch1, unsub1 := sess.Subscribe(16)
+	defer unsub1()
+	ch2, unsub2 := sess.Subscribe(16)
+	defer unsub2()
+
+	res, err := sess.SendTurn(context.Background(), "hello")
+	if err != nil {
+		t.Fatalf("SendTurn: %v", err)
+	}
+
+	readResult := func(ch <-chan StreamEvent) *AgyResultPayload {
+		for {
+			select {
+			case ev := <-ch:
+				if ev.Event == StreamEventResult {
+					return ev.Result
+				}
+			case <-time.After(2 * time.Second):
+				t.Fatal("timed out waiting for result event")
+			}
+		}
+	}
+	r1 := readResult(ch1)
+	r2 := readResult(ch2)
+	if r1 == r2 || r1 == res.RawResult || r2 == res.RawResult {
+		t.Fatalf("subscribers and TurnResult share *AgyResultPayload pointer")
+	}
+	r1.Response = "mutated"
+	r1.Usage.InputTokens = 999999
+	if r2.Response == "mutated" || r2.Usage.InputTokens == 999999 {
+		t.Fatalf("mutation in subscriber 1 leaked to subscriber 2: %+v", r2)
+	}
+	if res.RawResult.Response == "mutated" || res.RawResult.Usage.InputTokens == 999999 {
+		t.Fatalf("mutation in subscriber 1 leaked to TurnResult.RawResult: %+v", res.RawResult)
+	}
+}
+
+func TestAgyStreamCloseHonorsCallerContextIndependently(t *testing.T) {
+	installFakeAgyStream(t, "ignore_eof")
+	sess, err := StartAgyStream(context.Background(), AgyStreamConfig{
+		GracefulCloseTimeout: 5 * time.Second,
+	})
+	if err != nil {
+		t.Fatalf("StartAgyStream: %v", err)
+	}
+
+	longDone := make(chan error, 1)
+	go func() {
+		longDone <- sess.Close(context.Background())
+	}()
+	time.Sleep(50 * time.Millisecond)
+
+	shortCtx, cancel := context.WithTimeout(context.Background(), 150*time.Millisecond)
+	defer cancel()
+	start := time.Now()
+	err = sess.Close(shortCtx)
+	elapsed := time.Since(start)
+	if elapsed > 800*time.Millisecond {
+		t.Fatalf("second Close ignored its own short ctx: took %v (err=%v)", elapsed, err)
+	}
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("second Close err=%v, want context.DeadlineExceeded", err)
+	}
+	sess.abortProcess()
+	<-longDone
+}
