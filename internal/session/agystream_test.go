@@ -89,6 +89,69 @@ func TestHelperProcess(t *testing.T) {
 	case "escaped_holder":
 		time.Sleep(30 * time.Second)
 		os.Exit(0)
+
+	case "unsolicited_result":
+		emitJSON(map[string]any{
+			"event":           "init",
+			"conversation_id": convID,
+			"init":            map[string]any{"cwd": mustGetwd()},
+		})
+		emitJSON(map[string]any{
+			"event": "result",
+			"result": map[string]any{
+				"conversation_id":  convID,
+				"status":           "SUCCESS",
+				"response":         "unsolicited",
+				"duration_seconds": 0.2,
+				"num_turns":        1,
+				"usage": map[string]any{
+					"input_tokens":      10,
+					"output_tokens":     5,
+					"thinking_tokens":   0,
+					"cache_read_tokens": 0,
+					"total_tokens":      15,
+				},
+			},
+		})
+		time.Sleep(30 * time.Second)
+		os.Exit(0)
+
+	case "stray_result_on_eof":
+		emitJSON(map[string]any{
+			"event":           "init",
+			"conversation_id": convID,
+			"init":            map[string]any{"cwd": mustGetwd()},
+		})
+		_, _ = io.Copy(io.Discard, os.Stdin)
+		emitJSON(map[string]any{
+			"event": "result",
+			"result": map[string]any{
+				"conversation_id":  convID,
+				"status":           "SUCCESS",
+				"response":         "stray-eof",
+				"duration_seconds": 0.1,
+				"num_turns":        1,
+				"usage": map[string]any{
+					"input_tokens":      5,
+					"output_tokens":     5,
+					"thinking_tokens":   0,
+					"cache_read_tokens": 0,
+					"total_tokens":      10,
+				},
+			},
+		})
+		os.Exit(0)
+
+	case "stdout_eof_stays_alive":
+		emitJSON(map[string]any{
+			"event":           "init",
+			"conversation_id": convID,
+			"init":            map[string]any{"cwd": mustGetwd()},
+		})
+		_, _ = bufio.NewReader(os.Stdin).ReadString('\n')
+		_ = os.Stdout.Close()
+		time.Sleep(30 * time.Second)
+		os.Exit(0)
 	}
 
 	// Emit init at stream start (normal agy stream-json behavior).
@@ -356,6 +419,60 @@ func TestHelperProcess(t *testing.T) {
 					},
 				})
 			}
+			continue
+
+		case "error_nil_usage_decreasing_dur_turns":
+			if turn == 1 {
+				emitJSON(map[string]any{
+					"event": "result",
+					"result": map[string]any{
+						"conversation_id":  convID,
+						"status":           "ERROR",
+						"response":         "",
+						"error":            "early error",
+						"duration_seconds": 1.0,
+						"num_turns":        1,
+					},
+				})
+			} else {
+				emitJSON(map[string]any{
+					"event": "result",
+					"result": map[string]any{
+						"conversation_id":  convID,
+						"status":           "SUCCESS",
+						"response":         "bad-regress",
+						"duration_seconds": 0.5,
+						"num_turns":        0,
+						"usage": map[string]any{
+							"input_tokens":      40,
+							"output_tokens":     10,
+							"thinking_tokens":   0,
+							"cache_read_tokens": 0,
+							"total_tokens":      50,
+						},
+					},
+				})
+			}
+			continue
+
+		case "overflow_duration":
+			emitJSON(map[string]any{
+				"event": "result",
+				"result": map[string]any{
+					"conversation_id":  convID,
+					"status":           "SUCCESS",
+					"response":         "overflow",
+					"duration_seconds": 1e10,
+					"num_turns":        turn,
+					"usage": map[string]any{
+						"input_tokens":      10,
+						"output_tokens":     5,
+						"thinking_tokens":   0,
+						"cache_read_tokens": 0,
+						"total_tokens":      15,
+					},
+				},
+			})
 			continue
 
 		case "chatty_stderr_crash":
@@ -800,7 +917,7 @@ func TestAgyStreamErrorAndProtocolFailures(t *testing.T) {
 		}
 	})
 
-	for _, mode := range []string{"bad_negative_tokens", "bad_total_tokens"} {
+	for _, mode := range []string{"bad_negative_tokens", "bad_total_tokens", "overflow_duration"} {
 		t.Run(mode, func(t *testing.T) {
 			installFakeAgyStream(t, mode)
 			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -813,6 +930,9 @@ func TestAgyStreamErrorAndProtocolFailures(t *testing.T) {
 
 			if _, err := sess.SendTurn(ctx, "hi"); !errors.Is(err, ErrStreamProtocol) {
 				t.Fatalf("err=%v, want ErrStreamProtocol", err)
+			}
+			if _, err := sess.SendTurn(ctx, "after"); !errors.Is(err, ErrStreamClosed) {
+				t.Fatalf("after protocol error err=%v, want ErrStreamClosed", err)
 			}
 		})
 	}
@@ -832,6 +952,9 @@ func TestAgyStreamErrorAndProtocolFailures(t *testing.T) {
 		}
 		if _, err := sess.SendTurn(ctx, "two"); !errors.Is(err, ErrStreamProtocol) {
 			t.Fatalf("turn 2 err=%v, want ErrStreamProtocol", err)
+		}
+		if _, err := sess.SendTurn(ctx, "three"); !errors.Is(err, ErrStreamClosed) {
+			t.Fatalf("turn 3 after protocol error err=%v, want ErrStreamClosed", err)
 		}
 	})
 }
@@ -1070,6 +1193,27 @@ func TestAgyStreamErrorTurnKeepsBaselinesInSync(t *testing.T) {
 			t.Fatalf("turn 2 unexpected result: %+v", res2)
 		}
 	})
+
+	t.Run("error_nil_usage_decreasing_dur_and_turns", func(t *testing.T) {
+		installFakeAgyStream(t, "error_nil_usage_decreasing_dur_turns")
+		sess, err := StartAgyStream(context.Background(), AgyStreamConfig{})
+		if err != nil {
+			t.Fatalf("StartAgyStream: %v", err)
+		}
+		defer sess.Close(context.Background())
+
+		_, err = sess.SendTurn(context.Background(), "one")
+		var statusErr *inference.AgyStatusError
+		if !errors.As(err, &statusErr) || statusErr.Status != "ERROR" {
+			t.Fatalf("turn 1 err=%v, want *inference.AgyStatusError(ERROR)", err)
+		}
+		if _, err := sess.SendTurn(context.Background(), "two"); !errors.Is(err, ErrStreamProtocol) {
+			t.Fatalf("turn 2 err=%v, want ErrStreamProtocol", err)
+		}
+		if _, err := sess.SendTurn(context.Background(), "three"); !errors.Is(err, ErrStreamClosed) {
+			t.Fatalf("turn 3 after protocol error err=%v, want ErrStreamClosed", err)
+		}
+	})
 }
 
 func TestAgyStreamSubscribeReplaysInitExactlyOnce(t *testing.T) {
@@ -1250,7 +1394,7 @@ func TestAgyStreamConcurrentCloseAndSendTurn(t *testing.T) {
 }
 
 func TestAgyStreamQueuedTurnCancelDoesNotWaitOrAbortActive(t *testing.T) {
-	installFakeAgyStream(t, "hang_mid_turn")
+	recDir := installFakeAgyStream(t, "hang_mid_turn")
 	sess, err := StartAgyStream(context.Background(), AgyStreamConfig{
 		GracefulCloseTimeout: 200 * time.Millisecond,
 	})
@@ -1267,8 +1411,25 @@ func TestAgyStreamQueuedTurnCancelDoesNotWaitOrAbortActive(t *testing.T) {
 		activeDone <- err
 	}()
 
-	// Let the active turn acquire the turn gate.
-	time.Sleep(50 * time.Millisecond)
+	// Wait until the helper records the active turn so turnSem ownership is established.
+	stdinLog := filepath.Join(recDir, "stdin.log")
+	ready := false
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		for _, line := range readLines(t, stdinLog) {
+			if strings.Contains(line, `"active"`) {
+				ready = true
+				break
+			}
+		}
+		if ready {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if !ready {
+		t.Fatal("timed out waiting for active turn to reach helper stdin.log")
+	}
 
 	queuedCtx, queuedCancel := context.WithTimeout(context.Background(), 120*time.Millisecond)
 	defer queuedCancel()
@@ -1279,8 +1440,8 @@ func TestAgyStreamQueuedTurnCancelDoesNotWaitOrAbortActive(t *testing.T) {
 	if elapsed > 600*time.Millisecond {
 		t.Fatalf("queued canceled turn blocked on active turn: took %v (err=%v)", elapsed, err)
 	}
-	if !errors.Is(err, context.DeadlineExceeded) {
-		t.Fatalf("queued err=%v, want context.DeadlineExceeded", err)
+	if !errors.Is(err, inference.ErrTimeout) || !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("queued err=%v, want inference.ErrTimeout and context.DeadlineExceeded", err)
 	}
 	// Canceling the queued turn must not have aborted the active turn.
 	select {
@@ -1365,4 +1526,111 @@ func TestAgyStreamCloseHonorsCallerContextIndependently(t *testing.T) {
 	}
 	sess.abortProcess()
 	<-longDone
+}
+
+func TestAgyStreamUnsolicitedResult(t *testing.T) {
+	t.Run("aborts_on_unsolicited_result", func(t *testing.T) {
+		installFakeAgyStream(t, "unsolicited_result")
+		sess, err := StartAgyStream(context.Background(), AgyStreamConfig{
+			GracefulCloseTimeout: 5 * time.Second,
+		})
+		if err != nil {
+			t.Fatalf("StartAgyStream: %v", err)
+		}
+
+		select {
+		case <-sess.readerDoneCh:
+		case <-time.After(2 * time.Second):
+			_ = sess.Close(context.Background())
+			t.Fatal("reader did not abort on unsolicited result event")
+		}
+
+		if _, err := sess.SendTurn(context.Background(), "after"); !errors.Is(err, ErrStreamClosed) || !errors.Is(err, ErrStreamProtocol) {
+			t.Fatalf("SendTurn after unsolicited result err=%v, want ErrStreamClosed wrapping ErrStreamProtocol", err)
+		}
+		start := time.Now()
+		_ = sess.Close(context.Background())
+		if elapsed := time.Since(start); elapsed > 1500*time.Millisecond {
+			t.Fatalf("Close burned graceful timeout after unsolicited result: %v", elapsed)
+		}
+	})
+
+	t.Run("allows_stray_result_during_close", func(t *testing.T) {
+		installFakeAgyStream(t, "stray_result_on_eof")
+		sess, err := StartAgyStream(context.Background(), AgyStreamConfig{
+			GracefulCloseTimeout: 5 * time.Second,
+		})
+		if err != nil {
+			t.Fatalf("StartAgyStream: %v", err)
+		}
+
+		deadline := time.Now().Add(2 * time.Second)
+		for time.Now().Before(deadline) && sess.InitCount() == 0 {
+			time.Sleep(5 * time.Millisecond)
+		}
+		if sess.InitCount() != 1 {
+			_ = sess.Close(context.Background())
+			t.Fatalf("init did not arrive in time: InitCount=%d", sess.InitCount())
+		}
+
+		if err := sess.Close(context.Background()); err != nil {
+			t.Fatalf("Close with stray result on EOF failed: %v", err)
+		}
+		if sess.hasReaderError() {
+			t.Fatalf("stray result during Close set unexpected readerErr: %v", sess.readerErr)
+		}
+	})
+}
+
+func TestAgyStreamCloseWithCanceledContextMarksClosedImmediately(t *testing.T) {
+	canceledCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	for i := 0; i < 200; i++ {
+		waitDone := make(chan struct{})
+		close(waitDone)
+		w := &partialErrorWriter{}
+		sess := &AgyStreamSession{
+			cfg:        AgyStreamConfig{GracefulCloseTimeout: 50 * time.Millisecond},
+			stdin:      w,
+			procCancel: func() {},
+			turnSem:    make(chan struct{}, 1),
+			waitDone:   waitDone,
+			closeDone:  make(chan struct{}),
+		}
+		err := sess.Close(canceledCtx)
+		if err != nil && !errors.Is(err, context.Canceled) {
+			t.Fatalf("iter %d Close(canceledCtx) err=%v, want nil or context.Canceled", i, err)
+		}
+		if _, sendErr := sess.SendTurn(context.Background(), "after-close"); !errors.Is(sendErr, ErrStreamClosed) {
+			t.Fatalf("iter %d SendTurn immediately after Close(canceledCtx) err=%v, want ErrStreamClosed", i, sendErr)
+		}
+		<-sess.closeDone
+		w.mu.Lock()
+		calls := w.calls
+		w.mu.Unlock()
+		if calls != 0 {
+			t.Fatalf("iter %d SendTurn after Close(canceledCtx) wrote %d times", i, calls)
+		}
+	}
+}
+
+func TestAgyStreamUnexpectedStdoutEOFAbortsProcess(t *testing.T) {
+	installFakeAgyStream(t, "stdout_eof_stays_alive")
+	sess, err := StartAgyStream(context.Background(), AgyStreamConfig{
+		GracefulCloseTimeout: 5 * time.Second,
+	})
+	if err != nil {
+		t.Fatalf("StartAgyStream: %v", err)
+	}
+	defer sess.Close(context.Background())
+
+	if _, err := sess.SendTurn(context.Background(), "close-stdout"); !errors.Is(err, ErrStreamClosed) {
+		t.Fatalf("err=%v, want ErrStreamClosed", err)
+	}
+	select {
+	case <-sess.waitDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("child process stayed alive after unexpected stdout EOF")
+	}
 }

@@ -752,10 +752,11 @@ func (s *AgyStreamSession) readStdout() {
 		s.mu.Lock()
 		s.readerDone = true
 		s.readerErr = exitErr
+		shouldAbort := exitErr != nil || (!s.closed && !s.closing.Load())
 		pending := s.pendingResult
 		s.pendingResult = nil
 		s.mu.Unlock()
-		if exitErr != nil {
+		if shouldAbort {
 			s.abortProcess()
 		}
 		if pending != nil {
@@ -920,6 +921,14 @@ func (s *AgyStreamSession) handleEvent(ev StreamEvent) error {
 	case StreamEventResult:
 		pending = s.pendingResult
 		s.pendingResult = nil
+		if pending == nil {
+			if s.closing.Load() || s.closed {
+				s.mu.Unlock()
+				return nil
+			}
+			s.mu.Unlock()
+			return fmt.Errorf("%w: unexpected result event with no pending turn", ErrStreamProtocol)
+		}
 	}
 	s.mu.Unlock()
 
@@ -1056,20 +1065,28 @@ func (s *AgyStreamSession) SendRawLine(ctx context.Context, rawJSON []byte) (Tur
 	return s.sendNormalizedLine(ctx, norm)
 }
 
+func turnContextErr(ctx context.Context) error {
+	err := ctx.Err()
+	if errors.Is(err, context.DeadlineExceeded) {
+		return fmt.Errorf("agy stream turn timed out: %w: %w", inference.ErrTimeout, context.DeadlineExceeded)
+	}
+	return err
+}
+
 func (s *AgyStreamSession) sendNormalizedLine(ctx context.Context, norm []byte) (TurnResult, error) {
-	if err := ctx.Err(); err != nil {
-		return TurnResult{}, err
+	if ctx.Err() != nil {
+		return TurnResult{}, turnContextErr(ctx)
 	}
 
 	select {
 	case s.turnSem <- struct{}{}:
 		defer func() { <-s.turnSem }()
 	case <-ctx.Done():
-		return TurnResult{}, ctx.Err()
+		return TurnResult{}, turnContextErr(ctx)
 	}
 
-	if err := ctx.Err(); err != nil {
-		return TurnResult{}, err
+	if ctx.Err() != nil {
+		return TurnResult{}, turnContextErr(ctx)
 	}
 
 	resCh := make(chan *AgyResultPayload, 1)
@@ -1126,10 +1143,7 @@ func (s *AgyStreamSession) sendNormalizedLine(ctx context.Context, norm []byte) 
 		// Abort so a blocked or partial write cannot hold turnSem or corrupt the stream.
 		s.abortAndClose()
 		waitForDone(writeDone, defaultForceKillWait)
-		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
-			return TurnResult{}, fmt.Errorf("agy stream turn timed out: %w", inference.ErrTimeout)
-		}
-		return TurnResult{}, ctx.Err()
+		return TurnResult{}, turnContextErr(ctx)
 	}
 
 	select {
@@ -1137,15 +1151,16 @@ func (s *AgyStreamSession) sendNormalizedLine(ctx context.Context, norm []byte) 
 		if !ok {
 			return TurnResult{}, s.unexpectedEOFError(ctx)
 		}
-		return s.processResult(res)
+		tr, err := s.processResult(res)
+		if errors.Is(err, ErrStreamProtocol) {
+			s.abortAndClose()
+		}
+		return tr, err
 	case <-ctx.Done():
 		s.clearPending(resCh)
 		// Abort the session so a late result from this turn cannot desync later turns.
 		s.abortAndClose()
-		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
-			return TurnResult{}, fmt.Errorf("agy stream turn timed out: %w", inference.ErrTimeout)
-		}
-		return TurnResult{}, ctx.Err()
+		return TurnResult{}, turnContextErr(ctx)
 	}
 }
 
@@ -1199,7 +1214,8 @@ func parseStreamUsage(u *AgyStreamUsage) (inference.Usage, error) {
 }
 
 func parseStreamDuration(sec float64) (time.Duration, error) {
-	if math.IsNaN(sec) || math.IsInf(sec, 0) || sec < 0 {
+	maxSec := float64(math.MaxInt64 / int64(time.Second))
+	if math.IsNaN(sec) || math.IsInf(sec, 0) || sec < 0 || sec >= maxSec {
 		return 0, fmt.Errorf("%w: invalid duration_seconds %v", ErrStreamProtocol, sec)
 	}
 	return time.Duration(math.Round(sec * float64(time.Second))), nil
@@ -1312,10 +1328,10 @@ func (s *AgyStreamSession) processResult(res *AgyResultPayload) (TurnResult, err
 	if s.hasCumulative && usageDecreased(s.prevUsage, cumUsage) {
 		return TurnResult{}, fmt.Errorf("%w: cumulative usage decreased from %+v to %+v", ErrStreamProtocol, s.prevUsage, cumUsage)
 	}
-	if s.hasCumulative && cumDur < s.prevDuration {
+	if cumDur < s.prevDuration {
 		return TurnResult{}, fmt.Errorf("%w: cumulative duration decreased from %v to %v", ErrStreamProtocol, s.prevDuration, cumDur)
 	}
-	if s.hasCumulative && res.NumTurns < s.prevNumTurns {
+	if res.NumTurns < s.prevNumTurns {
 		return TurnResult{}, fmt.Errorf("%w: cumulative num_turns decreased from %d to %d", ErrStreamProtocol, s.prevNumTurns, res.NumTurns)
 	}
 
@@ -1365,6 +1381,10 @@ func (s *AgyStreamSession) Close(ctx context.Context) error {
 	}
 
 	s.closeOnce.Do(func() {
+		s.closing.Store(true)
+		s.mu.Lock()
+		s.closed = true
+		s.mu.Unlock()
 		go s.runClose(graceDeadline)
 	})
 
@@ -1382,9 +1402,7 @@ func (s *AgyStreamSession) Close(ctx context.Context) error {
 func (s *AgyStreamSession) runClose(graceDeadline time.Time) {
 	defer close(s.closeDone)
 
-	s.closing.Store(true)
 	s.mu.Lock()
-	s.closed = true
 	stdin := s.stdin
 	s.mu.Unlock()
 
