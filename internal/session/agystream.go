@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"os"
 	"os/exec"
 	"strings"
 	"sync"
@@ -30,9 +31,11 @@ const (
 	defaultAgyBinary            = "agy"
 	defaultGracefulCloseTimeout = 5 * time.Second
 	defaultForceKillWait        = 250 * time.Millisecond
+	defaultStreamWaitDelay      = time.Second
 	defaultSubscriberBuffer     = 64
-	maxStreamLineBytes          = 16 << 20 // 16 MiB safety cap per NDJSON line
-	maxStderrBufferBytes        = 64 << 10 // 64 KiB retained stderr tail/head
+	maxStreamLineBytes          = 16 << 20 // 16 MiB safety cap per NDJSON line (input and output)
+	maxStderrBufferBytes        = 64 << 10 // 64 KiB retained stderr tail
+	maxStderrErrorBytes         = 4 << 10  // 4 KiB stderr tail included in error messages
 )
 
 var (
@@ -180,8 +183,8 @@ type AgyStreamSession struct {
 
 	cmd        *exec.Cmd
 	stdin      io.WriteCloser
-	stdout     io.ReadCloser
-	stderr     io.ReadCloser
+	stdout     *os.File
+	stderr     *os.File
 	procCtx    context.Context
 	procCancel context.CancelFunc
 
@@ -205,12 +208,14 @@ type AgyStreamSession struct {
 
 	subMu         sync.Mutex
 	subsClosed    bool
+	initEvent     *StreamEvent
 	subs          map[*streamSubscriber]struct{}
 	droppedEvents atomic.Uint64
 
 	stderrMu  sync.Mutex
-	stderrBuf bytes.Buffer
+	stderrBuf []byte
 
+	closing      atomic.Bool
 	readerDoneCh chan struct{}
 	waitDone     chan struct{}
 	closeOnce    sync.Once
@@ -279,91 +284,218 @@ func ValidateUserPrompt(prompt string) error {
 }
 
 // ValidateStreamInputLine checks that a raw NDJSON input line is a valid `user`
-// event with text-only content and no CLI slash commands.
+// event with text-only content, no unknown or duplicate JSON keys, and no CLI
+// slash commands.
 func ValidateStreamInputLine(line []byte) error {
+	_, err := normalizeStreamInputLine(line)
+	return err
+}
+
+func checkNoDuplicateJSONKeys(line []byte) error {
+	dec := json.NewDecoder(bytes.NewReader(line))
+	dec.UseNumber()
+	if err := validateJSONValueNoDuplicates(dec); err != nil {
+		return err
+	}
+	if _, err := dec.Token(); !errors.Is(err, io.EOF) {
+		return fmt.Errorf("unexpected trailing JSON data")
+	}
+	return nil
+}
+
+func validateJSONValueNoDuplicates(dec *json.Decoder) error {
+	tok, err := dec.Token()
+	if err != nil {
+		return err
+	}
+	delim, ok := tok.(json.Delim)
+	if !ok {
+		return nil
+	}
+	switch delim {
+	case '{':
+		seen := make(map[string]struct{})
+		for dec.More() {
+			kt, err := dec.Token()
+			if err != nil {
+				return err
+			}
+			key, ok := kt.(string)
+			if !ok {
+				return fmt.Errorf("expected object key string")
+			}
+			if _, dup := seen[key]; dup {
+				return fmt.Errorf("duplicate JSON key %q", key)
+			}
+			seen[key] = struct{}{}
+			if err := validateJSONValueNoDuplicates(dec); err != nil {
+				return err
+			}
+		}
+		_, err := dec.Token()
+		return err
+	case '[':
+		for dec.More() {
+			if err := validateJSONValueNoDuplicates(dec); err != nil {
+				return err
+			}
+		}
+		_, err := dec.Token()
+		return err
+	default:
+		return fmt.Errorf("unexpected delimiter %q", delim)
+	}
+}
+
+func rejectUnknownKeys(obj map[string]json.RawMessage, allowed ...string) error {
+	for k := range obj {
+		ok := false
+		for _, a := range allowed {
+			if k == a {
+				ok = true
+				break
+			}
+		}
+		if !ok {
+			return fmt.Errorf("%w: unknown field %q", ErrInvalidStreamInput, k)
+		}
+	}
+	return nil
+}
+
+func normalizeStreamInputLine(line []byte) ([]byte, error) {
 	if len(line) == 0 {
-		return fmt.Errorf("%w: empty line", ErrInvalidStreamInput)
+		return nil, fmt.Errorf("%w: empty line", ErrInvalidStreamInput)
+	}
+	if len(line) > maxStreamLineBytes {
+		return nil, fmt.Errorf("%w: input line exceeds %d bytes", ErrInvalidStreamInput, maxStreamLineBytes)
 	}
 	if bytes.IndexByte(line, '\n') >= 0 || bytes.IndexByte(line, '\r') >= 0 {
-		return fmt.Errorf("%w: input line must not contain newlines", ErrInvalidStreamInput)
+		return nil, fmt.Errorf("%w: input line must not contain newlines", ErrInvalidStreamInput)
+	}
+	if err := checkNoDuplicateJSONKeys(line); err != nil {
+		return nil, fmt.Errorf("%w: malformed JSON: %v", ErrInvalidStreamInput, err)
 	}
 
 	var obj map[string]json.RawMessage
-	if err := json.Unmarshal(line, &obj); err != nil {
-		return fmt.Errorf("%w: malformed JSON: %v", ErrInvalidStreamInput, err)
+	if err := json.Unmarshal(line, &obj); err != nil || obj == nil {
+		return nil, fmt.Errorf("%w: malformed JSON object: %v", ErrInvalidStreamInput, err)
 	}
 	rawEvent, ok := obj["event"]
 	if !ok {
-		return fmt.Errorf("%w: missing required \"event\" field", ErrInvalidStreamInput)
+		return nil, fmt.Errorf("%w: missing required \"event\" field", ErrInvalidStreamInput)
 	}
 	var eventName string
 	if err := json.Unmarshal(rawEvent, &eventName); err != nil || strings.TrimSpace(eventName) == "" {
-		return fmt.Errorf("%w: \"event\" must be a non-empty string", ErrInvalidStreamInput)
+		return nil, fmt.Errorf("%w: \"event\" must be a non-empty string", ErrInvalidStreamInput)
 	}
 	if eventName != "user" {
-		return fmt.Errorf("%w: %q", ErrUnsupportedStreamEvent, eventName)
+		return nil, fmt.Errorf("%w: %q", ErrUnsupportedStreamEvent, eventName)
+	}
+	if err := rejectUnknownKeys(obj, "event", "message"); err != nil {
+		return nil, err
 	}
 
 	rawMsg, ok := obj["message"]
 	if !ok {
-		return fmt.Errorf("%w: user event missing \"message\" field", ErrInvalidStreamInput)
+		return nil, fmt.Errorf("%w: user event missing \"message\" field", ErrInvalidStreamInput)
 	}
 	var msg map[string]json.RawMessage
-	if err := json.Unmarshal(rawMsg, &msg); err != nil {
-		return fmt.Errorf("%w: \"message\" must be an object", ErrInvalidStreamInput)
+	if err := json.Unmarshal(rawMsg, &msg); err != nil || msg == nil {
+		return nil, fmt.Errorf("%w: \"message\" must be an object", ErrInvalidStreamInput)
+	}
+	if err := rejectUnknownKeys(msg, "content"); err != nil {
+		return nil, err
 	}
 	rawContent, ok := msg["content"]
 	if !ok {
-		return fmt.Errorf("%w: message missing \"content\" field", ErrInvalidStreamInput)
+		return nil, fmt.Errorf("%w: message missing \"content\" field", ErrInvalidStreamInput)
 	}
 
 	trimmedContent := bytes.TrimSpace(rawContent)
 	if len(trimmedContent) == 0 {
-		return fmt.Errorf("%w: message content is empty", ErrInvalidStreamInput)
+		return nil, fmt.Errorf("%w: message content is empty", ErrInvalidStreamInput)
 	}
 
+	var norm []byte
+	var err error
 	switch trimmedContent[0] {
 	case '"':
 		var text string
 		if err := json.Unmarshal(trimmedContent, &text); err != nil {
-			return fmt.Errorf("%w: invalid content string: %v", ErrInvalidStreamInput, err)
+			return nil, fmt.Errorf("%w: invalid content string: %v", ErrInvalidStreamInput, err)
 		}
-		return ValidateUserPrompt(text)
+		if err := ValidateUserPrompt(text); err != nil {
+			return nil, err
+		}
+		out := struct {
+			Event   string `json:"event"`
+			Message struct {
+				Content string `json:"content"`
+			} `json:"message"`
+		}{Event: "user"}
+		out.Message.Content = text
+		norm, err = json.Marshal(out)
 	case '[':
-		var blocks []struct {
-			Type string  `json:"type"`
-			Text *string `json:"text"`
+		var rawBlocks []map[string]json.RawMessage
+		if err := json.Unmarshal(trimmedContent, &rawBlocks); err != nil {
+			return nil, fmt.Errorf("%w: invalid content block array: %v", ErrInvalidStreamInput, err)
 		}
-		if err := json.Unmarshal(trimmedContent, &blocks); err != nil {
-			return fmt.Errorf("%w: invalid content block array: %v", ErrInvalidStreamInput, err)
+		if len(rawBlocks) == 0 {
+			return nil, fmt.Errorf("%w: content block array is empty", ErrInvalidStreamInput)
 		}
-		if len(blocks) == 0 {
-			return fmt.Errorf("%w: content block array is empty", ErrInvalidStreamInput)
+		type textBlock struct {
+			Type string `json:"type"`
+			Text string `json:"text"`
 		}
+		blocks := make([]textBlock, 0, len(rawBlocks))
 		firstNonEmpty := ""
-		for i, blk := range blocks {
-			if blk.Type != "text" {
-				return fmt.Errorf("%w: content block %d has unsupported type %q (only \"text\" is allowed)", ErrInvalidStreamInput, i, blk.Type)
+		for i, rb := range rawBlocks {
+			if rb == nil {
+				return nil, fmt.Errorf("%w: content block %d must be an object", ErrInvalidStreamInput, i)
 			}
-			if blk.Text == nil {
-				return fmt.Errorf("%w: content block %d missing \"text\" field", ErrInvalidStreamInput, i)
+			if err := rejectUnknownKeys(rb, "type", "text"); err != nil {
+				return nil, fmt.Errorf("%w: content block %d: %v", ErrInvalidStreamInput, i, err)
+			}
+			var blkType string
+			if rawType, ok := rb["type"]; !ok || json.Unmarshal(rawType, &blkType) != nil || blkType != "text" {
+				return nil, fmt.Errorf("%w: content block %d has unsupported type %q (only \"text\" is allowed)", ErrInvalidStreamInput, i, blkType)
+			}
+			var blkText *string
+			if rawText, ok := rb["text"]; !ok || json.Unmarshal(rawText, &blkText) != nil || blkText == nil {
+				return nil, fmt.Errorf("%w: content block %d missing \"text\" field", ErrInvalidStreamInput, i)
 			}
 			if firstNonEmpty == "" {
-				if t := strings.TrimSpace(*blk.Text); t != "" {
+				if t := strings.TrimSpace(*blkText); t != "" {
 					firstNonEmpty = t
 				}
 			}
+			blocks = append(blocks, textBlock{Type: "text", Text: *blkText})
 		}
 		if firstNonEmpty == "" {
-			return fmt.Errorf("%w: content blocks contain no text", ErrInvalidStreamInput)
+			return nil, fmt.Errorf("%w: content blocks contain no text", ErrInvalidStreamInput)
 		}
 		if strings.HasPrefix(firstNonEmpty, "/") {
-			return fmt.Errorf("%w: %q", ErrSlashCommandInStream, firstToken(firstNonEmpty))
+			return nil, fmt.Errorf("%w: %q", ErrSlashCommandInStream, firstToken(firstNonEmpty))
 		}
-		return nil
+		out := struct {
+			Event   string `json:"event"`
+			Message struct {
+				Content []textBlock `json:"content"`
+			} `json:"message"`
+		}{Event: "user"}
+		out.Message.Content = blocks
+		norm, err = json.Marshal(out)
 	default:
-		return fmt.Errorf("%w: content must be a string or array of text blocks", ErrInvalidStreamInput)
+		return nil, fmt.Errorf("%w: content must be a string or array of text blocks", ErrInvalidStreamInput)
 	}
+	if err != nil {
+		return nil, fmt.Errorf("%w: marshaling normalized input: %v", ErrInvalidStreamInput, err)
+	}
+	if len(norm) > maxStreamLineBytes {
+		return nil, fmt.Errorf("%w: normalized input line exceeds %d bytes", ErrInvalidStreamInput, maxStreamLineBytes)
+	}
+	return norm, nil
 }
 
 func firstToken(s string) string {
@@ -374,7 +506,9 @@ func firstToken(s string) string {
 }
 
 // StartAgyStream spawns a warm `agy` subprocess configured for NDJSON
-// stream-json input and output.
+// stream-json input and output. The ctx argument only guards startup;
+// canceling it after StartAgyStream returns does not stop the warm session.
+// Pass a fresh context to Close to shut down cleanly.
 func StartAgyStream(ctx context.Context, cfg AgyStreamConfig) (*AgyStreamSession, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -392,6 +526,7 @@ func StartAgyStream(ctx context.Context, cfg AgyStreamConfig) (*AgyStreamSession
 	args, display := AgyStreamArgs(cfg)
 	procCtx, procCancel := context.WithCancel(context.Background())
 	cmd := newAgyStreamCommand(procCtx, cfg.Binary, args)
+	cmd.WaitDelay = defaultStreamWaitDelay
 	if cfg.WorkDir != "" {
 		cmd.Dir = cfg.WorkDir
 	}
@@ -407,35 +542,43 @@ func StartAgyStream(ctx context.Context, cfg AgyStreamConfig) (*AgyStreamSession
 		procCancel()
 		return nil, fmt.Errorf("agy stream: creating stdin pipe: %w", err)
 	}
-	stdout, err := cmd.StdoutPipe()
+	stdoutR, stdoutW, err := os.Pipe()
 	if err != nil {
 		_ = stdin.Close()
 		procCancel()
 		return nil, fmt.Errorf("agy stream: creating stdout pipe: %w", err)
 	}
-	stderr, err := cmd.StderrPipe()
+	stderrR, stderrW, err := os.Pipe()
 	if err != nil {
 		_ = stdin.Close()
-		_ = stdout.Close()
+		_ = stdoutR.Close()
+		_ = stdoutW.Close()
 		procCancel()
 		return nil, fmt.Errorf("agy stream: creating stderr pipe: %w", err)
 	}
+	cmd.Stdout = stdoutW
+	cmd.Stderr = stderrW
 
 	if err := cmd.Start(); err != nil {
 		_ = stdin.Close()
-		_ = stdout.Close()
-		_ = stderr.Close()
+		_ = stdoutR.Close()
+		_ = stdoutW.Close()
+		_ = stderrR.Close()
+		_ = stderrW.Close()
 		procCancel()
 		return nil, fmt.Errorf("agy stream: starting %s: %w", cfg.Binary, err)
 	}
+	// Close parent copies of pipe write ends so readers observe EOF when the child exits.
+	_ = stdoutW.Close()
+	_ = stderrW.Close()
 
 	s := &AgyStreamSession{
 		cfg:            cfg,
 		command:        display,
 		cmd:            cmd,
 		stdin:          stdin,
-		stdout:         stdout,
-		stderr:         stderr,
+		stdout:         stdoutR,
+		stderr:         stderrR,
 		procCtx:        procCtx,
 		procCancel:     procCancel,
 		conversationID: cfg.ConversationID,
@@ -459,6 +602,17 @@ func StartAgyStream(ctx context.Context, cfg AgyStreamConfig) (*AgyStreamSession
 	return s, nil
 }
 
+func waitForDone[T any](ch <-chan T, d time.Duration) bool {
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-ch:
+		return true
+	case <-timer.C:
+		return false
+	}
+}
+
 func (s *AgyStreamSession) waitLifecycle(ioWG *sync.WaitGroup) {
 	defer close(s.waitDone)
 
@@ -478,14 +632,50 @@ func (s *AgyStreamSession) waitLifecycle(ioWG *sync.WaitGroup) {
 		}
 	}()
 
-	ioWG.Wait()
+	// Reap the leader first so an escaped descendant holding stdout/stderr open
+	// cannot leave the exited leader as a zombie or stall Close forever.
 	err := s.cmd.Wait()
 	s.mu.Lock()
+	if errors.Is(err, exec.ErrWaitDelay) {
+		_ = killProcessGroup(pid)
+	}
 	s.waitReturned = true
 	s.waitErr = err
 	s.mu.Unlock()
 	close(watcherStop)
 	<-watcherDone
+
+	ioDone := make(chan struct{})
+	go func() {
+		ioWG.Wait()
+		close(ioDone)
+	}()
+
+	waitBudget := defaultStreamWaitDelay
+	if s.closing.Load() {
+		waitBudget = defaultForceKillWait
+	}
+	if !waitForDone(ioDone, waitBudget) {
+		_ = s.stdout.Close()
+		_ = s.stderr.Close()
+		waitForDone(ioDone, defaultForceKillWait)
+	}
+	_ = s.stdout.Close()
+	_ = s.stderr.Close()
+}
+
+func appendTail(dst, src []byte, limit int) []byte {
+	if limit <= 0 {
+		return dst[:0]
+	}
+	if len(src) >= limit {
+		return append(dst[:0], src[len(src)-limit:]...)
+	}
+	if overflow := len(dst) + len(src) - limit; overflow > 0 {
+		copy(dst, dst[overflow:])
+		dst = dst[:len(dst)-overflow]
+	}
+	return append(dst, src...)
 }
 
 func (s *AgyStreamSession) drainStderr() {
@@ -494,14 +684,7 @@ func (s *AgyStreamSession) drainStderr() {
 		n, err := s.stderr.Read(buf)
 		if n > 0 {
 			s.stderrMu.Lock()
-			rem := maxStderrBufferBytes - s.stderrBuf.Len()
-			if rem > 0 {
-				if n > rem {
-					_, _ = s.stderrBuf.Write(buf[:rem])
-				} else {
-					_, _ = s.stderrBuf.Write(buf[:n])
-				}
-			}
+			s.stderrBuf = appendTail(s.stderrBuf, buf[:n], maxStderrBufferBytes)
 			s.stderrMu.Unlock()
 		}
 		if err != nil {
@@ -532,6 +715,21 @@ func readNDJSONLine(r *bufio.Reader, maxBytes int) ([]byte, error) {
 	}
 }
 
+func (s *AgyStreamSession) abortProcess() {
+	s.mu.Lock()
+	s.closed = true
+	if !s.waitReturned && s.cmd != nil && s.cmd.Process != nil {
+		_ = killProcessGroup(s.cmd.Process.Pid)
+	}
+	stdin := s.stdin
+	s.mu.Unlock()
+
+	if stdin != nil {
+		_ = stdin.Close()
+	}
+	s.procCancel()
+}
+
 func (s *AgyStreamSession) readStdout() {
 	var exitErr error
 	defer func() {
@@ -541,6 +739,9 @@ func (s *AgyStreamSession) readStdout() {
 		pending := s.pendingResult
 		s.pendingResult = nil
 		s.mu.Unlock()
+		if exitErr != nil {
+			s.abortProcess()
+		}
 		if pending != nil {
 			close(pending)
 		}
@@ -558,10 +759,13 @@ func (s *AgyStreamSession) readStdout() {
 				exitErr = parseErr
 				return
 			}
-			s.handleEvent(ev)
+			if handleErr := s.handleEvent(ev); handleErr != nil {
+				exitErr = handleErr
+				return
+			}
 		}
 		if err != nil {
-			if !errors.Is(err, io.EOF) {
+			if !errors.Is(err, io.EOF) && !errors.Is(err, os.ErrClosed) {
 				exitErr = err
 			}
 			return
@@ -581,20 +785,65 @@ func parseStreamEvent(line []byte) (StreamEvent, error) {
 	return ev, nil
 }
 
-func (s *AgyStreamSession) handleEvent(ev StreamEvent) {
+func cloneInitPayload(p *AgyInitPayload) *AgyInitPayload {
+	if p == nil {
+		return nil
+	}
+	cp := *p
+	if p.Tools != nil {
+		cp.Tools = append([]string(nil), p.Tools...)
+	}
+	if p.JSONSchema != nil {
+		cp.JSONSchema = append(json.RawMessage(nil), p.JSONSchema...)
+	}
+	return &cp
+}
+
+func cloneStreamEvent(ev StreamEvent) StreamEvent {
+	cp := ev
+	if ev.Init != nil {
+		cp.Init = cloneInitPayload(ev.Init)
+	}
+	if ev.Raw != nil {
+		cp.Raw = append(json.RawMessage(nil), ev.Raw...)
+	}
+	return cp
+}
+
+func (s *AgyStreamSession) handleEvent(ev StreamEvent) error {
 	var pending chan *AgyResultPayload
 
-	s.mu.Lock()
-	switch ev.Event {
-	case StreamEventInit:
-		s.initCount++
+	if ev.Event == StreamEventInit {
+		s.mu.Lock()
+		if s.initCount > 0 {
+			s.mu.Unlock()
+			return fmt.Errorf("%w: duplicate init event", ErrStreamProtocol)
+		}
+		if ev.ConversationID != "" && s.conversationID != "" && ev.ConversationID != s.conversationID {
+			prev := s.conversationID
+			s.mu.Unlock()
+			return fmt.Errorf("%w: init conversation_id changed from %q to %q", ErrStreamProtocol, prev, ev.ConversationID)
+		}
+		s.initCount = 1
 		if ev.Init != nil {
-			cp := *ev.Init
-			s.initPayload = &cp
+			s.initPayload = cloneInitPayload(ev.Init)
 		}
 		if ev.ConversationID != "" {
 			s.conversationID = ev.ConversationID
 		}
+		// Cache and broadcast init under subMu so Subscribe replays it exactly once
+		// with no miss or duplicate across the subscribe boundary (lock order: mu -> subMu).
+		evCopy := cloneStreamEvent(ev)
+		s.subMu.Lock()
+		s.initEvent = &evCopy
+		s.broadcastLocked(ev)
+		s.subMu.Unlock()
+		s.mu.Unlock()
+		return nil
+	}
+
+	s.mu.Lock()
+	switch ev.Event {
 	case StreamEventStepUpdate:
 		if ev.StepUpdate != nil && ev.StepUpdate.ConversationID != "" && s.conversationID == "" {
 			s.conversationID = ev.StepUpdate.ConversationID
@@ -615,11 +864,13 @@ func (s *AgyStreamSession) handleEvent(ev StreamEvent) {
 			pending <- &AgyResultPayload{}
 		}
 	}
+	return nil
 }
 
-// Subscribe returns a channel that receives live stream-json events and an
-// unsubscribe function. Slow subscribers drop events instead of blocking the
-// subprocess reader.
+// Subscribe returns a channel that receives stream-json events and an
+// unsubscribe function. If the `init` event has already arrived, it is replayed
+// once as the first event on the returned channel (even if the stream has since
+// closed). Slow subscribers drop events instead of blocking the subprocess reader.
 func (s *AgyStreamSession) Subscribe(bufferSize int) (<-chan StreamEvent, func()) {
 	if bufferSize <= 0 {
 		bufferSize = defaultSubscriberBuffer
@@ -628,6 +879,9 @@ func (s *AgyStreamSession) Subscribe(bufferSize int) (<-chan StreamEvent, func()
 	sub := &streamSubscriber{ch: ch}
 
 	s.subMu.Lock()
+	if s.initEvent != nil {
+		ch <- cloneStreamEvent(*s.initEvent)
+	}
 	if s.subsClosed {
 		s.subMu.Unlock()
 		close(ch)
@@ -651,6 +905,10 @@ func (s *AgyStreamSession) Subscribe(bufferSize int) (<-chan StreamEvent, func()
 func (s *AgyStreamSession) broadcast(ev StreamEvent) {
 	s.subMu.Lock()
 	defer s.subMu.Unlock()
+	s.broadcastLocked(ev)
+}
+
+func (s *AgyStreamSession) broadcastLocked(ev StreamEvent) {
 	if s.subsClosed {
 		return
 	}
@@ -685,6 +943,9 @@ func (s *AgyStreamSession) SendTurn(ctx context.Context, prompt string) (TurnRes
 	if err := ValidateUserPrompt(prompt); err != nil {
 		return TurnResult{}, err
 	}
+	if len(prompt) > maxStreamLineBytes {
+		return TurnResult{}, fmt.Errorf("%w: prompt exceeds %d bytes", ErrInvalidStreamInput, maxStreamLineBytes)
+	}
 	payload := struct {
 		Event   string `json:"event"`
 		Message struct {
@@ -696,15 +957,36 @@ func (s *AgyStreamSession) SendTurn(ctx context.Context, prompt string) (TurnRes
 	if err != nil {
 		return TurnResult{}, err
 	}
-	return s.SendRawLine(ctx, line)
+	if len(line) > maxStreamLineBytes {
+		return TurnResult{}, fmt.Errorf("%w: input line exceeds %d bytes", ErrInvalidStreamInput, maxStreamLineBytes)
+	}
+	return s.sendNormalizedLine(ctx, line)
 }
 
-// SendRawLine validates a raw NDJSON input line before writing it to stdin and
-// waits for the matching turn `result` event.
+func (s *AgyStreamSession) abortAndClose() {
+	s.abortProcess()
+	abortCtx, abortCancel := context.WithTimeout(context.Background(), defaultForceKillWait)
+	defer abortCancel()
+	_ = s.Close(abortCtx)
+}
+
+func (s *AgyStreamSession) hasReaderError() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.readerErr != nil
+}
+
+// SendRawLine validates and normalizes a raw NDJSON input line before writing
+// it to stdin with context awareness, then waits for the turn's `result` event.
 func (s *AgyStreamSession) SendRawLine(ctx context.Context, rawJSON []byte) (TurnResult, error) {
-	if err := ValidateStreamInputLine(rawJSON); err != nil {
+	norm, err := normalizeStreamInputLine(rawJSON)
+	if err != nil {
 		return TurnResult{}, err
 	}
+	return s.sendNormalizedLine(ctx, norm)
+}
+
+func (s *AgyStreamSession) sendNormalizedLine(ctx context.Context, norm []byte) (TurnResult, error) {
 	if err := ctx.Err(); err != nil {
 		return TurnResult{}, err
 	}
@@ -712,25 +994,64 @@ func (s *AgyStreamSession) SendRawLine(ctx context.Context, rawJSON []byte) (Tur
 	s.turnMu.Lock()
 	defer s.turnMu.Unlock()
 
+	if err := ctx.Err(); err != nil {
+		return TurnResult{}, err
+	}
+
 	resCh := make(chan *AgyResultPayload, 1)
 	s.mu.Lock()
 	if s.closed || s.readerDone {
-		stderr := s.Stderr()
+		rErr := s.readerErr
+		stderr := s.stderrForError()
 		s.mu.Unlock()
-		if stderr != "" {
+		switch {
+		case rErr != nil && errors.Is(rErr, ErrStreamProtocol) && stderr != "":
+			return TurnResult{}, fmt.Errorf("%w: %w (stderr: %s)", ErrStreamClosed, rErr, stderr)
+		case rErr != nil && errors.Is(rErr, ErrStreamProtocol):
+			return TurnResult{}, fmt.Errorf("%w: %w", ErrStreamClosed, rErr)
+		case stderr != "":
 			return TurnResult{}, fmt.Errorf("%w: %s", ErrStreamClosed, stderr)
+		default:
+			return TurnResult{}, ErrStreamClosed
 		}
-		return TurnResult{}, ErrStreamClosed
 	}
+	stdin := s.stdin
 	s.pendingResult = resCh
 	s.mu.Unlock()
 
-	out := make([]byte, len(rawJSON)+1)
-	copy(out, rawJSON)
-	out[len(rawJSON)] = '\n'
-	if _, err := s.stdin.Write(out); err != nil {
+	out := make([]byte, len(norm)+1)
+	copy(out, norm)
+	out[len(norm)] = '\n'
+
+	writeDone := make(chan error, 1)
+	go func() {
+		n, wErr := stdin.Write(out)
+		if wErr == nil && n != len(out) {
+			wErr = io.ErrShortWrite
+		}
+		writeDone <- wErr
+	}()
+
+	select {
+	case wErr := <-writeDone:
+		if wErr != nil {
+			s.clearPending(resCh)
+			// Poison on any write error so later turns cannot append onto a partial line.
+			s.abortAndClose()
+			if s.hasReaderError() {
+				return TurnResult{}, s.unexpectedEOFError()
+			}
+			return TurnResult{}, fmt.Errorf("%w: writing to stdin: %v", ErrStreamClosed, wErr)
+		}
+	case <-ctx.Done():
 		s.clearPending(resCh)
-		return TurnResult{}, fmt.Errorf("%w: writing to stdin: %v", ErrStreamClosed, err)
+		// Abort so a blocked or partial write cannot hold turnMu or corrupt the stream.
+		s.abortAndClose()
+		waitForDone(writeDone, defaultForceKillWait)
+		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+			return TurnResult{}, fmt.Errorf("agy stream turn timed out: %w", inference.ErrTimeout)
+		}
+		return TurnResult{}, ctx.Err()
 	}
 
 	select {
@@ -742,9 +1063,7 @@ func (s *AgyStreamSession) SendRawLine(ctx context.Context, rawJSON []byte) (Tur
 	case <-ctx.Done():
 		s.clearPending(resCh)
 		// Abort the session so a late result from this turn cannot desync later turns.
-		abortCtx, abortCancel := context.WithTimeout(context.Background(), defaultForceKillWait)
-		defer abortCancel()
-		_ = s.Close(abortCtx)
+		s.abortAndClose()
 		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
 			return TurnResult{}, fmt.Errorf("agy stream turn timed out: %w", inference.ErrTimeout)
 		}
@@ -764,12 +1083,16 @@ func (s *AgyStreamSession) unexpectedEOFError() error {
 	s.mu.Lock()
 	rErr := s.readerErr
 	s.mu.Unlock()
-	stderr := s.Stderr()
+	stderr := s.stderrForError()
 	switch {
-	case rErr != nil && stderr != "":
-		return fmt.Errorf("%w: %v (stderr: %s)", ErrStreamProtocol, rErr, stderr)
-	case rErr != nil:
+	case rErr != nil && errors.Is(rErr, ErrStreamProtocol) && stderr != "":
+		return fmt.Errorf("%w (stderr: %s)", rErr, stderr)
+	case rErr != nil && errors.Is(rErr, ErrStreamProtocol):
 		return rErr
+	case rErr != nil && stderr != "":
+		return fmt.Errorf("%w: %v (stderr: %s)", ErrStreamClosed, rErr, stderr)
+	case rErr != nil:
+		return fmt.Errorf("%w: %v", ErrStreamClosed, rErr)
 	case stderr != "":
 		return fmt.Errorf("%w: stream ended before result (stderr: %s)", ErrStreamClosed, stderr)
 	default:
@@ -777,16 +1100,112 @@ func (s *AgyStreamSession) unexpectedEOFError() error {
 	}
 }
 
+func parseStreamUsage(u *AgyStreamUsage) (inference.Usage, error) {
+	if u.InputTokens < 0 || u.OutputTokens < 0 || u.ThinkingTokens < 0 || u.CacheReadTokens < 0 {
+		return inference.Usage{}, fmt.Errorf("%w: negative token count in usage: %+v", ErrStreamProtocol, *u)
+	}
+	if u.TotalTokens != nil {
+		want := u.InputTokens + u.OutputTokens
+		if *u.TotalTokens < 0 || *u.TotalTokens != want {
+			return inference.Usage{}, fmt.Errorf("%w: inconsistent total_tokens %d (want %d)", ErrStreamProtocol, *u.TotalTokens, want)
+		}
+	}
+	return inference.Usage{
+		InputTokens:     u.InputTokens,
+		OutputTokens:    u.OutputTokens,
+		ThinkingTokens:  u.ThinkingTokens,
+		CacheReadTokens: u.CacheReadTokens,
+		Source:          inference.UsageReported,
+	}, nil
+}
+
+func parseStreamDuration(sec float64) (time.Duration, error) {
+	if math.IsNaN(sec) || math.IsInf(sec, 0) || sec < 0 {
+		return 0, fmt.Errorf("%w: invalid duration_seconds %v", ErrStreamProtocol, sec)
+	}
+	return time.Duration(math.Round(sec * float64(time.Second))), nil
+}
+
+func usageDecreased(prev, next inference.Usage) bool {
+	return next.InputTokens < prev.InputTokens ||
+		next.OutputTokens < prev.OutputTokens ||
+		next.ThinkingTokens < prev.ThinkingTokens ||
+		next.CacheReadTokens < prev.CacheReadTokens
+}
+
 func (s *AgyStreamSession) processResult(res *AgyResultPayload) (TurnResult, error) {
 	if res == nil || strings.TrimSpace(res.Status) == "" {
 		return TurnResult{}, fmt.Errorf("%w: result missing status field", ErrStreamProtocol)
 	}
+
+	cumDur, err := parseStreamDuration(res.DurationSeconds)
+	if err != nil {
+		return TurnResult{}, err
+	}
+	if res.NumTurns < 0 {
+		return TurnResult{}, fmt.Errorf("%w: negative num_turns %d", ErrStreamProtocol, res.NumTurns)
+	}
+
+	var (
+		hasUsage bool
+		cumUsage inference.Usage
+	)
+	if res.Usage != nil {
+		cumUsage, err = parseStreamUsage(res.Usage)
+		if err != nil {
+			return TurnResult{}, err
+		}
+		hasUsage = true
+	}
+
 	if res.Status != "SUCCESS" {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		if res.ConversationID != "" {
+			if s.conversationID != "" && res.ConversationID != s.conversationID {
+				return TurnResult{}, fmt.Errorf("%w: conversation_id changed from %q to %q", ErrStreamProtocol, s.conversationID, res.ConversationID)
+			}
+			s.conversationID = res.ConversationID
+		}
+		var turnUsage inference.Usage
+		if hasUsage {
+			if s.hasCumulative && usageDecreased(s.prevUsage, cumUsage) {
+				return TurnResult{}, fmt.Errorf("%w: cumulative usage decreased from %+v to %+v", ErrStreamProtocol, s.prevUsage, cumUsage)
+			}
+			turnUsage = inference.Usage{
+				InputTokens:     cumUsage.InputTokens - s.prevUsage.InputTokens,
+				OutputTokens:    cumUsage.OutputTokens - s.prevUsage.OutputTokens,
+				ThinkingTokens:  cumUsage.ThinkingTokens - s.prevUsage.ThinkingTokens,
+				CacheReadTokens: cumUsage.CacheReadTokens - s.prevUsage.CacheReadTokens,
+				Source:          inference.UsageReported,
+			}
+			s.prevUsage = cumUsage
+			s.hasCumulative = true
+		}
+		var turnDur time.Duration
+		if cumDur >= s.prevDuration {
+			turnDur = cumDur - s.prevDuration
+			s.prevDuration = cumDur
+		}
+		if res.NumTurns >= s.prevNumTurns {
+			s.prevNumTurns = res.NumTurns
+		}
+		s.turnIndex++
+		convID := res.ConversationID
+		if convID == "" {
+			convID = s.conversationID
+		}
 		return TurnResult{
-				ConversationID: res.ConversationID,
-				Status:         res.Status,
-				Response:       res.Response,
-				RawResult:      res,
+				ConversationID:     convID,
+				Status:             res.Status,
+				Response:           res.Response,
+				TurnUsage:          turnUsage,
+				CumulativeUsage:    s.prevUsage,
+				TurnDuration:       turnDur,
+				CumulativeDuration: s.prevDuration,
+				NumTurns:           res.NumTurns,
+				TurnIndex:          s.turnIndex,
+				RawResult:          res,
 			}, &inference.AgyStatusError{
 				Status:  res.Status,
 				Message: res.Error,
@@ -796,24 +1215,8 @@ func (s *AgyStreamSession) processResult(res *AgyResultPayload) (TurnResult, err
 	if strings.TrimSpace(res.ConversationID) == "" {
 		return TurnResult{}, fmt.Errorf("%w: SUCCESS result missing conversation_id", ErrStreamProtocol)
 	}
-	if res.Usage == nil {
+	if !hasUsage {
 		return TurnResult{}, fmt.Errorf("%w: SUCCESS result missing usage", ErrStreamProtocol)
-	}
-	u := res.Usage
-	if u.InputTokens < 0 || u.OutputTokens < 0 || u.ThinkingTokens < 0 || u.CacheReadTokens < 0 {
-		return TurnResult{}, fmt.Errorf("%w: negative token count in usage: %+v", ErrStreamProtocol, *u)
-	}
-	if u.TotalTokens != nil {
-		want := u.InputTokens + u.OutputTokens
-		if *u.TotalTokens < 0 || *u.TotalTokens != want {
-			return TurnResult{}, fmt.Errorf("%w: inconsistent total_tokens %d (want %d)", ErrStreamProtocol, *u.TotalTokens, want)
-		}
-	}
-	if math.IsNaN(res.DurationSeconds) || math.IsInf(res.DurationSeconds, 0) || res.DurationSeconds < 0 {
-		return TurnResult{}, fmt.Errorf("%w: invalid duration_seconds %v", ErrStreamProtocol, res.DurationSeconds)
-	}
-	if res.NumTurns < 0 {
-		return TurnResult{}, fmt.Errorf("%w: negative num_turns %d", ErrStreamProtocol, res.NumTurns)
 	}
 	if s.cfg.JSONSchema != "" {
 		trimmed := bytes.TrimSpace(res.StructuredOutput)
@@ -822,33 +1225,19 @@ func (s *AgyStreamSession) processResult(res *AgyResultPayload) (TurnResult, err
 		}
 	}
 
-	cumUsage := inference.Usage{
-		InputTokens:     u.InputTokens,
-		OutputTokens:    u.OutputTokens,
-		ThinkingTokens:  u.ThinkingTokens,
-		CacheReadTokens: u.CacheReadTokens,
-		Source:          inference.UsageReported,
-	}
-	cumDur := time.Duration(math.Round(res.DurationSeconds * float64(time.Second)))
-
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.conversationID != "" && res.ConversationID != s.conversationID {
 		return TurnResult{}, fmt.Errorf("%w: conversation_id changed from %q to %q", ErrStreamProtocol, s.conversationID, res.ConversationID)
 	}
-	if s.hasCumulative {
-		if cumUsage.InputTokens < s.prevUsage.InputTokens ||
-			cumUsage.OutputTokens < s.prevUsage.OutputTokens ||
-			cumUsage.ThinkingTokens < s.prevUsage.ThinkingTokens ||
-			cumUsage.CacheReadTokens < s.prevUsage.CacheReadTokens {
-			return TurnResult{}, fmt.Errorf("%w: cumulative usage decreased from %+v to %+v", ErrStreamProtocol, s.prevUsage, cumUsage)
-		}
-		if cumDur < s.prevDuration {
-			return TurnResult{}, fmt.Errorf("%w: cumulative duration decreased from %v to %v", ErrStreamProtocol, s.prevDuration, cumDur)
-		}
-		if res.NumTurns < s.prevNumTurns {
-			return TurnResult{}, fmt.Errorf("%w: cumulative num_turns decreased from %d to %d", ErrStreamProtocol, s.prevNumTurns, res.NumTurns)
-		}
+	if s.hasCumulative && usageDecreased(s.prevUsage, cumUsage) {
+		return TurnResult{}, fmt.Errorf("%w: cumulative usage decreased from %+v to %+v", ErrStreamProtocol, s.prevUsage, cumUsage)
+	}
+	if s.hasCumulative && cumDur < s.prevDuration {
+		return TurnResult{}, fmt.Errorf("%w: cumulative duration decreased from %v to %v", ErrStreamProtocol, s.prevDuration, cumDur)
+	}
+	if s.hasCumulative && res.NumTurns < s.prevNumTurns {
+		return TurnResult{}, fmt.Errorf("%w: cumulative num_turns decreased from %d to %d", ErrStreamProtocol, s.prevNumTurns, res.NumTurns)
 	}
 
 	turnUsage := inference.Usage{
@@ -884,13 +1273,20 @@ func (s *AgyStreamSession) processResult(res *AgyResultPayload) (TurnResult, err
 
 // Close closes stdin to request a clean EOF exit, waiting up to ctx's deadline
 // (or GracefulCloseTimeout when ctx has none) before terminating the process group.
+// An already-expired ctx skips the graceful EOF wait and terminates immediately.
+// The final wait for process teardown is bounded so escaped pipe-holding
+// descendants cannot hang Close indefinitely.
 func (s *AgyStreamSession) Close(ctx context.Context) error {
 	s.closeOnce.Do(func() {
+		s.closing.Store(true)
 		s.mu.Lock()
 		s.closed = true
+		stdin := s.stdin
 		s.mu.Unlock()
 
-		_ = s.stdin.Close()
+		if stdin != nil {
+			_ = stdin.Close()
+		}
 
 		waitCtx := ctx
 		var cancel context.CancelFunc
@@ -920,20 +1316,18 @@ func (s *AgyStreamSession) Close(ctx context.Context) error {
 
 		if !returned && pid > 0 {
 			_ = terminateProcess(pid)
-			select {
-			case <-s.waitDone:
-			case <-time.After(defaultForceKillWait):
+			if !waitForDone(s.waitDone, defaultForceKillWait) {
 				s.procCancel()
 				s.mu.Lock()
 				if !s.waitReturned {
 					_ = killProcessGroup(pid)
 				}
 				s.mu.Unlock()
-				<-s.waitDone
+				waitForDone(s.waitDone, defaultStreamWaitDelay)
 			}
 		} else {
 			s.procCancel()
-			<-s.waitDone
+			waitForDone(s.waitDone, defaultStreamWaitDelay)
 		}
 
 		s.procCancel()
@@ -960,14 +1354,7 @@ func (s *AgyStreamSession) ConversationID() string {
 func (s *AgyStreamSession) InitPayload() *AgyInitPayload {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.initPayload == nil {
-		return nil
-	}
-	cp := *s.initPayload
-	if s.initPayload.Tools != nil {
-		cp.Tools = append([]string(nil), s.initPayload.Tools...)
-	}
-	return &cp
+	return cloneInitPayload(s.initPayload)
 }
 
 // InitCount returns how many init events were received during this process.
@@ -977,11 +1364,19 @@ func (s *AgyStreamSession) InitCount() int {
 	return s.initCount
 }
 
-// Stderr returns the retained stderr output captured from the subprocess.
+// Stderr returns the retained stderr tail captured from the subprocess.
 func (s *AgyStreamSession) Stderr() string {
 	s.stderrMu.Lock()
 	defer s.stderrMu.Unlock()
-	return strings.TrimSpace(s.stderrBuf.String())
+	return strings.TrimSpace(string(s.stderrBuf))
+}
+
+func (s *AgyStreamSession) stderrForError() string {
+	out := s.Stderr()
+	if len(out) <= maxStderrErrorBytes {
+		return out
+	}
+	return out[len(out)-maxStderrErrorBytes:]
 }
 
 // Command returns the redacted display command line used to start the session.
