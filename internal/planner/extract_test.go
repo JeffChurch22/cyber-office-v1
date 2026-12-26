@@ -112,6 +112,74 @@ func TestExtractErrorsAreDistinct(t *testing.T) {
 	}
 }
 
+func TestExtractJSONStageOutput(t *testing.T) {
+	t.Parallel()
+	validJSON := `{"schema_version":1,"stage":"planner","result":"canonical","source":{"kind":"github_issue","ref":"owner/repo#42"},"generated":"2026-10-21T12:00:00Z","body":"# Title\n\n## Problem Statement\n\nSomething.\n"}`
+
+	got, err := Extract("  \n" + validJSON + "\n  ")
+	if err != nil {
+		t.Fatalf("Extract(validJSON) error = %v, want nil", err)
+	}
+	doc, err := stageoutput.Parse([]byte(got))
+	if err != nil {
+		t.Fatalf("stageoutput.Parse(extracted JSON) error = %v", err)
+	}
+	if doc.Stage != stageoutput.StagePlanner || doc.Result != stageoutput.ResultCanonical {
+		t.Errorf("parsed doc = %+v, want planner canonical", doc)
+	}
+
+	t.Run("normalizes JSON surrogate pairs and escaped slashes for YAML parsing", func(t *testing.T) {
+		jsonWithEscapes := `{"schema_version":1,"stage":"planner","result":"canonical","source":{"kind":"github_issue","ref":"owner\/repo#42"},"generated":"2026-10-21T12:00:00Z","body":"# Title \ud83d\ude00\n\n## Problem Statement\n\nPath a\/b <tag> & > quote.\n"}`
+		got, err := Extract(jsonWithEscapes)
+		if err != nil {
+			t.Fatalf("Extract(jsonWithEscapes) error = %v", err)
+		}
+		doc, err := stageoutput.Parse([]byte(got))
+		if err != nil {
+			t.Fatalf("stageoutput.Parse(extracted JSON with escapes) error = %v\nextracted: %s", err, got)
+		}
+		if doc.Source.Ref != "owner/repo#42" {
+			t.Errorf("Source.Ref = %q, want owner/repo#42", doc.Source.Ref)
+		}
+		if !strings.Contains(doc.Body, "😀") || !strings.Contains(doc.Body, "a/b <tag> & > quote.") {
+			t.Errorf("decoded body = %q, want literal emoji, slash, and unescaped HTML chars", doc.Body)
+		}
+	})
+
+	t.Run("preserves duplicate keys, numeric types, and empty variant fields for strict Parse", func(t *testing.T) {
+		for name, raw := range map[string]string{
+			"duplicate key":         `{"schema_version":1,"schema_version":1,"stage":"planner","result":"canonical","source":{"kind":"github_issue","ref":"owner/repo#42"},"generated":"2026-10-21T12:00:00Z","body":"# Title"}`,
+			"float schema_version":  `{"schema_version":1.0,"stage":"planner","result":"canonical","source":{"kind":"github_issue","ref":"owner/repo#42"},"generated":"2026-10-21T12:00:00Z","body":"# Title"}`,
+			"canonical empty array": `{"schema_version":1,"stage":"planner","result":"canonical","source":{"kind":"github_issue","ref":"owner/repo#42"},"generated":"2026-10-21T12:00:00Z","body":"# Title","unresolved":[]}`,
+			"punch_out empty body":  `{"schema_version":1,"stage":"planner","result":"punch_out","source":{"kind":"github_issue","ref":"owner/repo#42"},"generated":"2026-10-21T12:00:00Z","body":"","unresolved":[{"slot":"s","reason":"r"}]}`,
+		} {
+			t.Run(name, func(t *testing.T) {
+				got, err := Extract(raw)
+				if err != nil {
+					t.Fatalf("Extract(%s) unexpected error: %v", name, err)
+				}
+				if _, err := stageoutput.Parse([]byte(got)); err == nil {
+					t.Errorf("stageoutput.Parse(%s) succeeded, want error (extracted: %s)", name, got)
+				}
+			})
+		}
+	})
+
+	for name, bad := range map[string]string{
+		"prose before JSON":       "Here is the JSON:\n" + validJSON,
+		"prose after JSON":        validJSON + "\nAll done.",
+		"two JSON objects":        validJSON + "\n" + validJSON,
+		"JSON without schema key": `{"hello":"world"}`,
+		"JSON array":              `[{"schema_version":1}]`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			if _, err := Extract(bad); !errors.Is(err, ErrExtraneousText) {
+				t.Errorf("Extract(%s) error = %v, want ErrExtraneousText", name, err)
+			}
+		})
+	}
+}
+
 // plannerCase is the slice of an eval case file this test needs. It is decoded
 // here rather than through internal/eval, which this package must not import.
 type plannerCase struct {

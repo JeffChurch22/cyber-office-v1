@@ -1,7 +1,10 @@
 package planner
 
 import (
+	"bytes"
+	"encoding/json"
 	"fmt"
+	"io"
 	"os/exec"
 	"regexp"
 	"strings"
@@ -11,38 +14,150 @@ import (
 	"github.com/jbrinkman/kairon/internal/stageoutput"
 )
 
-// InvokeGuardName is reported in guard.FailureContext.Guard when the planner
+// InvokeGuardName is reported in guard.FailureContext.Guard when the intake
 // agent could not be run or exited with an error, so there was no reply to
 // check.
 const InvokeGuardName = "invoke"
 
-// KiroCommand is the executable the unattended planner runs as.
-const KiroCommand = "kiro-cli"
+// AgyCommand is the executable the unattended intake agent runs as.
+const AgyCommand = "agy"
 
-// KiroArgs returns the kiro-cli arguments for one unattended run of agent:
-// chat --agent <agent> --no-interactive <prompt>.
+// AgyStatusError is returned when `agy --output-format json` reports a status
+// other than SUCCESS. Message stays available for operator logs; callers that
+// report to retry prompts or GitHub comments should use Status only.
+type AgyStatusError struct {
+	Status  string
+	Message string
+}
+
+func (e *AgyStatusError) Error() string {
+	if e.Message != "" {
+		return fmt.Sprintf("agy status %s: %s", e.Status, e.Message)
+	}
+	return fmt.Sprintf("agy status %s", e.Status)
+}
+
+// IntakeSettingsJSON returns a compact inline JSON object for `agy --settings`
+// that pins unattended intake to default request-review posture with read-only
+// repository access and `gh issue view`, while denying writes and mutating git/gh
+// commands. If dir is empty, root, or contains unsafe rule characters, it
+// scopes reads to ".".
+func IntakeSettingsJSON(dir string) string {
+	readTarget := "."
+	trimmed := strings.TrimSpace(dir)
+	if trimmed != "" && !strings.ContainsAny(trimmed, "()\r\n\x00") {
+		clean := strings.TrimRight(strings.ReplaceAll(trimmed, "\\", "/"), "/")
+		if clean != "" && !strings.HasSuffix(clean, ":") {
+			readTarget = trimmed
+		}
+	}
+	payload := struct {
+		AgentSetting            string `json:"agentMode"`
+		ToolPermission          string `json:"toolPermission"`
+		AllowNonWorkspaceAccess bool   `json:"allowNonWorkspaceAccess"`
+		Permissions             struct {
+			Allow []string `json:"allow"`
+			Deny  []string `json:"deny"`
+		} `json:"permissions"`
+	}{
+		AgentSetting:            "",
+		ToolPermission:          "request-review",
+		AllowNonWorkspaceAccess: false,
+	}
+	payload.Permissions.Allow = []string{
+		fmt.Sprintf("read_file(%s)", readTarget),
+		"command(gh issue view)",
+	}
+	payload.Permissions.Deny = []string{
+		"write_file(*)",
+		"command(git push)",
+		"command(gh pr)",
+		"command(gh issue edit)",
+		"command(gh issue comment)",
+		"command(rm)",
+	}
+	raw, err := json.Marshal(payload)
+	if err != nil {
+		panic("planner: marshal intake settings JSON: " + err.Error())
+	}
+	return string(raw)
+}
+
+// AgyArgs returns the agy arguments for one unattended run of agent:
+// -p <prompt> --agent <agent> --output-format json --json-schema <stage-output>
+// --settings <least-privilege-json>.
 //
-// It never includes the trust-everything flag. An unattended run is bounded by
-// the agent manifest's allowedTools, so a planner can read the repository but
-// has no way to widen that on its own.
-func KiroArgs(agent, prompt string) []string {
-	return []string{"chat", "--agent", agent, "--no-interactive", prompt}
+// It never passes --trust-all-tools or --dangerously-skip-permissions. An
+// unattended run stays bounded by its scoped permissions.
+func AgyArgs(agent, prompt string) []string {
+	return agyArgsForDir(agent, prompt, "")
+}
+
+func agyArgsForDir(agent, prompt, dir string) []string {
+	return []string{
+		"-p", prompt,
+		"--agent", agent,
+		"--output-format", "json",
+		"--json-schema", stageoutput.JSONSchema(),
+		"--settings", IntakeSettingsJSON(dir),
+	}
 }
 
 // AutomatedCommand is the unattended invocation site: the one place that knows
 // the run has no human present, so it always selects AgentAutomated. Nothing
 // here chooses between agents; the interactive launch sites name their own.
 //
-// It returns, without starting it, the command for one intake attempt: `kiro-cli
-// chat --agent planner-automated --no-interactive <prompt>` in dir. The caller
-// owns the process: it starts it, collects standard output as the reply, strips
-// terminal escapes with StripANSI and hands the reply to Boundary.Process. The
-// agent manager runs each attempt this way, asynchronously, and owns retries.
+// It returns, without starting it, the command for one intake attempt:
+// `agy -p <prompt> --agent planner-automated --output-format json --json-schema <stage-output> --settings <policy>`
+// in dir. The caller owns the process: it starts it, collects standard output
+// as the reply, unwraps it with ParseAutomatedReply, and hands the document to
+// Boundary.Process. The agent manager runs each attempt this way,
+// asynchronously, and owns retries.
 func AutomatedCommand(prompt, dir string) *exec.Cmd {
-	cmd := exec.Command(KiroCommand, KiroArgs(AgentAutomated, prompt)...)
+	cmd := exec.Command(AgyCommand, agyArgsForDir(AgentAutomated, prompt, dir)...)
 	cmd.Dir = dir
 	cmd.Env = kaironbin.Environ()
 	return cmd
+}
+
+// agyJSONReply matches the JSON envelope emitted by `agy -p ... --output-format json`.
+type agyJSONReply struct {
+	Status           string          `json:"status"`
+	Response         string          `json:"response"`
+	Error            string          `json:"error"`
+	StructuredOutput json.RawMessage `json:"structured_output"`
+}
+
+// ParseAutomatedReply strips terminal escapes from raw stdout and unwraps an
+// `agy --output-format json` envelope when present. A non-SUCCESS envelope
+// status returns *AgyStatusError so the caller retries it as an invoke failure.
+// Plain YAML or bare JSON stage-output replies pass through unchanged.
+func ParseAutomatedReply(raw string) (string, error) {
+	stripped := StripANSI(raw)
+	trimmed := strings.TrimSpace(stripped)
+	if !strings.HasPrefix(trimmed, "{") {
+		return stripped, nil
+	}
+
+	var env agyJSONReply
+	dec := json.NewDecoder(strings.NewReader(trimmed))
+	if err := dec.Decode(&env); err != nil {
+		return stripped, nil
+	}
+	var trailing any
+	if err := dec.Decode(&trailing); err != io.EOF {
+		return stripped, nil
+	}
+	if strings.TrimSpace(env.Status) == "" {
+		return stripped, nil
+	}
+	if env.Status != "SUCCESS" {
+		return "", &AgyStatusError{Status: strings.TrimSpace(env.Status), Message: strings.TrimSpace(env.Error)}
+	}
+	if so := bytes.TrimSpace(env.StructuredOutput); len(so) > 0 && !bytes.Equal(so, []byte("null")) {
+		return string(so), nil
+	}
+	return env.Response, nil
 }
 
 var (
@@ -57,9 +172,8 @@ var (
 	charsetSequence = regexp.MustCompile(`\x1b[()][0-9A-Za-z]`)
 )
 
-// StripANSI removes terminal escape sequences from s. kiro-cli colors its
-// output even without a terminal, and a stage-output document with escape
-// bytes in it is not a document.
+// StripANSI removes terminal escape sequences from s so a stage-output
+// document with terminal color bytes still parses cleanly.
 func StripANSI(s string) string {
 	s = oscSequence.ReplaceAllString(s, "")
 	s = csiSequence.ReplaceAllString(s, "")

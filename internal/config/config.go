@@ -53,6 +53,7 @@ type Config struct {
 	Sandbox             SandboxConfig        `yaml:"sandbox"`
 	Logging             LoggingConfig        `yaml:"logging"`
 	Evals               EvalsConfig          `yaml:"evals"`
+	Worker              WorkerConfig         `yaml:"worker"`
 	Pricing             inference.PriceTable `yaml:"-"`
 	LoadedTheme         *Theme               `yaml:"-"`
 }
@@ -208,6 +209,10 @@ func Load() (*Config, error) {
 	}
 	if cfg.Logging.LogDir == "" {
 		return nil, fmt.Errorf("logging.log_dir cannot be empty")
+	}
+
+	if err := cfg.Worker.Validate(); err != nil {
+		return nil, err
 	}
 
 	// Load the specified theme

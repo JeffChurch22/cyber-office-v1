@@ -111,7 +111,7 @@ func (f *fakeIssues) orderedCalls() []string {
 	return w
 }
 
-// harness wires a Manager to fakes. No test using it can reach gh, kiro-cli or git.
+// harness wires a Manager to fakes. No test using it can reach gh, agy or git.
 type harness struct {
 	m         *Manager
 	issues    *fakeIssues

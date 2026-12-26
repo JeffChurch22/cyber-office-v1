@@ -291,13 +291,16 @@ func (m *Manager) launchIntakeAttempt(a *Agent) {
 		}
 	}
 
-	go m.monitorIntake(a, cmd, &reply)
+	go m.monitorIntake(a, cmd, &reply, capture)
 }
 
 // monitorIntake waits for one attempt and acts on its reply.
-func (m *Manager) monitorIntake(a *Agent, cmd interface{ Wait() error }, reply *bytes.Buffer) {
+func (m *Manager) monitorIntake(a *Agent, cmd interface{ Wait() error }, reply *bytes.Buffer, capture *CaptureWriter) {
 	run := a.intake
 	werr := cmd.Wait()
+	if capture != nil {
+		capture.Flush()
+	}
 	removePIDMarker(run.issue)
 
 	m.mu.RLock()
@@ -310,13 +313,28 @@ func (m *Manager) monitorIntake(a *Agent, cmd interface{ Wait() error }, reply *
 		return
 	}
 	if werr != nil {
-		err := fmt.Errorf("%s exited: %w (see %s)", planner.KiroCommand, werr, intakeLogPath(run.issue))
+		err := fmt.Errorf("%s exited: %w (see %s)", planner.AgyCommand, werr, intakeLogPath(run.issue))
 		m.intakeAttemptFailed(a, planner.InvokeFailure(attempt, err), failure.Recoverable)
 		return
 	}
 
+	docReply, parseErr := planner.ParseAutomatedReply(reply.String())
+	if parseErr != nil {
+		if run.logFile != nil {
+			fmt.Fprintf(run.logFile, "=== intake envelope error: %s ===\n", parseErr)
+		}
+		log.Printf("[intake] issue #%d envelope error: %v", run.issue, parseErr)
+		summary := fmt.Errorf("%s failed (see %s)", planner.AgyCommand, intakeLogPath(run.issue))
+		var statusErr *planner.AgyStatusError
+		if errors.As(parseErr, &statusErr) {
+			summary = fmt.Errorf("%s returned status %s (see %s)", planner.AgyCommand, safeStatusToken(statusErr.Status), intakeLogPath(run.issue))
+		}
+		m.intakeAttemptFailed(a, planner.InvokeFailure(attempt, summary), failure.Recoverable)
+		return
+	}
+
 	out, err := m.plannerBoundary(run).Process(run.ctx, planner.Request{
-		Reply:   planner.StripANSI(reply.String()),
+		Reply:   docReply,
 		Attempt: attempt,
 		Target:  provenance.Target{Number: run.issue, ObservedRevision: revision},
 	})
@@ -343,6 +361,21 @@ func (m *Manager) monitorIntake(a *Agent, cmd interface{ Wait() error }, reply *
 	default:
 		m.endIntake(a, IntakeResult{Outcome: IntakeFailed, Err: fmt.Errorf("planner reported outcome %v", out.Outcome)})
 	}
+}
+
+func safeStatusToken(status string) string {
+	s := strings.TrimSpace(status)
+	if s == "" || len(s) > 32 {
+		return "non-SUCCESS"
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		ok := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-'
+		if !ok {
+			return "non-SUCCESS"
+		}
+	}
+	return s
 }
 
 // intakeAttemptFailed retries a failed attempt while attempts remain, with the
@@ -373,7 +406,7 @@ func (m *Manager) intakeAttemptFailed(a *Agent, fc guard.FailureContext, d failu
 
 	target := failure.Target{Repo: m.config.Repo, Issue: run.issue, FailLabel: failure.FailedLabel(m.config.Label)}
 	remedy := fmt.Sprintf("Read the intake log at %s to see why planning failed, fix the cause (the issue text, "+
-		"or the kiro-cli login), then run `validate %d` in the Kairon TUI.", intakeLogPath(run.issue), run.issue)
+		"or the agy login), then run `validate %d` in the Kairon TUI.", intakeLogPath(run.issue), run.issue)
 	if err := failure.PunchOut(stoppable{m.github, run.ctx}, target, runID, fc, remedy); err != nil {
 		if run.ctx.Err() != nil {
 			m.endIntake(a, IntakeResult{Outcome: IntakeStopped})
