@@ -1631,3 +1631,49 @@ func TestConnClientDropsStaleConnectionWithSameSessionID(t *testing.T) {
 		t.Fatalf("expected active connection notification to be delivered")
 	}
 }
+
+type spyRootConfiningAuth struct {
+	inner     *RootPathAuthorizer
+	openCalls int
+}
+
+func (s *spyRootConfiningAuth) AuthorizePath(ctx context.Context, op FileOp, path string) error {
+	return s.inner.AuthorizePath(ctx, op, path)
+}
+
+func (s *spyRootConfiningAuth) OpenRootFor(resolved string) (*os.Root, string, error) {
+	s.openCalls++
+	return s.inner.OpenRootFor(resolved)
+}
+
+func TestCustomRootConfiningAuthorizerUsesOpenRoot(t *testing.T) {
+	dir := t.TempDir()
+	inner, err := NewRootPathAuthorizer(dir)
+	if err != nil {
+		t.Fatalf("NewRootPathAuthorizer: %v", err)
+	}
+	spy := &spyRootConfiningAuth{inner: inner}
+	kc := NewKiroClient(spy, nil)
+
+	target := filepath.Join(dir, "note.txt")
+	if _, err := kc.WriteTextFile(context.Background(), sdk.WriteTextFileRequest{
+		Path:    target,
+		Content: "hello root",
+	}); err != nil {
+		t.Fatalf("WriteTextFile: %v", err)
+	}
+	if spy.openCalls != 1 {
+		t.Fatalf("OpenRootFor calls after write = %d, want 1", spy.openCalls)
+	}
+
+	resp, err := kc.ReadTextFile(context.Background(), sdk.ReadTextFileRequest{Path: target})
+	if err != nil {
+		t.Fatalf("ReadTextFile: %v", err)
+	}
+	if resp.Content != "hello root" {
+		t.Fatalf("ReadTextFile content = %q, want %q", resp.Content, "hello root")
+	}
+	if spy.openCalls != 2 {
+		t.Fatalf("OpenRootFor calls after read = %d, want 2", spy.openCalls)
+	}
+}

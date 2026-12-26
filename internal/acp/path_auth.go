@@ -68,9 +68,9 @@ func (a *RootPathAuthorizer) AuthorizePath(ctx context.Context, _ FileOp, path s
 	return fmt.Errorf("%w: %q is outside allowed folders", ErrPathDenied, path)
 }
 
-// openRootFor opens the matching allowed root with os.OpenRoot and returns the
+// OpenRootFor opens the matching allowed root with os.OpenRoot and returns the
 // root handle along with resolved's path relative to that root.
-func (a *RootPathAuthorizer) openRootFor(resolved string) (*os.Root, string, error) {
+func (a *RootPathAuthorizer) OpenRootFor(resolved string) (*os.Root, string, error) {
 	if a == nil || len(a.roots) == 0 {
 		return nil, "", fmt.Errorf("%w: no allowed roots configured", ErrPathDenied)
 	}

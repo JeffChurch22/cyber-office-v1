@@ -47,11 +47,20 @@ const (
 
 // PathAuthorizer checks whether an ACP agent may read or write a resolved file path.
 // Returning a non-nil error denies access.
-// Only *RootPathAuthorizer receives os.OpenRoot operation-time confinement; custom
-// implementations rely on resolvePath plus Lstat, O_NOFOLLOW/O_NONBLOCK, and
-// regular-file checks without root-handle confinement.
+// Implementations that also satisfy RootConfiningAuthorizer receive os.OpenRoot
+// operation-time confinement; other custom implementations rely on resolvePath
+// plus Lstat, O_NOFOLLOW/O_NONBLOCK, and regular-file checks without root-handle
+// confinement.
 type PathAuthorizer interface {
 	AuthorizePath(ctx context.Context, op FileOp, path string) error
+}
+
+// RootConfiningAuthorizer is an optional PathAuthorizer extension that
+// provides an os.Root handle and root-relative target path so ReadTextFile
+// and WriteTextFile stay confined against TOCTOU symlink swaps.
+type RootConfiningAuthorizer interface {
+	PathAuthorizer
+	OpenRootFor(resolved string) (*os.Root, string, error)
 }
 
 // PathAuthorizerFunc adapts a plain function to PathAuthorizer.
