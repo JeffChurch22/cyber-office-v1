@@ -231,6 +231,38 @@ func TestRoutingStartAndResponseMessagesReachTab(t *testing.T) {
 	}
 }
 
+func TestListenToStreamClosedChannelReturnsError(t *testing.T) {
+	f := newACPFixture(t)
+	ch := make(chan *acp.StreamingResponse)
+	close(ch)
+	f.tab.streamChan = ch
+	f.tab.streamingResponse = true
+	f.tab.pathAnnounced = true
+	f.tab.currentResponse.WriteString("partial reply")
+
+	msg := f.tab.listenToStream()()
+	streamMsg, ok := msg.(planningStreamMsg)
+	if !ok || streamMsg.response == nil || streamMsg.response.Type != "error" {
+		t.Fatalf("listenToStream on closed channel = %#v, want planningStreamMsg with type \"error\"", msg)
+	}
+
+	_, cmd := f.tab.Update(streamMsg)
+	if f.tab.pathAnnounced {
+		t.Error("expected pathAnnounced to reset on unexpected stream closure")
+	}
+	if got := f.tab.currentResponse.String(); got != "" {
+		t.Errorf("expected currentResponse flushed/reset, got %q", got)
+	}
+	if got := f.fb.calls(); got != 0 {
+		t.Errorf("handoff Process calls = %d, want 0", got)
+	}
+	for _, m := range collectWithin(cmd, 30*time.Millisecond) {
+		if _, ok := m.(planningTurnEndedMsg); ok {
+			t.Error("unexpected stream closure emitted planningTurnEndedMsg")
+		}
+	}
+}
+
 // AC2: a stream "done" delivered through model.Update, with the document file
 // present, makes exactly one call to the same handoff the classic site uses.
 func TestACPTurnEndRunsHandoffWithDocument(t *testing.T) {
