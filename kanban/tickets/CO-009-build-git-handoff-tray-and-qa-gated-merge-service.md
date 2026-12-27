@@ -3,7 +3,7 @@ id: "CO-009"
 title: "Build Git Handoff Tray and QA-Gated Merge Service"
 milestone: "M1"
 department: "Governance & State"
-status: "Backlog"
+status: "Ready"
 priority: "P0"
 fast_lane_class: "Standard"
 owner_role: "Backend Lead"
@@ -12,13 +12,13 @@ estimate_pts: 5
 kairon_action: "extend"
 kairon_paths: [".kairon/scripts/worktree-create.sh", ".kairon/scripts/worktree-merge.sh", "cmd/kairon/templates/kairon/scripts/worktree-create.sh", "cmd/kairon/templates/kairon/scripts/worktree-merge.sh"]
 depends_on: ["CO-008"]
-blocks: ["CO-014", "CO-018", "CO-021"]
+blocks: ["CO-014", "CO-015", "CO-018", "CO-021"]
 ---
 
 # CO-009: Build Git Handoff Tray and QA-Gated Merge Service
 
 **Owner:** Backend Lead | **Model:** `gemini-4-neon-medium` | **Size:** 5 pts  
-**Depends on:** `CO-008` | **Unblocks:** `CO-014`, `CO-018`, `CO-021`
+**Depends on:** `CO-008` | **Unblocks:** `CO-014`, `CO-015`, `CO-018`, `CO-021`
 
 ## What we're building
 
