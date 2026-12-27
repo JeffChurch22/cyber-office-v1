@@ -3745,3 +3745,487 @@ func TestCleanupWorktrees_DeadOwnerPreservedUntilLeaseExpiryOrTerminalHandoff(t 
 		}
 	})
 }
+
+func TestMergeIfApproved_RenewsMergeClaimPastTTLAndGuardsLiveOwner(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX bash merge wrapper harness runs on Linux/macOS")
+	}
+
+	f := newHandoffFixture(t)
+	ctx := context.Background()
+
+	// Wrap worktree-merge.sh so the Git merge phase intentionally outlives
+	// MergeClaimTTL (90ms TTL vs 350ms merge duration).
+	tmpScripts := t.TempDir()
+	for _, name := range []string{"worktree-create.sh", "worktree-merge.sh"} {
+		raw, err := os.ReadFile(filepath.Join(f.scriptsDir, name))
+		if err != nil {
+			t.Fatal(err)
+		}
+		target := name
+		if name == "worktree-merge.sh" {
+			target = "worktree-merge-real.sh"
+		}
+		if err := os.WriteFile(filepath.Join(tmpScripts, target), raw, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	startedFile := filepath.Join(tmpScripts, "merge-started")
+	wrapper := "#!/bin/bash\n" +
+		"touch \"" + startedFile + "\"\n" +
+		"sleep 0.35\n" +
+		"exec \"" + filepath.Join(tmpScripts, "worktree-merge-real.sh") + "\" \"$@\"\n"
+	if err := os.WriteFile(filepath.Join(tmpScripts, "worktree-merge.sh"), []byte(wrapper), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	svc, err := NewService(Config{
+		RepoRoot:          f.local,
+		Store:             f.store,
+		ScriptsDir:        tmpScripts,
+		DefaultBaseBranch: "main",
+		Env:               f.env,
+		MergeClaimTTL:     90 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatalf("NewService: %v", err)
+	}
+
+	wt, err := svc.CreateWorktree(ctx, "CO-009", "main", "backend-lead")
+	if err != nil {
+		t.Fatalf("CreateWorktree: %v", err)
+	}
+	sha := f.commitFile(wt.Path, "renew_claim.txt", "ok\n", "commit for long merge")
+	sub, err := svc.Submit(ctx, SubmitRequest{
+		TicketID:            "CO-009",
+		SeatID:              "backend-lead",
+		BaseGitSHA:          wt.BaseGitSHA,
+		SpecVersion:         "v1",
+		QACheckCmd:          "go test ./...",
+		StagedArtifactOrURL: "https://example.invalid/pr/401",
+	})
+	if err != nil {
+		t.Fatalf("Submit: %v", err)
+	}
+	if _, err := f.store.RecordQAVerdict(ctx, store.QAVerdict{
+		ID:             "v-pass-renew",
+		HandoffID:      sub.Handoff.ID,
+		TicketID:       "CO-009",
+		HeadSHA:        sha,
+		Verdict:        "PASS",
+		ReviewerSeatID: "qa-verifier",
+		Summary:        "pass",
+	}, "qa-verifier"); err != nil {
+		t.Fatalf("RecordQAVerdict PASS: %v", err)
+	}
+
+	st2, err := store.Open(ctx, f.store.Path())
+	if err != nil {
+		t.Fatalf("open second store handle: %v", err)
+	}
+	t.Cleanup(func() { _ = st2.Close() })
+
+	svc2, err := NewService(Config{
+		RepoRoot:          f.local,
+		Store:             st2,
+		ScriptsDir:        f.scriptsDir,
+		DefaultBaseBranch: "main",
+		Env:               f.env,
+		MergeClaimTTL:     90 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatalf("NewService(svc2): %v", err)
+	}
+
+	type probeResult struct {
+		failErr  error
+		stealErr error
+	}
+	probeCh := make(chan probeResult, 1)
+	go func() {
+		deadline := time.Now().Add(5 * time.Second)
+		for time.Now().Before(deadline) {
+			if _, statErr := os.Stat(startedFile); statErr == nil {
+				break
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+		// Wait well past the initial 90ms MergeClaimTTL while worktree-merge.sh is still running.
+		time.Sleep(160 * time.Millisecond)
+
+		var pr probeResult
+		_, pr.failErr = st2.RecordQAVerdict(ctx, store.QAVerdict{
+			ID:             "v-fail-past-ttl",
+			HandoffID:      sub.Handoff.ID,
+			TicketID:       "CO-009",
+			HeadSHA:        sha,
+			Verdict:        "FAIL",
+			ReviewerSeatID: "qa-verifier",
+			Summary:        "late veto after initial TTL",
+		}, "qa-verifier")
+		_, pr.stealErr = svc2.MergeIfApproved(ctx, "CO-009")
+		probeCh <- pr
+	}()
+
+	res, mergeErr := svc.MergeIfApproved(ctx, "CO-009")
+	pr := <-probeCh
+
+	if mergeErr != nil {
+		t.Fatalf("MergeIfApproved past initial TTL failed: %v", mergeErr)
+	}
+	if res.HeadSHA != sha {
+		t.Fatalf("res.HeadSHA = %q, want %q", res.HeadSHA, sha)
+	}
+	if !errors.Is(pr.failErr, store.ErrConflict) {
+		t.Fatalf("RecordQAVerdict(FAIL) past initial TTL err = %v, want store.ErrConflict", pr.failErr)
+	}
+	if !errors.Is(pr.stealErr, ErrHandoffLocked) {
+		t.Fatalf("competing MergeIfApproved past initial TTL err = %v, want ErrHandoffLocked", pr.stealErr)
+	}
+	row, err := f.store.GetHandoff(ctx, sub.Handoff.ID)
+	if err != nil || row.Status != "merged" {
+		t.Fatalf("handoff status = %q (err=%v), want merged", row.Status, err)
+	}
+
+	// Part 2: Expired merge claim with live owner PID cannot be stolen by MergeIfApproved,
+	// whereas a dead owner PID reclaims cleanly.
+	f.seedTicket("CO-010", "main")
+	wt010, err := f.svc.CreateWorktree(ctx, "CO-010", "main", "backend-lead")
+	if err != nil {
+		t.Fatalf("CreateWorktree(CO-010): %v", err)
+	}
+	sha010 := f.commitFile(wt010.Path, "live_pid_claim.txt", "ok\n", "commit")
+	sub010, err := f.svc.Submit(ctx, SubmitRequest{
+		TicketID:            "CO-010",
+		SeatID:              "backend-lead",
+		BaseGitSHA:          wt010.BaseGitSHA,
+		SpecVersion:         "v1",
+		QACheckCmd:          "go test ./...",
+		StagedArtifactOrURL: "https://example.invalid/pr/403",
+	})
+	if err != nil {
+		t.Fatalf("Submit(CO-010): %v", err)
+	}
+	if _, err := f.store.RecordQAVerdict(ctx, store.QAVerdict{
+		ID: "v-pass-010", HandoffID: sub010.Handoff.ID, TicketID: "CO-010",
+		HeadSHA: sha010, Verdict: "PASS", ReviewerSeatID: "qa-verifier", Summary: "pass",
+	}, "qa-verifier"); err != nil {
+		t.Fatalf("RecordQAVerdict(CO-010): %v", err)
+	}
+
+	// Seed a short-lived claim held by PID 88888 and let its TTL expire.
+	if _, err := f.store.ClaimHandoffMerge(ctx, "CO-010", "claim-other-proc", 88888, 30*time.Millisecond, nil, func(store.MergeSnapshot) (store.MergeClaimDecision, error) {
+		return store.MergeClaimDecision{HandoffID: sub010.Handoff.ID, Actor: "merge-service"}, nil
+	}); err != nil {
+		t.Fatalf("seed claim-other-proc: %v", err)
+	}
+	time.Sleep(60 * time.Millisecond)
+
+	ownerAlive := true
+	svcLiveGuard, err := NewService(Config{
+		RepoRoot:          f.local,
+		Store:             f.store,
+		ScriptsDir:        f.scriptsDir,
+		DefaultBaseBranch: "main",
+		Env:               f.env,
+		IsProcessAlive:    func(pid int) bool { return pid == 88888 && ownerAlive },
+	})
+	if err != nil {
+		t.Fatalf("NewService(svcLiveGuard): %v", err)
+	}
+	if _, err := svcLiveGuard.MergeIfApproved(ctx, "CO-010"); !errors.Is(err, ErrHandoffLocked) {
+		t.Fatalf("MergeIfApproved(expired claim with live owner PID) err = %v, want ErrHandoffLocked", err)
+	}
+
+	ownerAlive = false
+	if _, err := svcLiveGuard.MergeIfApproved(ctx, "CO-010"); err != nil {
+		t.Fatalf("MergeIfApproved(expired claim after owner PID died) failed: %v", err)
+	}
+
+	// Part 3: If claim is lost BEFORE worktree-merge.sh runs, MergeIfApproved aborts
+	// before invoking worktree-merge.sh so refs/heads/main is never mutated.
+	f.seedTicket("CO-011", "main")
+	wt011, err := f.svc.CreateWorktree(ctx, "CO-011", "main", "backend-lead")
+	if err != nil {
+		t.Fatalf("CreateWorktree(CO-011): %v", err)
+	}
+	sha011 := f.commitFile(wt011.Path, "abort_before_merge.txt", "ok\n", "commit")
+	sub011, err := f.svc.Submit(ctx, SubmitRequest{
+		TicketID:            "CO-011",
+		SeatID:              "backend-lead",
+		BaseGitSHA:          wt011.BaseGitSHA,
+		SpecVersion:         "v1",
+		QACheckCmd:          "go test ./...",
+		StagedArtifactOrURL: "https://example.invalid/pr/404",
+	})
+	if err != nil {
+		t.Fatalf("Submit(CO-011): %v", err)
+	}
+	if _, err := f.store.RecordQAVerdict(ctx, store.QAVerdict{
+		ID: "v-pass-011", HandoffID: sub011.Handoff.ID, TicketID: "CO-011",
+		HeadSHA: sha011, Verdict: "PASS", ReviewerSeatID: "qa-verifier", Summary: "pass",
+	}, "qa-verifier"); err != nil {
+		t.Fatalf("RecordQAVerdict(CO-011): %v", err)
+	}
+
+	mergeRanMarker := filepath.Join(t.TempDir(), "merge-ran")
+	abortScripts := t.TempDir()
+	rawCreate, err := os.ReadFile(filepath.Join(f.scriptsDir, "worktree-create.sh"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(abortScripts, "worktree-create.sh"), rawCreate, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	abortMergeScript := "#!/bin/bash\ntouch \"" + mergeRanMarker + "\"\nexit 0\n"
+	if err := os.WriteFile(filepath.Join(abortScripts, "worktree-merge.sh"), []byte(abortMergeScript), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	// Open a separate DB connection and intercept `git status --porcelain` (which runs
+	// right before worktree-merge.sh) to force claim loss by deleting the claim row.
+	realGit, err := exec.LookPath("git")
+	if err != nil {
+		t.Fatalf("LookPath git: %v", err)
+	}
+	shimDir := t.TempDir()
+	statusHit := filepath.Join(shimDir, "status-hit")
+	statusGo := filepath.Join(shimDir, "status-go")
+	shimScript := "#!/bin/bash\n" +
+		"REAL_GIT=\"" + realGit + "\"\n" +
+		"if [ \"$1\" = \"status\" ] && [ \"$2\" = \"--porcelain\" ] && [ ! -f \"" + statusHit + "\" ]; then\n" +
+		"  touch \"" + statusHit + "\"\n" +
+		"  for i in $(seq 1 200); do\n" +
+		"    [ -f \"" + statusGo + "\" ] && break\n" +
+		"    sleep 0.01\n" +
+		"  done\n" +
+		"fi\n" +
+		"exec \"$REAL_GIT\" \"$@\"\n"
+	if err := os.WriteFile(filepath.Join(shimDir, "git"), []byte(shimScript), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	origPath := os.Getenv("PATH")
+	t.Setenv("PATH", shimDir+string(os.PathListSeparator)+origPath)
+
+	// Close a dedicated store handle right before worktree-merge.sh executes so
+	// pre-merge claim renewal fails and aborts before Git merges onto main.
+	stAbort, err := store.Open(ctx, f.store.Path())
+	if err != nil {
+		t.Fatalf("open stAbort: %v", err)
+	}
+	t.Cleanup(func() { _ = stAbort.Close() })
+
+	svcAbort, err := NewService(Config{
+		RepoRoot:          f.local,
+		Store:             stAbort,
+		ScriptsDir:        abortScripts,
+		DefaultBaseBranch: "main",
+		Env:               f.env,
+		MergeClaimTTL:     60 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatalf("NewService(svcAbort): %v", err)
+	}
+	mainBefore := f.git(f.local, "rev-parse", "refs/heads/main")
+	abortDone := make(chan struct{})
+	go func() {
+		defer close(abortDone)
+		deadline := time.Now().Add(5 * time.Second)
+		for time.Now().Before(deadline) {
+			if _, statErr := os.Stat(statusHit); statErr == nil {
+				break
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+		_ = stAbort.Close()
+		_ = os.WriteFile(statusGo, []byte("go\n"), 0o644)
+	}()
+
+	_, abortErr := svcAbort.MergeIfApproved(ctx, "CO-011")
+	<-abortDone
+	t.Setenv("PATH", origPath)
+	if abortErr == nil {
+		t.Fatalf("svcAbort.MergeIfApproved unexpectedly succeeded when claim renewal failed")
+	}
+	if _, statErr := os.Stat(mergeRanMarker); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("worktree-merge.sh ran despite pre-merge claim renewal failure (statErr=%v)", statErr)
+	}
+	if mainAfter := f.git(f.local, "rev-parse", "refs/heads/main"); mainAfter != mainBefore {
+		t.Fatalf("refs/heads/main mutated despite aborted merge: before=%s after=%s", mainBefore, mainAfter)
+	}
+}
+
+func TestMergeIfApproved_DefersRetirementUntilAfterFinalize(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX bash git-shim harness runs on Linux/macOS")
+	}
+
+	runCase := func(t *testing.T, mode string) {
+		t.Helper()
+		f := newHandoffFixture(t)
+		ctx := context.Background()
+
+		wt, err := f.svc.CreateWorktree(ctx, "CO-009", "main", "backend-lead")
+		if err != nil {
+			t.Fatalf("CreateWorktree: %v", err)
+		}
+		approvedSHA := f.commitFile(wt.Path, mode+"_defer.txt", "ok\n", "commit")
+		sub, err := f.svc.Submit(ctx, SubmitRequest{
+			TicketID:            "CO-009",
+			SeatID:              "backend-lead",
+			BaseGitSHA:          wt.BaseGitSHA,
+			SpecVersion:         "v1",
+			QACheckCmd:          "go test ./...",
+			StagedArtifactOrURL: "https://example.invalid/pr/402",
+		})
+		if err != nil {
+			t.Fatalf("Submit: %v", err)
+		}
+		if _, err := f.store.RecordQAVerdict(ctx, store.QAVerdict{
+			ID:             "v-pass-defer-" + mode,
+			HandoffID:      sub.Handoff.ID,
+			TicketID:       "CO-009",
+			HeadSHA:        approvedSHA,
+			Verdict:        "PASS",
+			ReviewerSeatID: "qa-verifier",
+			Summary:        "pass",
+		}, "qa-verifier"); err != nil {
+			t.Fatalf("RecordQAVerdict: %v", err)
+		}
+
+		// Integrate approvedSHA onto main while leaving builder worktree + spec/CO-009 intact.
+		if mode == "already_integrated" {
+			f.git(f.local, "merge", "--ff-only", approvedSHA)
+		} else {
+			f.git(f.local, "merge", "--no-ff", approvedSHA, "-m", "Merge spec/CO-009 ("+approvedSHA+")")
+		}
+
+		// Open a dedicated store handle st1 that we will close mid-operation so
+		// FinalizeHandoffMerge fails deterministically.
+		st1, err := store.Open(ctx, f.store.Path())
+		if err != nil {
+			t.Fatalf("open st1: %v", err)
+		}
+		t.Cleanup(func() { _ = st1.Close() })
+
+		realGit, err := exec.LookPath("git")
+		if err != nil {
+			t.Fatalf("LookPath git: %v", err)
+		}
+		shimDir := t.TempDir()
+		hitMarker := filepath.Join(shimDir, "hit.marker")
+		goMarker := filepath.Join(shimDir, "go.marker")
+		var matchExpr string
+		if mode == "already_integrated" {
+			matchExpr = `[ "$1" = "merge-base" ] && [ "$2" = "--is-ancestor" ]`
+		} else {
+			matchExpr = `[ "$1" = "rev-list" ] && [ "$2" = "--merges" ]`
+		}
+		shimScript := "#!/bin/bash\n" +
+			"REAL_GIT=\"" + realGit + "\"\n" +
+			"if " + matchExpr + " && [ ! -f \"" + hitMarker + "\" ]; then\n" +
+			"  touch \"" + hitMarker + "\"\n" +
+			"  for i in $(seq 1 200); do\n" +
+			"    [ -f \"" + goMarker + "\" ] && break\n" +
+			"    sleep 0.01\n" +
+			"  done\n" +
+			"fi\n" +
+			"exec \"$REAL_GIT\" \"$@\"\n"
+		if err := os.WriteFile(filepath.Join(shimDir, "git"), []byte(shimScript), 0o755); err != nil {
+			t.Fatal(err)
+		}
+
+		shimEnv := make([]string, 0, len(f.env)+1)
+		pathUpdated := false
+		for _, kv := range f.env {
+			if strings.HasPrefix(kv, "PATH=") {
+				shimEnv = append(shimEnv, "PATH="+shimDir+string(os.PathListSeparator)+strings.TrimPrefix(kv, "PATH="))
+				pathUpdated = true
+			} else {
+				shimEnv = append(shimEnv, kv)
+			}
+		}
+		if !pathUpdated {
+			shimEnv = append(shimEnv, "PATH="+shimDir)
+		}
+
+		origPath := os.Getenv("PATH")
+		t.Setenv("PATH", shimDir+string(os.PathListSeparator)+origPath)
+
+		svc1, err := NewService(Config{
+			RepoRoot:          f.local,
+			Store:             st1,
+			ScriptsDir:        f.scriptsDir,
+			DefaultBaseBranch: "main",
+			Env:               shimEnv,
+			MergeClaimTTL:     60 * time.Millisecond,
+		})
+		if err != nil {
+			t.Fatalf("NewService(svc1): %v", err)
+		}
+
+		doneCh := make(chan struct{})
+		go func() {
+			defer close(doneCh)
+			deadline := time.Now().Add(5 * time.Second)
+			for time.Now().Before(deadline) {
+				if _, statErr := os.Stat(hitMarker); statErr == nil {
+					break
+				}
+				time.Sleep(5 * time.Millisecond)
+			}
+			_ = st1.Close()
+			_ = os.WriteFile(goMarker, []byte("go\n"), 0o644)
+		}()
+
+		_, err = svc1.MergeIfApproved(ctx, "CO-009")
+		<-doneCh
+		t.Setenv("PATH", origPath)
+		if err == nil {
+			t.Fatalf("svc1.MergeIfApproved(%s) unexpectedly succeeded with closed store", mode)
+		}
+
+		// Handoff status must still be "submitted" and builder worktree + branch MUST survive!
+		row, getErr := f.store.GetHandoff(ctx, sub.Handoff.ID)
+		if getErr != nil || row.Status != "submitted" {
+			t.Fatalf("handoff status after failed finalize = %q (err=%v), want submitted", row.Status, getErr)
+		}
+		if _, statErr := os.Stat(wt.Path); statErr != nil {
+			t.Fatalf("builder worktree %q deleted before FinalizeHandoffMerge succeeded (%s): %v", wt.Path, mode, statErr)
+		}
+		if branchTip := f.git(f.local, "rev-parse", "refs/heads/spec/CO-009"); branchTip != approvedSHA {
+			t.Fatalf("refs/heads/spec/CO-009 = %q after failed finalize (%s), want preserved %q", branchTip, mode, approvedSHA)
+		}
+
+		// After the crashed process's short claim expires (dead owner), retry succeeds,
+		// marks the handoff merged, and THEN retires the clean worktree and branch.
+		time.Sleep(90 * time.Millisecond)
+		svc2, err := NewService(Config{
+			RepoRoot:          f.local,
+			Store:             f.store,
+			ScriptsDir:        f.scriptsDir,
+			DefaultBaseBranch: "main",
+			Env:               f.env,
+			IsProcessAlive:    func(int) bool { return false },
+		})
+		if err != nil {
+			t.Fatalf("NewService(svc2): %v", err)
+		}
+		if _, err := svc2.MergeIfApproved(ctx, "CO-009"); err != nil {
+			t.Fatalf("svc2.MergeIfApproved(%s) retry failed: %v", mode, err)
+		}
+		row, getErr = f.store.GetHandoff(ctx, sub.Handoff.ID)
+		if getErr != nil || row.Status != "merged" {
+			t.Fatalf("handoff status after successful finalize = %q (err=%v), want merged", row.Status, getErr)
+		}
+		if _, statErr := os.Stat(wt.Path); !errors.Is(statErr, os.ErrNotExist) {
+			t.Fatalf("clean builder worktree %q not retired after FinalizeHandoffMerge succeeded (%s): statErr=%v", wt.Path, mode, statErr)
+		}
+		if _, _, revErr := f.run(f.local, "git", "rev-parse", "--verify", "--quiet", "refs/heads/spec/CO-009^{commit}"); revErr == nil {
+			t.Fatalf("refs/heads/spec/CO-009 not deleted after FinalizeHandoffMerge succeeded (%s)", mode)
+		}
+	}
+
+	t.Run("already integrated path", func(t *testing.T) { runCase(t, "already_integrated") })
+	t.Run("crash recovery path", func(t *testing.T) { runCase(t, "crash_recovery") })
+}

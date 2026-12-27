@@ -1114,7 +1114,7 @@ func (s *Service) MergeIfApproved(ctx context.Context, ticketID string, opts ...
 	// competing merges fail fast with ErrConflict while unrelated SQLite writes
 	// proceed unblocked during Git execution.
 	claimID := defaultIDGenerator("mcl")
-	claim, err := s.store.ClaimHandoffMerge(ctx, ticketID, claimID, os.Getpid(), s.mergeClaimTTL, func(snap store.MergeSnapshot) (store.MergeClaimDecision, error) {
+	claim, err := s.store.ClaimHandoffMerge(ctx, ticketID, claimID, os.Getpid(), s.mergeClaimTTL, s.isProcessAlive, func(snap store.MergeSnapshot) (store.MergeClaimDecision, error) {
 		branch := strings.TrimSpace(opt.baseBranch)
 		if branch == "" {
 			branch = strings.TrimSpace(snap.Ticket.BaseBranch)
@@ -1227,8 +1227,73 @@ func (s *Service) MergeIfApproved(ctx context.Context, ticketID string, opts ...
 		return MergeResult{}, err
 	}
 
+	// Keep the merge claim alive throughout the Git phase via a bounded
+	// background lease-renewal goroutine so long merges never lose exclusivity
+	// past MergeClaimTTL. The goroutine is always stopped and joined before
+	// FinalizeHandoffMerge or ReleaseHandoffMergeClaim runs.
+	renewParent := context.Background()
+	if ctx != nil {
+		renewParent = context.WithoutCancel(ctx)
+	}
+	renewCtx, cancelRenew := context.WithCancel(renewParent)
+	renewDone := make(chan struct{})
+	var (
+		renewMu       sync.Mutex
+		renewLostErr  error
+		stopRenewOnce sync.Once
+	)
+	recordRenewLoss := func(err error) {
+		renewMu.Lock()
+		if renewLostErr == nil {
+			renewLostErr = err
+		}
+		renewMu.Unlock()
+	}
+	getRenewLoss := func() error {
+		renewMu.Lock()
+		defer renewMu.Unlock()
+		return renewLostErr
+	}
+	renewInterval := mergeClaimRenewInterval(s.mergeClaimTTL)
+	renewTimeout := s.mergeClaimTTL
+	if renewTimeout > 5*time.Second {
+		renewTimeout = 5 * time.Second
+	}
+	go func() {
+		defer close(renewDone)
+		ticker := time.NewTicker(renewInterval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-renewCtx.Done():
+				return
+			case <-ticker.C:
+				tickCtx, tickCancel := context.WithTimeout(renewCtx, renewTimeout)
+				_, err := s.store.RenewHandoffMergeClaim(tickCtx, ticketID, active.ID, claim.ClaimID, s.mergeClaimTTL)
+				tickCancel()
+				if err != nil {
+					if renewCtx.Err() != nil {
+						return
+					}
+					if errors.Is(err, store.ErrConflict) {
+						recordRenewLoss(fmt.Errorf("%w: %v", ErrHandoffLocked, err))
+						return
+					}
+				}
+			}
+		}
+	}()
+	stopRenewer := func() {
+		stopRenewOnce.Do(func() {
+			cancelRenew()
+			<-renewDone
+		})
+	}
+	defer stopRenewer()
+
 	finalized := false
 	releaseClaim := func(opErr error) error {
+		stopRenewer()
 		if finalized {
 			return opErr
 		}
@@ -1258,17 +1323,16 @@ func (s *Service) MergeIfApproved(ctx context.Context, ticketID string, opts ...
 	// First check for an existing merge commit on baseBranch whose second
 	// parent is exact active.HeadSHA; if none, check whether active.HeadSHA
 	// is already an ancestor of baseRef (fast-forward, another integration
-	// path, or head == base).
+	// path, or head == base). Any worktree/branch retirement is deferred until
+	// AFTER FinalizeHandoffMerge succeeds so failed finalization never deletes
+	// builder state.
+	needRetire := false
 	mergeCommitSHA, err := s.findExistingMergeCommit(ctx, baseBranch, active.BaseGitSHA, active.HeadSHA)
 	if err != nil {
 		return MergeResult{}, releaseClaim(err)
 	}
 	if mergeCommitSHA != "" {
-		// Crash recovery after Git merge already landed: safely retire any
-		// clean unlocked worktree/branch still pointing at exact active.HeadSHA.
-		if retireErr := s.retireMergedBranchAndWorktree(ctx, ticketID, active.HeadSHA); retireErr != nil {
-			return MergeResult{}, releaseClaim(retireErr)
-		}
+		needRetire = true
 	} else {
 		alreadyIntegrated, ancErr := s.isAncestor(ctx, s.repoRoot, active.HeadSHA, baseRef)
 		if ancErr != nil {
@@ -1289,9 +1353,7 @@ func (s *Service) MergeIfApproved(ctx context.Context, ticketID string, opts ...
 				return MergeResult{}, releaseClaim(ctx.Err())
 			}
 			mergeCommitSHA = active.HeadSHA
-			if retireErr := s.retireMergedBranchAndWorktree(ctx, ticketID, active.HeadSHA); retireErr != nil {
-				return MergeResult{}, releaseClaim(retireErr)
-			}
+			needRetire = true
 		}
 	}
 
@@ -1334,6 +1396,18 @@ func (s *Service) MergeIfApproved(ctx context.Context, ticketID string, opts ...
 			return MergeResult{}, releaseClaim(fmt.Errorf("handoff: resolve pre-merge HEAD on %q: %w (%s)", baseBranch, err, strings.TrimSpace(preMergeErr)))
 		}
 		preMergeHead := strings.TrimSpace(preMergeOut)
+
+		// Abort BEFORE the irreversible Git merge if background renewal detected
+		// claim loss or if a synchronous pre-merge claim renewal fails.
+		if lostErr := getRenewLoss(); lostErr != nil {
+			return MergeResult{}, releaseClaim(lostErr)
+		}
+		if _, err := s.store.RenewHandoffMergeClaim(ctx, ticketID, active.ID, claim.ClaimID, s.mergeClaimTTL); err != nil {
+			if errors.Is(err, store.ErrConflict) {
+				return MergeResult{}, releaseClaim(fmt.Errorf("%w: %v", ErrHandoffLocked, err))
+			}
+			return MergeResult{}, releaseClaim(err)
+		}
 
 		extraEnv := []string{
 			"KAIRON_WORKTREES_DIR=" + s.worktreesDirForScript(),
@@ -1382,6 +1456,9 @@ func (s *Service) MergeIfApproved(ctx context.Context, ticketID string, opts ...
 		}
 	}
 
+	// Stop and join the lease-renewal goroutine before Phase 2 finalization.
+	stopRenewer()
+
 	// Phase 2 (short BEGIN IMMEDIATE SQLite tx, zero subprocesses):
 	// Atomically delete the merge claim, mark handoff merged, and append
 	// handoff.status_changed + merge.completed events.
@@ -1405,6 +1482,14 @@ func (s *Service) MergeIfApproved(ctx context.Context, ticketID string, opts ...
 	}
 	finalized = true
 
+	if needRetire {
+		retireCtx, cancelRetire := cleanupContext(ctx)
+		defer cancelRetire()
+		if retireErr := s.retireMergedBranchAndWorktree(retireCtx, ticketID, active.HeadSHA); retireErr != nil {
+			return MergeResult{}, retireErr
+		}
+	}
+
 	return MergeResult{
 		TicketID:       ticketID,
 		HandoffID:      active.ID,
@@ -1417,6 +1502,20 @@ func (s *Service) MergeIfApproved(ctx context.Context, ticketID string, opts ...
 		OverrideReason: overrideReason,
 		Event:          ev,
 	}, nil
+}
+
+func mergeClaimRenewInterval(ttl time.Duration) time.Duration {
+	interval := ttl / 3
+	if interval < 5*time.Millisecond {
+		interval = 5 * time.Millisecond
+	}
+	if interval >= ttl {
+		if half := ttl / 2; half > 0 {
+			return half
+		}
+		return time.Millisecond
+	}
+	return interval
 }
 
 // retireMergedBranchAndWorktree safely removes a clean, unlocked builder
