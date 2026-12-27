@@ -68,13 +68,24 @@ if [ $# -eq 0 ]; then
 fi
 
 SPEC_NAME=$1
-WORKTREE_PATH=".worktrees/${SPEC_NAME}"
+WORKTREES_DIR="${KAIRON_WORKTREES_DIR:-.worktrees}"
+WORKTREES_DIR="${WORKTREES_DIR%/}"
+WORKTREE_PATH="${WORKTREES_DIR}/${SPEC_NAME}"
 BRANCH_NAME="spec/${SPEC_NAME}"
 
+case "$WORKTREE_PATH" in
+    /*|[A-Za-z]:/*|[A-Za-z]:\\*)
+        FULL_WORKTREE_PATH="$WORKTREE_PATH"
+        ;;
+    *)
+        FULL_WORKTREE_PATH="$(pwd)/${WORKTREE_PATH}"
+        ;;
+esac
+
 # Idempotency: if worktree already exists, print path and exit 0
-if [ -d "$WORKTREE_PATH" ] && git worktree list --porcelain | grep -qxF "worktree $(pwd)/${WORKTREE_PATH}"; then
+if [ -d "$WORKTREE_PATH" ] && git worktree list --porcelain | grep -qxF "worktree ${FULL_WORKTREE_PATH}"; then
     echo -e "${YELLOW}Worktree already exists at ${WORKTREE_PATH}${NC}" >&2
-    echo "$(pwd)/${WORKTREE_PATH}"
+    echo "$FULL_WORKTREE_PATH"
     exit 0
 fi
 
@@ -122,12 +133,13 @@ START_SHA=$(git rev-parse --short "${START_POINT}^{commit}" 2>/dev/null)
 echo -e "${BLUE}Branching from ${START_POINT} (${START_SHA})${NC}" >&2
 
 # Create the worktree on a new branch (--no-track: no upstream on spec branches)
+mkdir -p "$WORKTREES_DIR"
 OUTPUT=$(git worktree add --no-track "$WORKTREE_PATH" -b "$BRANCH_NAME" "$START_POINT" 2>&1)
 EXIT_CODE=$?
 echo "$OUTPUT" | grep -v "^$" >&2
 if [ $EXIT_CODE -eq 0 ]; then
     echo -e "${GREEN}✓ Worktree created at ${WORKTREE_PATH} on branch ${BRANCH_NAME}${NC}" >&2
-    echo "$(pwd)/${WORKTREE_PATH}"
+    echo "$FULL_WORKTREE_PATH"
 else
     echo -e "${RED}Error: Failed to create worktree for spec ${SPEC_NAME}${NC}" >&2
     exit 1

@@ -72,8 +72,18 @@ func (m Manifest) MarshalYAML() ([]byte, error) {
 	return raw, nil
 }
 
-// ReadManifest loads and validates a handoff.yaml file from disk.
+// ReadManifest loads and validates a regular, non-symlink handoff.yaml file from disk.
 func ReadManifest(path string) (Manifest, error) {
+	fi, err := os.Lstat(path)
+	if err != nil {
+		return Manifest{}, fmt.Errorf("handoff: stat manifest %q: %w", path, err)
+	}
+	if fi.Mode()&os.ModeSymlink != 0 {
+		return Manifest{}, fmt.Errorf("%w: manifest %q is a symlink", ErrInvalidInput, path)
+	}
+	if !fi.Mode().IsRegular() {
+		return Manifest{}, fmt.Errorf("%w: manifest %q is not a regular file", ErrInvalidInput, path)
+	}
 	raw, err := os.ReadFile(path)
 	if err != nil {
 		return Manifest{}, fmt.Errorf("handoff: read manifest %q: %w", path, err)
@@ -86,6 +96,49 @@ func ReadManifest(path string) (Manifest, error) {
 		return Manifest{}, err
 	}
 	return m, nil
+}
+
+// verifyNoSymlinkFileChain verifies that targetFile sits strictly inside
+// rootDir and that rootDir, every intermediate directory, and targetFile itself
+// exist without symlinks.
+func verifyNoSymlinkFileChain(rootDir, targetFile string) error {
+	cleanRoot := filepath.Clean(rootDir)
+	cleanTarget := filepath.Clean(targetFile)
+
+	rel, err := filepath.Rel(cleanRoot, cleanTarget)
+	if err != nil || rel == "." || rel == ".." ||
+		strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
+		return fmt.Errorf("%w: manifest path %q escapes handoff root %q", ErrInvalidInput, targetFile, rootDir)
+	}
+
+	rootInfo, err := os.Lstat(cleanRoot)
+	if err != nil {
+		return fmt.Errorf("handoff: stat handoff root %q: %w", cleanRoot, err)
+	}
+	if rootInfo.Mode()&os.ModeSymlink != 0 || !rootInfo.IsDir() {
+		return fmt.Errorf("%w: handoff root %q is not a real directory", ErrInvalidInput, cleanRoot)
+	}
+
+	parts := strings.Split(rel, string(filepath.Separator))
+	cur := cleanRoot
+	for i, part := range parts {
+		cur = filepath.Join(cur, part)
+		fi, err := os.Lstat(cur)
+		if err != nil {
+			return fmt.Errorf("handoff: stat manifest path %q: %w", cur, err)
+		}
+		if fi.Mode()&os.ModeSymlink != 0 {
+			return fmt.Errorf("%w: symlink not allowed in manifest path %q", ErrInvalidInput, cur)
+		}
+		if i < len(parts)-1 {
+			if !fi.IsDir() {
+				return fmt.Errorf("%w: %q is not a real directory", ErrInvalidInput, cur)
+			}
+		} else if !fi.Mode().IsRegular() {
+			return fmt.Errorf("%w: manifest %q is not a regular file", ErrInvalidInput, cur)
+		}
+	}
+	return nil
 }
 
 // writeManifestAtomic writes raw YAML bytes to dest via a temp file in the same

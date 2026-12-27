@@ -1141,3 +1141,87 @@ func TestEventsSinceSameTimestampAndLimitValidation(t *testing.T) {
 		t.Fatalf("page2 got seqs %v, want [%d]", eventSeqs(page2), ev3.Seq)
 	}
 }
+
+func TestSubmitAndCompleteHandoffAtomicTransactions(t *testing.T) {
+	ctx := context.Background()
+	st, _ := openTestStore(t)
+
+	if _, err := st.UpsertSeat(ctx, Seat{ID: "backend-lead", Role: "lead", Department: "Governance & State", Kind: "permanent", Status: "active"}, "system"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.CreateTicket(ctx, Ticket{ID: "CO-009", Title: "Handoff", Department: "Governance & State", Status: "In Progress", OwnerSeatID: "backend-lead", BaseBranch: "main"}, "boss"); err != nil {
+		t.Fatal(err)
+	}
+
+	ev1, sup1, err := st.SubmitHandoff(ctx, Handoff{
+		ID:         "h-1",
+		TicketID:   "CO-009",
+		SeatID:     "backend-lead",
+		BaseGitSHA: "aaaa1111",
+		HeadSHA:    "bbbb2222",
+	}, "backend-lead")
+	if err != nil || ev1.EventType != "handoff.submitted" || len(sup1) != 0 {
+		t.Fatalf("SubmitHandoff(h-1) = (%+v, %v, %v)", ev1, sup1, err)
+	}
+
+	// Second active submit while h-1 is submitted must fail with ErrConflict.
+	if _, _, err := st.SubmitHandoff(ctx, Handoff{
+		ID:         "h-2",
+		TicketID:   "CO-009",
+		SeatID:     "backend-lead",
+		BaseGitSHA: "aaaa1111",
+		HeadSHA:    "cccc3333",
+	}, "backend-lead"); !errors.Is(err, ErrConflict) {
+		t.Fatalf("SubmitHandoff(locked) err = %v, want ErrConflict", err)
+	}
+
+	// Mark h-1 qa_failed, then SubmitHandoff(h-2) atomically supersedes h-1 and creates h-2.
+	if _, err := st.UpdateHandoffStatus(ctx, "h-1", "qa_failed", "qa"); err != nil {
+		t.Fatal(err)
+	}
+	_, sup2, err := st.SubmitHandoff(ctx, Handoff{
+		ID:         "h-2",
+		TicketID:   "CO-009",
+		SeatID:     "backend-lead",
+		BaseGitSHA: "aaaa1111",
+		HeadSHA:    "cccc3333",
+	}, "backend-lead")
+	if err != nil || len(sup2) != 1 || sup2[0] != "h-1" {
+		t.Fatalf("SubmitHandoff(h-2) sup=%v err=%v", sup2, err)
+	}
+
+	// RevertHandoffSubmission atomically reverts h-2 and restores h-1 to qa_failed.
+	if err := st.RevertHandoffSubmission(ctx, "h-2", sup2, "backend-lead"); err != nil {
+		t.Fatalf("RevertHandoffSubmission: %v", err)
+	}
+	h1, _ := st.GetHandoff(ctx, "h-1")
+	h2, _ := st.GetHandoff(ctx, "h-2")
+	if h1.Status != "qa_failed" || h2.Status != "superseded" {
+		t.Fatalf("after revert: h1=%q h2=%q, want qa_failed and superseded", h1.Status, h2.Status)
+	}
+
+	// Re-submit h-3 and complete merge atomically with status + merge.completed event.
+	if _, _, err := st.SubmitHandoff(ctx, Handoff{
+		ID:         "h-3",
+		TicketID:   "CO-009",
+		SeatID:     "backend-lead",
+		BaseGitSHA: "aaaa1111",
+		HeadSHA:    "dddd4444",
+	}, "backend-lead"); err != nil {
+		t.Fatal(err)
+	}
+	mergeEv, err := st.CompleteHandoffMerge(ctx, "h-3", "CO-009", "merge-service", map[string]string{
+		"handoff_id":       "h-3",
+		"merge_commit_sha": "eeee5555",
+	})
+	if err != nil || mergeEv.EventType != "merge.completed" {
+		t.Fatalf("CompleteHandoffMerge = (%+v, %v)", mergeEv, err)
+	}
+	h3, _ := st.GetHandoff(ctx, "h-3")
+	if h3.Status != "merged" {
+		t.Fatalf("h-3 status = %q, want merged", h3.Status)
+	}
+	if _, err := st.CompleteHandoffMerge(ctx, "h-3", "CO-009", "merge-service", nil); !errors.Is(err, ErrConflict) {
+		t.Fatalf("second CompleteHandoffMerge err = %v, want ErrConflict", err)
+	}
+}

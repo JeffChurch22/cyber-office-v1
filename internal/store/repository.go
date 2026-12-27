@@ -613,6 +613,214 @@ func (s *Store) CreateHandoff(ctx context.Context, handoff Handoff, actor string
 	return ev, err
 }
 
+// SubmitHandoff atomically checks that no active handoff locks the ticket,
+// supersedes any prior qa_failed handoffs, inserts the new handoff row, and
+// appends all corresponding events in a single immediate SQLite transaction.
+func (s *Store) SubmitHandoff(ctx context.Context, handoff Handoff, actor string) (Event, []string, error) {
+	if strings.TrimSpace(handoff.ID) == "" || strings.TrimSpace(handoff.TicketID) == "" ||
+		strings.TrimSpace(handoff.SeatID) == "" || strings.TrimSpace(handoff.BaseGitSHA) == "" ||
+		strings.TrimSpace(handoff.HeadSHA) == "" {
+		return Event{}, nil, fmt.Errorf("%w: handoff id, ticket_id, seat_id, base_git_sha, and head_sha are required", ErrInvalidInput)
+	}
+	if strings.TrimSpace(actor) == "" {
+		return Event{}, nil, fmt.Errorf("%w: actor is required", ErrInvalidInput)
+	}
+	if handoff.Status == "" {
+		handoff.Status = "submitted"
+	}
+
+	now := s.now().UTC()
+	handoff.CreatedAt = now
+	handoff.UpdatedAt = now
+	nowStr := formatTime(now)
+
+	var (
+		ev            Event
+		supersededIDs []string
+	)
+	err := s.withTx(ctx, func(tx *sql.Tx) error {
+		rows, err := tx.QueryContext(ctx, `
+			SELECT id, status FROM handoffs
+			WHERE ticket_id = ?
+			ORDER BY created_at ASC, id ASC
+		`, handoff.TicketID)
+		if err != nil {
+			return fmt.Errorf("store: list handoffs for %q: %w", handoff.TicketID, err)
+		}
+		var failedIDs []string
+		for rows.Next() {
+			var id, status string
+			if err := rows.Scan(&id, &status); err != nil {
+				_ = rows.Close()
+				return fmt.Errorf("store: scan handoff lock check: %w", err)
+			}
+			switch status {
+			case "superseded":
+				continue
+			case "qa_failed":
+				failedIDs = append(failedIDs, id)
+			default:
+				_ = rows.Close()
+				return fmt.Errorf("%w: ticket %q already has handoff %q in status %q", ErrConflict, handoff.TicketID, id, status)
+			}
+		}
+		if err := rows.Err(); err != nil {
+			_ = rows.Close()
+			return err
+		}
+		if err := rows.Close(); err != nil {
+			return err
+		}
+
+		for _, prevID := range failedIDs {
+			if _, err := tx.ExecContext(
+				ctx,
+				`UPDATE handoffs SET status = 'superseded', updated_at = ? WHERE id = ?`,
+				nowStr, prevID,
+			); err != nil {
+				return fmt.Errorf("store: supersede handoff %q: %w", prevID, err)
+			}
+			if _, err := s.appendEventTx(ctx, tx, "handoff.status_changed", "handoff", prevID, actor, map[string]string{
+				"handoff_id":  prevID,
+				"from_status": "qa_failed",
+				"to_status":   "superseded",
+			}); err != nil {
+				return err
+			}
+		}
+		supersededIDs = failedIDs
+
+		_, err = tx.ExecContext(ctx, `
+			INSERT INTO handoffs (
+				id, ticket_id, seat_id, base_git_sha, head_sha, spec_version,
+				qa_check_cmd, staged_artifact_or_url, diff_stat, handoff_path,
+				status, created_at, updated_at
+			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		`,
+			handoff.ID, handoff.TicketID, handoff.SeatID, handoff.BaseGitSHA, handoff.HeadSHA,
+			handoff.SpecVersion, handoff.QACheckCmd, handoff.StagedArtifactOrURL,
+			handoff.DiffStat, handoff.HandoffPath, handoff.Status, nowStr, nowStr,
+		)
+		if err != nil {
+			return fmt.Errorf("store: create handoff %q: %w", handoff.ID, err)
+		}
+		ev, err = s.appendEventTx(ctx, tx, "handoff.submitted", "handoff", handoff.ID, actor, handoff)
+		return err
+	})
+	if err != nil {
+		return Event{}, nil, err
+	}
+	return ev, supersededIDs, nil
+}
+
+// RevertHandoffSubmission atomically marks a failed submission as superseded
+// and restores previously superseded qa_failed handoffs in one transaction.
+func (s *Store) RevertHandoffSubmission(ctx context.Context, newHandoffID string, restoreQAFailedIDs []string, actor string) error {
+	if strings.TrimSpace(newHandoffID) == "" || strings.TrimSpace(actor) == "" {
+		return fmt.Errorf("%w: handoff_id and actor are required", ErrInvalidInput)
+	}
+	nowStr := formatTime(s.now().UTC())
+	return s.withTx(ctx, func(tx *sql.Tx) error {
+		var prevStatus string
+		err := tx.QueryRowContext(ctx, `SELECT status FROM handoffs WHERE id = ?`, newHandoffID).Scan(&prevStatus)
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return fmt.Errorf("store: read handoff %q for revert: %w", newHandoffID, err)
+		}
+		if err == nil && prevStatus != "superseded" {
+			if _, err := tx.ExecContext(
+				ctx,
+				`UPDATE handoffs SET status = 'superseded', updated_at = ? WHERE id = ?`,
+				nowStr, newHandoffID,
+			); err != nil {
+				return fmt.Errorf("store: revert handoff %q: %w", newHandoffID, err)
+			}
+			if _, err := s.appendEventTx(ctx, tx, "handoff.status_changed", "handoff", newHandoffID, actor, map[string]string{
+				"handoff_id":  newHandoffID,
+				"from_status": prevStatus,
+				"to_status":   "superseded",
+			}); err != nil {
+				return err
+			}
+		}
+		for _, id := range restoreQAFailedIDs {
+			var st string
+			if err := tx.QueryRowContext(ctx, `SELECT status FROM handoffs WHERE id = ?`, id).Scan(&st); err != nil {
+				return fmt.Errorf("store: read superseded handoff %q: %w", id, err)
+			}
+			if st == "qa_failed" {
+				continue
+			}
+			if _, err := tx.ExecContext(
+				ctx,
+				`UPDATE handoffs SET status = 'qa_failed', updated_at = ? WHERE id = ?`,
+				nowStr, id,
+			); err != nil {
+				return fmt.Errorf("store: restore handoff %q to qa_failed: %w", id, err)
+			}
+			if _, err := s.appendEventTx(ctx, tx, "handoff.status_changed", "handoff", id, actor, map[string]string{
+				"handoff_id":  id,
+				"from_status": st,
+				"to_status":   "qa_failed",
+			}); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+}
+
+// CompleteHandoffMerge atomically marks a handoff row as merged and appends
+// both handoff.status_changed and merge.completed events in one transaction.
+func (s *Store) CompleteHandoffMerge(ctx context.Context, handoffID, ticketID, actor string, mergePayload any) (Event, error) {
+	if strings.TrimSpace(handoffID) == "" || strings.TrimSpace(ticketID) == "" {
+		return Event{}, fmt.Errorf("%w: handoff_id and ticket_id are required", ErrInvalidInput)
+	}
+	if strings.TrimSpace(actor) == "" {
+		return Event{}, fmt.Errorf("%w: actor is required", ErrInvalidInput)
+	}
+
+	nowStr := formatTime(s.now().UTC())
+	var mergeEv Event
+	err := s.withTx(ctx, func(tx *sql.Tx) error {
+		var rowTicketID, prevStatus string
+		err := tx.QueryRowContext(
+			ctx,
+			`SELECT ticket_id, status FROM handoffs WHERE id = ?`,
+			handoffID,
+		).Scan(&rowTicketID, &prevStatus)
+		if errors.Is(err, sql.ErrNoRows) {
+			return ErrNotFound
+		}
+		if err != nil {
+			return fmt.Errorf("store: read handoff %q: %w", handoffID, err)
+		}
+		if rowTicketID != ticketID {
+			return fmt.Errorf("%w: handoff %q belongs to ticket %q, not %q", ErrInvalidInput, handoffID, rowTicketID, ticketID)
+		}
+		if prevStatus == "merged" {
+			return fmt.Errorf("%w: handoff %q is already merged", ErrConflict, handoffID)
+		}
+
+		if _, err := tx.ExecContext(
+			ctx,
+			`UPDATE handoffs SET status = 'merged', updated_at = ? WHERE id = ?`,
+			nowStr, handoffID,
+		); err != nil {
+			return fmt.Errorf("store: mark handoff %q merged: %w", handoffID, err)
+		}
+		if _, err := s.appendEventTx(ctx, tx, "handoff.status_changed", "handoff", handoffID, actor, map[string]string{
+			"handoff_id":  handoffID,
+			"from_status": prevStatus,
+			"to_status":   "merged",
+		}); err != nil {
+			return err
+		}
+		mergeEv, err = s.appendEventTx(ctx, tx, "merge.completed", "ticket", ticketID, actor, mergePayload)
+		return err
+	})
+	return mergeEv, err
+}
+
 // UpdateHandoffStatus updates a handoff's status and logs a handoff.status_changed event in the same transaction.
 func (s *Store) UpdateHandoffStatus(ctx context.Context, handoffID, status, actor string) (Event, error) {
 	if strings.TrimSpace(handoffID) == "" || strings.TrimSpace(status) == "" {

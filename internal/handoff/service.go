@@ -1,7 +1,9 @@
 package handoff
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -11,6 +13,13 @@ import (
 	"time"
 
 	"github.com/jbrinkman/kairon/internal/store"
+)
+
+const (
+	qaWorktreesSubdir = ".qa"
+	qaLeaseFileName   = "co-qa-worktree.json"
+	qaLeaseKind       = "qa_worktree"
+	defaultQALeaseTTL = 30 * time.Minute
 )
 
 // Config configures a handoff Service against a Git repository and SQLite store.
@@ -24,6 +33,8 @@ type Config struct {
 	Env               []string
 	IDGenerator       func() string
 	Now               func() time.Time
+	QALeaseTTL        time.Duration
+	IsProcessAlive    func(pid int) bool
 }
 
 // WorktreeInfo describes a ticket worktree created via worktree-create.sh.
@@ -66,6 +77,29 @@ type QAWorktree struct {
 	HeadSHA   string
 	Path      string
 	Name      string
+	LeaseID   string
+	ExpiresAt time.Time
+}
+
+type qaLeaseMetadata struct {
+	Kind      string    `json:"kind"`
+	HandoffID string    `json:"handoff_id"`
+	TicketID  string    `json:"ticket_id"`
+	HeadSHA   string    `json:"head_sha"`
+	OwnerPID  int       `json:"owner_pid"`
+	LeaseID   string    `json:"lease_id"`
+	CreatedAt time.Time `json:"created_at"`
+	ExpiresAt time.Time `json:"expires_at"`
+}
+
+type registeredWorktree struct {
+	Path     string
+	HeadSHA  string
+	Branch   string
+	Detached bool
+	Bare     bool
+	Locked   bool
+	Prunable bool
 }
 
 // CEOOverrideRequest records an explicit CEO approval for one exact head_sha.
@@ -130,10 +164,13 @@ type Service struct {
 	scriptsDir        string
 	handoffDir        string
 	worktreesDir      string
+	qaWorktreesDir    string
 	defaultBaseBranch string
 	env               []string
 	idGen             func() string
 	now               func() time.Time
+	qaLeaseTTL        time.Duration
+	isProcessAlive    func(pid int) bool
 }
 
 // NewService constructs a validated handoff Service.
@@ -210,6 +247,14 @@ func NewService(cfg Config) (*Service, error) {
 	if nowFn == nil {
 		nowFn = func() time.Time { return time.Now().UTC() }
 	}
+	leaseTTL := cfg.QALeaseTTL
+	if leaseTTL <= 0 {
+		leaseTTL = defaultQALeaseTTL
+	}
+	aliveFn := cfg.IsProcessAlive
+	if aliveFn == nil {
+		aliveFn = defaultProcessAlive
+	}
 
 	var envCopy []string
 	if len(cfg.Env) > 0 {
@@ -222,10 +267,13 @@ func NewService(cfg Config) (*Service, error) {
 		scriptsDir:        scriptsDir,
 		handoffDir:        handoffDir,
 		worktreesDir:      worktreesDir,
+		qaWorktreesDir:    filepath.Join(worktreesDir, qaWorktreesSubdir),
 		defaultBaseBranch: defaultBase,
 		env:               envCopy,
 		idGen:             idGen,
 		now:               nowFn,
+		qaLeaseTTL:        leaseTTL,
+		isProcessAlive:    aliveFn,
 	}, nil
 }
 
@@ -255,7 +303,10 @@ func (s *Service) CreateWorktree(ctx context.Context, ticketID, baseBranch, acto
 		return WorktreeInfo{}, err
 	}
 
-	extraEnv := []string{"KAIRON_BASE_BRANCH=" + branch}
+	extraEnv := []string{
+		"KAIRON_BASE_BRANCH=" + branch,
+		"KAIRON_WORKTREES_DIR=" + s.worktreesDirForScript(),
+	}
 	stdout, stderr, err := s.runScript(ctx, "worktree-create.sh", extraEnv, ticketID)
 	if err != nil {
 		return WorktreeInfo{}, fmt.Errorf("handoff: worktree-create.sh %q failed: %w (%s)", ticketID, err, strings.TrimSpace(stderr))
@@ -264,6 +315,8 @@ func (s *Service) CreateWorktree(ctx context.Context, ticketID, baseBranch, acto
 	wtPath := strings.TrimSpace(stdout)
 	if wtPath == "" {
 		wtPath = filepath.Join(s.worktreesDir, ticketID)
+	} else {
+		wtPath = filepath.Clean(filepath.FromSlash(wtPath))
 	}
 	headOut, headErr, err := s.runGit(ctx, wtPath, nil, "rev-parse", "--verify", "--quiet", "HEAD^{commit}")
 	if err != nil {
@@ -296,8 +349,9 @@ func (s *Service) CreateWorktree(ctx context.Context, ticketID, baseBranch, acto
 	return info, nil
 }
 
-// Submit validates a clean worktree, confirms it builds on base_git_sha, writes
-// locked handoff.yaml, and records a handoffs row in SQLite.
+// Submit validates a clean worktree on the ticket's spec branch inside RepoRoot,
+// confirms it builds on base_git_sha, reserves the active handoff atomically in
+// SQLite, and writes locked handoff.yaml.
 func (s *Service) Submit(ctx context.Context, req SubmitRequest) (SubmitResult, error) {
 	if ctx != nil {
 		if err := ctx.Err(); err != nil {
@@ -320,10 +374,37 @@ func (s *Service) Submit(ctx context.Context, req SubmitRequest) (SubmitResult, 
 		return SubmitResult{}, fmt.Errorf("%w: %q", ErrWorktreeNotFound, wtPath)
 	}
 
+	// Verify wtPath belongs to RepoRoot (same git common dir) before touching .office/handoff/.
+	repoCommon, err := s.gitCommonDir(ctx, s.repoRoot)
+	if err != nil {
+		return SubmitResult{}, fmt.Errorf("handoff: resolve repo root git dir: %w", err)
+	}
+	wtCommon, err := s.gitCommonDir(ctx, wtPath)
+	if err != nil {
+		return SubmitResult{}, fmt.Errorf("%w: worktree %q is not a git worktree: %v", ErrInvalidInput, wtPath, err)
+	}
+	if wtCommon != repoCommon {
+		return SubmitResult{}, fmt.Errorf("%w: worktree %q does not belong to repository %q", ErrInvalidInput, wtPath, s.repoRoot)
+	}
+
+	// Verify wtPath is attached to refs/heads/spec/<ticketID> (never detached or another ticket's branch).
+	wantRef := "refs/heads/" + ticketBranchName(req.TicketID)
+	symOut, _, symErr := s.runGit(ctx, wtPath, nil, "symbolic-ref", "--quiet", "HEAD")
+	if symErr != nil {
+		if ctx != nil && ctx.Err() != nil {
+			return SubmitResult{}, ctx.Err()
+		}
+		return SubmitResult{}, fmt.Errorf("%w: worktree %q has detached HEAD; must be checked out on %q", ErrInvalidInput, wtPath, wantRef)
+	}
+	gotRef := strings.TrimSpace(symOut)
+	if gotRef != wantRef {
+		return SubmitResult{}, fmt.Errorf("%w: worktree %q is on %q, expected %q", ErrInvalidInput, wtPath, gotRef, wantRef)
+	}
+
 	// Verify clean working tree before touching .office/handoff/.
 	statusOut, statusErr, err := s.runGit(ctx, wtPath, nil, "status", "--porcelain")
 	if err != nil {
-		return SubmitResult{}, fmt.Errorf("handoff: git status in %q: %v (%s)", wtPath, err, strings.TrimSpace(statusErr))
+		return SubmitResult{}, fmt.Errorf("handoff: git status in %q: %w (%s)", wtPath, err, strings.TrimSpace(statusErr))
 	}
 	if strings.TrimSpace(statusOut) != "" {
 		return SubmitResult{}, fmt.Errorf("%w: %s", ErrDirtyWorktree, strings.TrimSpace(statusOut))
@@ -335,7 +416,7 @@ func (s *Service) Submit(ctx context.Context, req SubmitRequest) (SubmitResult, 
 	}
 	headOut, headErr, err := s.runGit(ctx, wtPath, nil, "rev-parse", "--verify", "--quiet", "HEAD^{commit}")
 	if err != nil {
-		return SubmitResult{}, fmt.Errorf("handoff: resolve HEAD in %q: %v (%s)", wtPath, err, strings.TrimSpace(headErr))
+		return SubmitResult{}, fmt.Errorf("handoff: resolve HEAD in %q: %w (%s)", wtPath, err, strings.TrimSpace(headErr))
 	}
 	headSHA := strings.TrimSpace(headOut)
 	if strings.TrimSpace(req.HeadSHA) != "" {
@@ -346,6 +427,15 @@ func (s *Service) Submit(ctx context.Context, req SubmitRequest) (SubmitResult, 
 		if wantHead != headSHA {
 			return SubmitResult{}, fmt.Errorf("%w: requested %s, worktree HEAD is %s", ErrHeadMismatch, wantHead, headSHA)
 		}
+	}
+
+	// Confirm refs/heads/spec/<ticketID> in RepoRoot resolves to the exact headSHA.
+	repoBranchOut, repoBranchErr, err := s.runGit(ctx, s.repoRoot, nil, "rev-parse", "--verify", "--quiet", wantRef+"^{commit}")
+	if err != nil {
+		return SubmitResult{}, fmt.Errorf("%w: resolve %s in repo root: %v (%s)", ErrInvalidInput, wantRef, err, strings.TrimSpace(repoBranchErr))
+	}
+	if strings.TrimSpace(repoBranchOut) != headSHA {
+		return SubmitResult{}, fmt.Errorf("%w: %s in repo root is %s, worktree HEAD is %s", ErrHeadMismatch, wantRef, strings.TrimSpace(repoBranchOut), headSHA)
 	}
 
 	ok, err := s.isAncestor(ctx, wtPath, baseSHA, headSHA)
@@ -396,7 +486,7 @@ func (s *Service) Submit(ctx context.Context, req SubmitRequest) (SubmitResult, 
 		return SubmitResult{}, err
 	}
 
-	// Verify foreign-key targets exist and handoffID is unused before touching .office/handoff/.
+	// Verify foreign-key targets exist and handoffID is unused before touching SQLite or disk.
 	if _, err := s.store.GetTicket(ctx, req.TicketID); err != nil {
 		return SubmitResult{}, fmt.Errorf("handoff: lookup ticket %q: %w", req.TicketID, err)
 	}
@@ -409,23 +499,7 @@ func (s *Service) Submit(ctx context.Context, req SubmitRequest) (SubmitResult, 
 		return SubmitResult{}, fmt.Errorf("handoff: check existing handoff %q: %w", handoffID, err)
 	}
 
-	// Check existing handoffs for lock enforcement and qa_failed resubmission.
-	existing, err := s.store.ListHandoffsByTicket(ctx, req.TicketID)
-	if err != nil {
-		return SubmitResult{}, fmt.Errorf("handoff: list existing handoffs: %w", err)
-	}
-	var failedToSupersede []store.Handoff
-	for _, h := range existing {
-		switch h.Status {
-		case "superseded":
-			continue
-		case "qa_failed":
-			failedToSupersede = append(failedToSupersede, h)
-		default:
-			return SubmitResult{}, fmt.Errorf("%w: ticket %q already has handoff %q in status %q", ErrHandoffLocked, req.TicketID, h.ID, h.Status)
-		}
-	}
-
+	// Inspect tray paths for symlinks without creating or mutating anything yet.
 	if rootInfo, statErr := os.Lstat(s.handoffDir); statErr == nil {
 		if rootInfo.Mode()&os.ModeSymlink != 0 || !rootInfo.IsDir() {
 			return SubmitResult{}, fmt.Errorf("%w: handoff root %q is not a real directory", ErrInvalidInput, s.handoffDir)
@@ -446,61 +520,23 @@ func (s *Service) Submit(ctx context.Context, req SubmitRequest) (SubmitResult, 
 	}
 
 	var prevBytes []byte
-	var prevArchivePath string
 	if fi, statErr := os.Lstat(manifestPath); statErr == nil {
 		if fi.Mode()&os.ModeSymlink != 0 {
 			return SubmitResult{}, fmt.Errorf("%w: existing manifest %q is a symlink", ErrInvalidInput, manifestPath)
 		}
-		if len(failedToSupersede) == 0 {
-			return SubmitResult{}, fmt.Errorf("%w: %q already exists on disk", ErrHandoffLocked, manifestPath)
+		if !fi.Mode().IsRegular() {
+			return SubmitResult{}, fmt.Errorf("%w: existing manifest %q is not a regular file", ErrInvalidInput, manifestPath)
 		}
 		prevBytes, err = os.ReadFile(manifestPath)
 		if err != nil {
 			return SubmitResult{}, fmt.Errorf("handoff: read prior manifest %q: %w", manifestPath, err)
 		}
-		lastFailed := failedToSupersede[len(failedToSupersede)-1]
-		prevArchivePath = filepath.Join(ticketTrayDir, "handoff-"+lastFailed.ID+".yaml")
 	} else if !errors.Is(statErr, os.ErrNotExist) {
 		return SubmitResult{}, fmt.Errorf("handoff: inspect manifest %q: %w", manifestPath, statErr)
 	}
 
-	// Archive prior failed manifest before writing the replacement so history is preserved.
-	if prevArchivePath != "" && len(prevBytes) > 0 {
-		if _, statErr := os.Lstat(prevArchivePath); errors.Is(statErr, os.ErrNotExist) {
-			if err := writeManifestAtomic(prevArchivePath, prevBytes); err != nil {
-				return SubmitResult{}, fmt.Errorf("handoff: archive prior manifest: %w", err)
-			}
-		}
-	}
-
-	if err := writeManifestAtomic(manifestPath, manifestBytes); err != nil {
-		return SubmitResult{}, err
-	}
-
-	rollbackDisk := func() {
-		if len(prevBytes) > 0 {
-			_ = writeManifestAtomic(manifestPath, prevBytes)
-		} else {
-			_ = os.Remove(manifestPath)
-		}
-	}
-
-	var supersededIDs []string
-	rollbackAll := func() {
-		rollbackDisk()
-		for _, id := range supersededIDs {
-			_, _ = s.store.UpdateHandoffStatus(ctx, id, "qa_failed", actor)
-		}
-	}
-
-	for _, prev := range failedToSupersede {
-		if _, err := s.store.UpdateHandoffStatus(ctx, prev.ID, "superseded", actor); err != nil {
-			rollbackAll()
-			return SubmitResult{}, fmt.Errorf("handoff: supersede failed handoff %q: %w", prev.ID, err)
-		}
-		supersededIDs = append(supersededIDs, prev.ID)
-	}
-
+	// Atomically enforce the single-active-handoff lock, supersede qa_failed
+	// rows, and insert the new handoff in ONE immediate SQLite transaction.
 	storedPath := s.storedManifestPath(manifestPath)
 	row := store.Handoff{
 		ID:                  handoffID,
@@ -515,11 +551,40 @@ func (s *Service) Submit(ctx context.Context, req SubmitRequest) (SubmitResult, 
 		HandoffPath:         storedPath,
 		Status:              "submitted",
 	}
-	ev, err := s.store.CreateHandoff(ctx, row, actor)
+	ev, supersededIDs, err := s.store.SubmitHandoff(ctx, row, actor)
 	if err != nil {
-		rollbackAll()
+		if errors.Is(err, store.ErrConflict) {
+			return SubmitResult{}, fmt.Errorf("%w: %v", ErrHandoffLocked, err)
+		}
 		return SubmitResult{}, fmt.Errorf("handoff: persist handoff row: %w", err)
 	}
+
+	// Archive any prior manifest (from qa_failed resubmission or crashed previous write)
+	// before atomically publishing the replacement manifest.
+	if len(prevBytes) > 0 {
+		archiveName := "handoff-orphan-" + handoffID + ".yaml"
+		if len(supersededIDs) > 0 {
+			archiveName = "handoff-" + supersededIDs[len(supersededIDs)-1] + ".yaml"
+		}
+		prevArchivePath := filepath.Join(ticketTrayDir, archiveName)
+		if _, statErr := os.Lstat(prevArchivePath); errors.Is(statErr, os.ErrNotExist) {
+			if err := writeManifestAtomic(prevArchivePath, prevBytes); err != nil {
+				revertErr := s.revertSubmittedHandoff(ctx, handoffID, supersededIDs, actor)
+				return SubmitResult{}, errors.Join(fmt.Errorf("handoff: archive prior manifest: %w", err), revertErr)
+			}
+		}
+	}
+
+	if err := writeManifestAtomic(manifestPath, manifestBytes); err != nil {
+		if len(prevBytes) > 0 {
+			_ = writeManifestAtomic(manifestPath, prevBytes)
+		} else {
+			_ = os.Remove(manifestPath)
+		}
+		revertErr := s.revertSubmittedHandoff(ctx, handoffID, supersededIDs, actor)
+		return SubmitResult{}, errors.Join(err, revertErr)
+	}
+
 	persisted, err := s.store.GetHandoff(ctx, handoffID)
 	if err == nil {
 		row = persisted
@@ -531,6 +596,15 @@ func (s *Service) Submit(ctx context.Context, req SubmitRequest) (SubmitResult, 
 		ManifestPath: manifestPath,
 		Event:        ev,
 	}, nil
+}
+
+func (s *Service) revertSubmittedHandoff(parentCtx context.Context, newHandoffID string, supersededIDs []string, actor string) error {
+	cleanCtx, cancel := cleanupContext(parentCtx)
+	defer cancel()
+	if err := s.store.RevertHandoffSubmission(cleanCtx, newHandoffID, supersededIDs, actor); err != nil {
+		return fmt.Errorf("handoff: revert store state after disk failure: %w", err)
+	}
+	return nil
 }
 
 func (s *Service) storedManifestPath(absManifestPath string) string {
@@ -574,8 +648,40 @@ func validateSubmitRequestFields(req SubmitRequest) error {
 	return nil
 }
 
+func (s *Service) verifyHandoffManifest(h store.Handoff, expectedHeadSHA string) (Manifest, error) {
+	if strings.TrimSpace(h.HandoffPath) == "" {
+		return Manifest{}, fmt.Errorf("%w: handoff %q has no recorded manifest path", ErrInvalidInput, h.ID)
+	}
+	manifestAbs := s.resolveStoredManifestPath(h.HandoffPath)
+	return s.verifyManifestFileAtPath(manifestAbs, h, expectedHeadSHA)
+}
+
+func (s *Service) verifyManifestFileAtPath(manifestAbs string, h store.Handoff, expectedHeadSHA string) (Manifest, error) {
+	if err := verifyNoSymlinkFileChain(s.handoffDir, manifestAbs); err != nil {
+		return Manifest{}, err
+	}
+	onDisk, err := ReadManifest(manifestAbs)
+	if err != nil {
+		return Manifest{}, err
+	}
+	if onDisk.TicketID != h.TicketID {
+		return Manifest{}, fmt.Errorf("%w: manifest ticket_id %q does not match store %q", ErrHeadMismatch, onDisk.TicketID, h.TicketID)
+	}
+	if onDisk.HeadSHA != expectedHeadSHA {
+		return Manifest{}, fmt.Errorf("%w: manifest head_sha %s does not match store %s", ErrHeadMismatch, onDisk.HeadSHA, expectedHeadSHA)
+	}
+	if onDisk.BaseGitSHA != h.BaseGitSHA {
+		return Manifest{}, fmt.Errorf("%w: manifest base_git_sha %s does not match store %s", ErrHeadMismatch, onDisk.BaseGitSHA, h.BaseGitSHA)
+	}
+	if strings.TrimSpace(onDisk.HandoffID) != "" && onDisk.HandoffID != h.ID {
+		return Manifest{}, fmt.Errorf("%w: manifest handoff_id %q does not match store %q", ErrHeadMismatch, onDisk.HandoffID, h.ID)
+	}
+	return onDisk, nil
+}
+
 // PrepareQAWorktree checks out the exact head_sha of handoffID in a fresh
-// detached Git worktree.
+// detached Git worktree inside a dedicated QA namespace with ownership lease
+// metadata.
 func (s *Service) PrepareQAWorktree(ctx context.Context, handoffID string) (QAWorktree, error) {
 	if ctx != nil {
 		if err := ctx.Err(); err != nil {
@@ -598,17 +704,24 @@ func (s *Service) PrepareQAWorktree(ctx context.Context, handoffID string) (QAWo
 		return QAWorktree{}, fmt.Errorf("handoff: verify commit %q for handoff %q: %w", h.HeadSHA, handoffID, err)
 	}
 
-	if h.Status != "superseded" && strings.TrimSpace(h.HandoffPath) != "" {
-		manifestAbs := s.resolveStoredManifestPath(h.HandoffPath)
-		if onDisk, readErr := ReadManifest(manifestAbs); readErr == nil {
-			if (onDisk.HandoffID == "" || onDisk.HandoffID == h.ID) && onDisk.HeadSHA != headSHA {
-				return QAWorktree{}, fmt.Errorf("%w: manifest head_sha %s does not match store %s", ErrHeadMismatch, onDisk.HeadSHA, headSHA)
+	// Fail closed on manifest integrity for active/non-superseded handoffs.
+	if h.Status != "superseded" {
+		if _, err := s.verifyHandoffManifest(h, headSHA); err != nil {
+			return QAWorktree{}, fmt.Errorf("handoff: verify manifest for %q: %w", h.ID, err)
+		}
+	} else {
+		archivePath := filepath.Join(s.handoffDir, h.TicketID, "handoff-"+h.ID+".yaml")
+		if _, statErr := os.Lstat(archivePath); statErr == nil {
+			if _, err := s.verifyManifestFileAtPath(archivePath, h, headSHA); err != nil {
+				return QAWorktree{}, fmt.Errorf("handoff: verify archived manifest for %q: %w", h.ID, err)
 			}
+		} else if !errors.Is(statErr, os.ErrNotExist) {
+			return QAWorktree{}, fmt.Errorf("handoff: inspect archived manifest for %q: %w", h.ID, statErr)
 		}
 	}
 
-	if err := os.MkdirAll(s.worktreesDir, 0o755); err != nil {
-		return QAWorktree{}, fmt.Errorf("handoff: create worktrees dir: %w", err)
+	if err := os.MkdirAll(s.qaWorktreesDir, 0o755); err != nil {
+		return QAWorktree{}, fmt.Errorf("handoff: create QA worktrees dir: %w", err)
 	}
 
 	qaName, qaPath, err := s.allocateFreshQAWorktreePath(handoffID)
@@ -621,14 +734,45 @@ func (s *Service) PrepareQAWorktree(ctx context.Context, handoffID string) (QAWo
 		return QAWorktree{}, fmt.Errorf("handoff: create detached QA worktree at %s: %w (%s)", headSHA, err, strings.TrimSpace(stderr))
 	}
 
+	cleanupCreatedQA := func() error {
+		cleanCtx, cancel := cleanupContext(ctx)
+		defer cancel()
+		rmErr := s.forceRemoveWorktreePath(cleanCtx, qaPath)
+		_, _, _ = s.runGit(cleanCtx, s.repoRoot, nil, "worktree", "prune")
+		return rmErr
+	}
+
 	checkedOut, revErr, err := s.runGit(ctx, qaPath, nil, "rev-parse", "--verify", "--quiet", "HEAD^{commit}")
-	if err != nil || strings.TrimSpace(checkedOut) != headSHA {
-		_, _, _ = s.runGit(ctx, s.repoRoot, nil, "worktree", "remove", "--force", qaPath)
-		return QAWorktree{}, fmt.Errorf("%w: QA worktree HEAD %q != expected %q (%s)", ErrHeadMismatch, strings.TrimSpace(checkedOut), headSHA, strings.TrimSpace(revErr))
+	if err != nil {
+		cleanErr := cleanupCreatedQA()
+		return QAWorktree{}, errors.Join(fmt.Errorf("handoff: verify QA worktree HEAD: %w (%s)", err, strings.TrimSpace(revErr)), cleanErr)
+	}
+	if strings.TrimSpace(checkedOut) != headSHA {
+		cleanErr := cleanupCreatedQA()
+		return QAWorktree{}, errors.Join(fmt.Errorf("%w: QA worktree HEAD %q != expected %q", ErrHeadMismatch, strings.TrimSpace(checkedOut), headSHA), cleanErr)
 	}
 	if _, _, symErr := s.runGit(ctx, qaPath, nil, "symbolic-ref", "--quiet", "HEAD"); symErr == nil {
-		_, _, _ = s.runGit(ctx, s.repoRoot, nil, "worktree", "remove", "--force", qaPath)
-		return QAWorktree{}, fmt.Errorf("handoff: QA worktree %q is not detached", qaPath)
+		cleanErr := cleanupCreatedQA()
+		return QAWorktree{}, errors.Join(fmt.Errorf("handoff: QA worktree %q is not detached", qaPath), cleanErr)
+	} else if ctx != nil && ctx.Err() != nil {
+		cleanErr := cleanupCreatedQA()
+		return QAWorktree{}, errors.Join(ctx.Err(), cleanErr)
+	}
+
+	now := s.now().UTC()
+	lease := qaLeaseMetadata{
+		Kind:      qaLeaseKind,
+		HandoffID: h.ID,
+		TicketID:  h.TicketID,
+		HeadSHA:   headSHA,
+		OwnerPID:  os.Getpid(),
+		LeaseID:   defaultIDGenerator("qal"),
+		CreatedAt: now,
+		ExpiresAt: now.Add(s.qaLeaseTTL),
+	}
+	if err := s.writeQALeaseMetadata(ctx, qaPath, lease); err != nil {
+		cleanErr := cleanupCreatedQA()
+		return QAWorktree{}, errors.Join(fmt.Errorf("handoff: record QA worktree lease: %w", err), cleanErr)
 	}
 
 	return QAWorktree{
@@ -637,18 +781,56 @@ func (s *Service) PrepareQAWorktree(ctx context.Context, handoffID string) (QAWo
 		HeadSHA:   headSHA,
 		Path:      qaPath,
 		Name:      qaName,
+		LeaseID:   lease.LeaseID,
+		ExpiresAt: lease.ExpiresAt,
 	}, nil
+}
+
+func (s *Service) writeQALeaseMetadata(ctx context.Context, qaPath string, lease qaLeaseMetadata) error {
+	wtGitDir, err := s.gitDir(ctx, qaPath)
+	if err != nil {
+		return err
+	}
+	raw, err := json.Marshal(lease)
+	if err != nil {
+		return err
+	}
+	return writeManifestAtomic(filepath.Join(wtGitDir, qaLeaseFileName), raw)
+}
+
+func (s *Service) readQALeaseMetadata(ctx context.Context, qaPath string) (qaLeaseMetadata, error) {
+	wtGitDir, err := s.gitDir(ctx, qaPath)
+	if err != nil {
+		return qaLeaseMetadata{}, err
+	}
+	leasePath := filepath.Join(wtGitDir, qaLeaseFileName)
+	fi, err := os.Lstat(leasePath)
+	if err != nil {
+		return qaLeaseMetadata{}, err
+	}
+	if fi.Mode()&os.ModeSymlink != 0 || !fi.Mode().IsRegular() {
+		return qaLeaseMetadata{}, fmt.Errorf("%w: invalid QA lease metadata file %q", ErrInvalidInput, leasePath)
+	}
+	raw, err := os.ReadFile(leasePath)
+	if err != nil {
+		return qaLeaseMetadata{}, err
+	}
+	var meta qaLeaseMetadata
+	if err := json.Unmarshal(raw, &meta); err != nil {
+		return qaLeaseMetadata{}, err
+	}
+	return meta, nil
 }
 
 func (s *Service) allocateFreshQAWorktreePath(handoffID string) (string, string, error) {
 	baseName := "qa-" + handoffID
-	candidate := filepath.Join(s.worktreesDir, baseName)
+	candidate := filepath.Join(s.qaWorktreesDir, baseName)
 	if _, err := os.Lstat(candidate); errors.Is(err, os.ErrNotExist) {
 		return baseName, candidate, nil
 	}
 	for range 8 {
 		name := defaultIDGenerator(baseName)
-		path := filepath.Join(s.worktreesDir, name)
+		path := filepath.Join(s.qaWorktreesDir, name)
 		if _, err := os.Lstat(path); errors.Is(err, os.ErrNotExist) {
 			return name, path, nil
 		}
@@ -681,26 +863,33 @@ func (s *Service) RemoveQAWorktree(ctx context.Context, qaWorktreePath string) e
 	if err != nil {
 		return fmt.Errorf("%w: invalid qa worktree path %q: %v", ErrInvalidInput, qaWorktreePath, err)
 	}
-	rel, err := filepath.Rel(s.worktreesDir, absTarget)
-	if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) ||
-		strings.ContainsRune(rel, filepath.Separator) || !strings.HasPrefix(rel, "qa-") {
-		return fmt.Errorf("%w: %q is not a QA worktree inside %q", ErrInvalidInput, qaWorktreePath, s.worktreesDir)
+	if _, inside := childNameInDir(s.qaWorktreesDir, absTarget); !inside {
+		return fmt.Errorf("%w: %q is not a QA worktree inside %q", ErrInvalidInput, qaWorktreePath, s.qaWorktreesDir)
 	}
 
-	_, stderr, err := s.runGit(ctx, s.repoRoot, nil, "worktree", "remove", "--force", "--force", absTarget)
+	// Verify Git metadata confirms a detached QA worktree (never an attached branch worktree).
+	registered, err := s.listRegisteredWorktrees(ctx)
 	if err != nil {
-		// If git no longer tracks the path, clean up the orphan dir safely.
-		if fi, statErr := os.Lstat(absTarget); statErr == nil {
-			if fi.Mode()&os.ModeSymlink != 0 {
-				if rmErr := os.Remove(absTarget); rmErr != nil {
-					return fmt.Errorf("handoff: remove qa worktree symlink %q: %w", absTarget, rmErr)
-				}
-			} else if rmErr := os.RemoveAll(absTarget); rmErr != nil {
-				return fmt.Errorf("handoff: remove qa worktree %q: %w (%s)", absTarget, rmErr, strings.TrimSpace(stderr))
-			}
-		} else if !errors.Is(statErr, os.ErrNotExist) {
-			return fmt.Errorf("handoff: remove qa worktree %q: %w (%s)", absTarget, err, strings.TrimSpace(stderr))
+		return err
+	}
+	cleanTarget := canonicalComparePath(absTarget)
+	for _, wt := range registered {
+		if canonicalComparePath(wt.Path) != cleanTarget {
+			continue
 		}
+		if !wt.Detached || wt.Branch != "" {
+			return fmt.Errorf("%w: %q is attached to branch %q, not a detached QA worktree", ErrInvalidInput, qaWorktreePath, wt.Branch)
+		}
+		if !wt.Prunable {
+			if meta, metaErr := s.readQALeaseMetadata(ctx, wt.Path); metaErr == nil && meta.Kind != qaLeaseKind {
+				return fmt.Errorf("%w: %q does not have QA worktree ownership metadata", ErrInvalidInput, qaWorktreePath)
+			}
+		}
+		break
+	}
+
+	if err := s.forceRemoveWorktreePath(ctx, absTarget); err != nil {
+		return err
 	}
 	_, _, _ = s.runGit(ctx, s.repoRoot, nil, "worktree", "prune")
 	return nil
@@ -753,8 +942,11 @@ func (s *Service) RecordCEOOverride(ctx context.Context, req CEOOverrideRequest)
 	return ev, nil
 }
 
-// MergeIfApproved merges the ticket branch into base_branch via worktree-merge.sh
-// only when SQLite shows a QA PASS or CEO override for that exact head_sha.
+// MergeIfApproved merges the exact approved head_sha into base_branch via
+// worktree-merge.sh only when SQLite shows an un-vetoed QA PASS or CEO
+// override for that exact head_sha. If Git already integrated exact
+// active.HeadSHA before a prior crash prevented SQLite persistence, retry
+// reconciles and completes SQLite persistence atomically.
 func (s *Service) MergeIfApproved(ctx context.Context, ticketID string, opts ...MergeOption) (MergeResult, error) {
 	if ctx != nil {
 		if err := ctx.Err(); err != nil {
@@ -809,30 +1001,14 @@ func (s *Service) MergeIfApproved(ctx context.Context, ticketID string, opts ...
 		return MergeResult{}, fmt.Errorf("%w: ticket %q handoff %q is already merged", ErrHandoffLocked, ticketID, active.ID)
 	}
 
-	// Verify the ticket branch exists and its exact tip matches the active handoff head_sha.
-	branchName := ticketBranchName(ticketID)
-	branchOut, branchErr, err := s.runGit(ctx, s.repoRoot, nil, "rev-parse", "--verify", "--quiet", "refs/heads/"+branchName+"^{commit}")
-	if err != nil {
-		return MergeResult{}, fmt.Errorf("%w: branch %q not found (%s)", ErrWorktreeNotFound, branchName, strings.TrimSpace(branchErr))
-	}
-	branchHead := strings.TrimSpace(branchOut)
-	if branchHead != active.HeadSHA {
-		return MergeResult{}, fmt.Errorf("%w: %w: branch %q is at %s, handoff %q is at %s", ErrMergeNotApproved, ErrHeadMismatch, branchName, branchHead, active.ID, active.HeadSHA)
-	}
-
-	// Verify on-disk handoff.yaml integrity if recorded.
-	if strings.TrimSpace(active.HandoffPath) != "" {
-		manifestAbs := s.resolveStoredManifestPath(active.HandoffPath)
-		onDisk, readErr := ReadManifest(manifestAbs)
-		if readErr != nil {
-			return MergeResult{}, fmt.Errorf("%w: verify on-disk manifest %q: %v", ErrMergeNotApproved, manifestAbs, readErr)
-		}
-		if onDisk.TicketID != ticketID || onDisk.HeadSHA != active.HeadSHA {
-			return MergeResult{}, fmt.Errorf("%w: %w: on-disk manifest (%s @ %s) mismatches store (%s @ %s)", ErrMergeNotApproved, ErrHeadMismatch, onDisk.TicketID, onDisk.HeadSHA, ticketID, active.HeadSHA)
-		}
+	// Verify on-disk handoff.yaml integrity (fail closed, no symlinks, all fields match SQLite).
+	if _, err := s.verifyHandoffManifest(*active, active.HeadSHA); err != nil {
+		return MergeResult{}, fmt.Errorf("%w: %w", ErrMergeNotApproved, err)
 	}
 
 	// Evaluate QA verdicts and CEO overrides strictly for active.HeadSHA.
+	// Any FAIL verdict on (active.ID, active.HeadSHA) vetoes qa_pass regardless
+	// of timestamp ties or ID sort order; only an exact ceo_override can override it.
 	verdicts, err := s.store.ListQAVerdictsByTicket(ctx, ticketID)
 	if err != nil {
 		return MergeResult{}, fmt.Errorf("handoff: list qa verdicts for %q: %w", ticketID, err)
@@ -843,16 +1019,22 @@ func (s *Service) MergeIfApproved(ctx context.Context, ticketID string, opts ...
 	}
 
 	var (
-		latestExactVerdict *store.QAVerdict
-		hasStalePass       bool
-		exactOverride      *store.CEOOverride
-		hasStaleOverride   bool
+		exactPassVerdict *store.QAVerdict
+		hasExactFail     bool
+		hasStalePass     bool
+		exactOverride    *store.CEOOverride
+		hasStaleOverride bool
 	)
 	for i := range verdicts {
 		v := verdicts[i]
 		if v.HeadSHA == active.HeadSHA && v.HandoffID == active.ID {
-			cp := v
-			latestExactVerdict = &cp
+			switch v.Verdict {
+			case "FAIL":
+				hasExactFail = true
+			case "PASS":
+				cp := v
+				exactPassVerdict = &cp
+			}
 		} else if v.Verdict == "PASS" {
 			hasStalePass = true
 		}
@@ -877,54 +1059,19 @@ func (s *Service) MergeIfApproved(ctx context.Context, ticketID string, opts ...
 		overrideReason string
 	)
 	switch {
-	case active.Status != "qa_failed" && latestExactVerdict != nil && latestExactVerdict.Verdict == "PASS":
+	case active.Status != "qa_failed" && !hasExactFail && exactPassVerdict != nil:
 		approvalSource = "qa_pass"
-		verdictID = latestExactVerdict.ID
+		verdictID = exactPassVerdict.ID
 	case exactOverride != nil:
 		approvalSource = "ceo_override"
 		overrideID = exactOverride.ID
 		overrideReason = exactOverride.Reason
-	case active.Status == "qa_failed" || (latestExactVerdict != nil && latestExactVerdict.Verdict == "FAIL"):
+	case active.Status == "qa_failed" || hasExactFail:
 		return MergeResult{}, fmt.Errorf("%w: %w: ticket %q at %s", ErrMergeNotApproved, ErrQAVetoed, ticketID, active.HeadSHA)
 	case hasStalePass || hasStaleOverride:
 		return MergeResult{}, fmt.Errorf("%w: %w: ticket %q has approval only for an older head_sha, not %s", ErrMergeNotApproved, ErrStaleApproval, ticketID, active.HeadSHA)
 	default:
 		return MergeResult{}, fmt.Errorf("%w: ticket %q at %s has no QA PASS verdict or CEO override", ErrMergeNotApproved, ticketID, active.HeadSHA)
-	}
-
-	// Ensure repoRoot working tree is clean (ignoring untracked .office/ and .worktrees/ runtime dirs)
-	// and checked out on baseBranch before calling worktree-merge.sh.
-	if err := s.checkRepoRootClean(ctx); err != nil {
-		return MergeResult{}, err
-	}
-
-	curBranchOut, _, curBranchErr := s.runGit(ctx, s.repoRoot, nil, "symbolic-ref", "--quiet", "--short", "HEAD")
-	if curBranchErr != nil || strings.TrimSpace(curBranchOut) != baseBranch {
-		if _, coErr, err := s.runGit(ctx, s.repoRoot, nil, "checkout", "--quiet", baseBranch); err != nil {
-			return MergeResult{}, fmt.Errorf("handoff: checkout base branch %q: %w (%s)", baseBranch, err, strings.TrimSpace(coErr))
-		}
-	}
-
-	mergeOut, mergeErr, err := s.runScript(ctx, "worktree-merge.sh", nil, ticketID)
-	if err != nil {
-		detail := strings.TrimSpace(mergeErr)
-		if detail == "" {
-			detail = strings.TrimSpace(mergeOut)
-		}
-		return MergeResult{}, fmt.Errorf("%w: worktree-merge.sh %q failed: %v (%s)", ErrMergeConflict, ticketID, err, detail)
-	}
-
-	mergeHeadOut, mergeHeadErr, err := s.runGit(ctx, s.repoRoot, nil, "rev-parse", "--verify", "--quiet", "HEAD^{commit}")
-	if err != nil {
-		return MergeResult{}, fmt.Errorf("handoff: resolve merge commit SHA: %w (%s)", err, strings.TrimSpace(mergeHeadErr))
-	}
-	mergeCommitSHA := strings.TrimSpace(mergeHeadOut)
-	mergedOK, err := s.isAncestor(ctx, s.repoRoot, active.HeadSHA, mergeCommitSHA)
-	if err != nil {
-		return MergeResult{}, err
-	}
-	if !mergedOK {
-		return MergeResult{}, fmt.Errorf("%w: commit %s was not merged into %s (%s)", ErrMergeConflict, active.HeadSHA, baseBranch, mergeCommitSHA)
 	}
 
 	actor := strings.TrimSpace(opt.actor)
@@ -936,10 +1083,77 @@ func (s *Service) MergeIfApproved(ctx context.Context, ticketID string, opts ...
 		}
 	}
 
-	if _, err := s.store.UpdateHandoffStatus(ctx, active.ID, "merged", actor); err != nil {
-		return MergeResult{}, fmt.Errorf("handoff: mark handoff %q merged: %w", active.ID, err)
+	// Post-merge crash recovery: if exact active.HeadSHA was already integrated
+	// as the second parent of a merge commit on baseBranch before SQLite
+	// recorded the transition, finish SQLite persistence atomically without
+	// requiring the already-retired ticket branch.
+	mergeCommitSHA, err := s.findExistingMergeCommit(ctx, baseBranch, active.BaseGitSHA, active.HeadSHA)
+	if err != nil {
+		return MergeResult{}, err
 	}
-	ev, err := s.store.AppendEvent(ctx, "merge.completed", "ticket", ticketID, actor, map[string]string{
+
+	if mergeCommitSHA == "" {
+		// Verify the ticket branch exists and its exact tip matches active.HeadSHA.
+		branchName := ticketBranchName(ticketID)
+		branchOut, branchErr, err := s.runGit(ctx, s.repoRoot, nil, "rev-parse", "--verify", "--quiet", "refs/heads/"+branchName+"^{commit}")
+		if err != nil {
+			return MergeResult{}, fmt.Errorf("%w: branch %q not found (%s)", ErrWorktreeNotFound, branchName, strings.TrimSpace(branchErr))
+		}
+		branchHead := strings.TrimSpace(branchOut)
+		if branchHead != active.HeadSHA {
+			return MergeResult{}, fmt.Errorf("%w: %w: branch %q is at %s, handoff %q is at %s", ErrMergeNotApproved, ErrHeadMismatch, branchName, branchHead, active.ID, active.HeadSHA)
+		}
+
+		// Ensure repoRoot working tree is clean and checked out on baseBranch
+		// before calling worktree-merge.sh pinned to exact active.HeadSHA.
+		if err := s.checkRepoRootClean(ctx); err != nil {
+			return MergeResult{}, err
+		}
+
+		curBranchOut, _, curBranchErr := s.runGit(ctx, s.repoRoot, nil, "symbolic-ref", "--quiet", "--short", "HEAD")
+		if curBranchErr != nil || strings.TrimSpace(curBranchOut) != baseBranch {
+			if _, coErr, err := s.runGit(ctx, s.repoRoot, nil, "checkout", "--quiet", baseBranch); err != nil {
+				return MergeResult{}, fmt.Errorf("handoff: checkout base branch %q: %w (%s)", baseBranch, err, strings.TrimSpace(coErr))
+			}
+		}
+
+		preMergeOut, preMergeErr, err := s.runGit(ctx, s.repoRoot, nil, "rev-parse", "--verify", "--quiet", "HEAD^{commit}")
+		if err != nil {
+			return MergeResult{}, fmt.Errorf("handoff: resolve pre-merge HEAD on %q: %w (%s)", baseBranch, err, strings.TrimSpace(preMergeErr))
+		}
+		preMergeHead := strings.TrimSpace(preMergeOut)
+
+		extraEnv := []string{
+			"KAIRON_WORKTREES_DIR=" + s.worktreesDirForScript(),
+			"KAIRON_MERGE_SHA=" + active.HeadSHA,
+		}
+		mergeOut, mergeErr, err := s.runScript(ctx, "worktree-merge.sh", extraEnv, ticketID)
+		if err != nil {
+			detail := strings.TrimSpace(mergeErr)
+			if detail == "" {
+				detail = strings.TrimSpace(mergeOut)
+			}
+			return MergeResult{}, fmt.Errorf("%w: worktree-merge.sh %q failed: %v (%s)", ErrMergeConflict, ticketID, err, detail)
+		}
+
+		mergeHeadOut, mergeHeadErr, err := s.runGit(ctx, s.repoRoot, nil, "rev-parse", "--verify", "--quiet", "HEAD^{commit}")
+		if err != nil {
+			return MergeResult{}, fmt.Errorf("handoff: resolve merge commit SHA: %w (%s)", err, strings.TrimSpace(mergeHeadErr))
+		}
+		mergeCommitSHA = strings.TrimSpace(mergeHeadOut)
+
+		// Verify the merge commit integrated exact active.HeadSHA as HEAD^2 on top of preMergeHead.
+		parent1Out, parent1Err, err := s.runGit(ctx, s.repoRoot, nil, "rev-parse", "--verify", "--quiet", mergeCommitSHA+"^1^{commit}")
+		if err != nil || strings.TrimSpace(parent1Out) != preMergeHead {
+			return MergeResult{}, fmt.Errorf("%w: %w: merge commit %s first parent %q != pre-merge %s (%s)", ErrMergeConflict, ErrHeadMismatch, mergeCommitSHA, strings.TrimSpace(parent1Out), preMergeHead, strings.TrimSpace(parent1Err))
+		}
+		parent2Out, parent2Err, err := s.runGit(ctx, s.repoRoot, nil, "rev-parse", "--verify", "--quiet", mergeCommitSHA+"^2^{commit}")
+		if err != nil || strings.TrimSpace(parent2Out) != active.HeadSHA {
+			return MergeResult{}, fmt.Errorf("%w: %w: merge commit %s second parent %q != approved %s (%s)", ErrMergeConflict, ErrHeadMismatch, mergeCommitSHA, strings.TrimSpace(parent2Out), active.HeadSHA, strings.TrimSpace(parent2Err))
+		}
+	}
+
+	ev, err := s.store.CompleteHandoffMerge(ctx, active.ID, ticketID, actor, map[string]string{
 		"ticket_id":        ticketID,
 		"handoff_id":       active.ID,
 		"base_branch":      baseBranch,
@@ -951,7 +1165,10 @@ func (s *Service) MergeIfApproved(ctx context.Context, ticketID string, opts ...
 		"override_reason":  overrideReason,
 	})
 	if err != nil {
-		return MergeResult{}, fmt.Errorf("handoff: log merge.completed event: %w", err)
+		if errors.Is(err, store.ErrConflict) {
+			return MergeResult{}, fmt.Errorf("%w: %v", ErrHandoffLocked, err)
+		}
+		return MergeResult{}, fmt.Errorf("handoff: record completed merge for %q: %w", active.ID, err)
 	}
 
 	return MergeResult{
@@ -968,11 +1185,57 @@ func (s *Service) MergeIfApproved(ctx context.Context, ticketID string, opts ...
 	}, nil
 }
 
+// findExistingMergeCommit searches refs/heads/<baseBranch> for a merge commit
+// whose second parent is exact headSHA (proving that exact approved commit was
+// already merged into baseBranch).
+func (s *Service) findExistingMergeCommit(ctx context.Context, baseBranch, baseGitSHA, headSHA string) (string, error) {
+	revRange := "refs/heads/" + baseBranch
+	if baseGitSHA != "" {
+		if _, _, err := s.runGit(ctx, s.repoRoot, nil, "rev-parse", "--verify", "--quiet", baseGitSHA+"^{commit}"); err == nil {
+			revRange = baseGitSHA + "..refs/heads/" + baseBranch
+		}
+	}
+	out, stderr, err := s.runGit(ctx, s.repoRoot, nil, "rev-list", "--merges", "--first-parent", "--parents", revRange)
+	if err != nil {
+		if ctx != nil && ctx.Err() != nil {
+			return "", ctx.Err()
+		}
+		return "", fmt.Errorf("handoff: inspect merge history on %q: %w (%s)", baseBranch, err, strings.TrimSpace(stderr))
+	}
+	for _, line := range strings.Split(out, "\n") {
+		fields := strings.Fields(line)
+		if len(fields) >= 3 && fields[2] == headSHA {
+			return fields[0], nil
+		}
+	}
+	return "", nil
+}
+
 func (s *Service) checkRepoRootClean(ctx context.Context) error {
 	out, stderr, err := s.runGit(ctx, s.repoRoot, nil, "status", "--porcelain")
 	if err != nil {
 		return fmt.Errorf("handoff: git status in repo root: %w (%s)", err, strings.TrimSpace(stderr))
 	}
+
+	ignoredPrefixes := []string{".office/", ".worktrees/"}
+	for _, dir := range []string{s.handoffDir, s.worktreesDir} {
+		rel, relErr := filepath.Rel(s.repoRoot, dir)
+		if relErr == nil && rel != "" && rel != "." && rel != ".." &&
+			!strings.HasPrefix(rel, ".."+string(filepath.Separator)) && !filepath.IsAbs(rel) {
+			slash := strings.TrimSuffix(filepath.ToSlash(rel), "/") + "/"
+			ignoredPrefixes = append(ignoredPrefixes, slash)
+		}
+	}
+
+	isIgnoredRuntimePath := func(path string) bool {
+		for _, prefix := range ignoredPrefixes {
+			if path == prefix || strings.HasPrefix(path, prefix) {
+				return true
+			}
+		}
+		return false
+	}
+
 	var dirty []string
 	for _, line := range strings.Split(out, "\n") {
 		if strings.TrimSpace(line) == "" {
@@ -980,8 +1243,7 @@ func (s *Service) checkRepoRootClean(ctx context.Context) error {
 		}
 		if strings.HasPrefix(line, "?? ") {
 			path := strings.TrimSpace(strings.TrimPrefix(line, "?? "))
-			if path == ".office/" || path == ".worktrees/" ||
-				strings.HasPrefix(path, ".office/") || strings.HasPrefix(path, ".worktrees/") {
+			if isIgnoredRuntimePath(path) {
 				continue
 			}
 		}
@@ -993,8 +1255,9 @@ func (s *Service) checkRepoRootClean(ctx context.Context) error {
 	return nil
 }
 
-// CleanupWorktrees safely removes leftover QA, merged, orphan, and prunable
-// worktrees left by crashed processes without deleting handoff.yaml history.
+// CleanupWorktrees safely removes stale QA, clean merged, orphan, and prunable
+// worktrees left by crashed processes without deleting active builder checkouts,
+// active QA runs, or handoff.yaml history.
 func (s *Service) CleanupWorktrees(ctx context.Context) (CleanupReport, error) {
 	if ctx != nil {
 		if err := ctx.Err(); err != nil {
@@ -1016,67 +1279,69 @@ func (s *Service) CleanupWorktrees(ctx context.Context) (CleanupReport, error) {
 		return report, err
 	}
 
-	keptRegistered := make(map[string]bool)
-	for _, wtPath := range registered {
-		name, inside := s.childNameInWorktreesDir(wtPath)
+	keptBuilder := make(map[string]bool)
+	keptQA := make(map[string]bool)
+
+	for _, wt := range registered {
+		if qaName, insideQA := childNameInDir(s.qaWorktreesDir, wt.Path); insideQA {
+			if !wt.Detached || wt.Branch != "" {
+				keptQA[qaName] = true
+				continue
+			}
+			stale, checkErr := s.isQAWorktreeStale(ctx, wt)
+			if checkErr != nil {
+				return report, checkErr
+			}
+			if !stale {
+				keptQA[qaName] = true
+				continue
+			}
+			if err := s.forceRemoveWorktreePath(ctx, wt.Path); err != nil {
+				return report, err
+			}
+			report.RemovedWorktrees = append(report.RemovedWorktrees, wt.Path)
+			continue
+		}
+
+		name, inside := childNameInDir(s.worktreesDir, wt.Path)
 		if !inside {
 			continue
 		}
 
-		shouldRemove := strings.HasPrefix(name, "qa-")
-		if !shouldRemove {
-			handoffs, listErr := s.store.ListHandoffsByTicket(ctx, name)
-			if listErr == nil {
-				for i := len(handoffs) - 1; i >= 0; i-- {
-					if handoffs[i].Status == "superseded" {
-						continue
-					}
-					if handoffs[i].Status == "merged" {
+		// Never classify builder worktrees by directory prefix (e.g., qa-* ticket IDs).
+		// Only clean up a builder worktree if its latest non-superseded handoff is merged,
+		// the working tree has no uncommitted changes, and HEAD still matches the merged SHA.
+		shouldRemove := false
+		if handoffs, listErr := s.store.ListHandoffsByTicket(ctx, name); listErr == nil {
+			for i := len(handoffs) - 1; i >= 0; i-- {
+				if handoffs[i].Status == "superseded" {
+					continue
+				}
+				if handoffs[i].Status == "merged" {
+					if s.isCleanWorktreeAtHead(ctx, wt.Path, handoffs[i].HeadSHA) {
 						shouldRemove = true
 					}
-					break
 				}
+				break
 			}
 		}
 
 		if !shouldRemove {
-			keptRegistered[name] = true
+			keptBuilder[name] = true
 			continue
 		}
 
-		if err := s.forceRemoveWorktreePath(ctx, wtPath); err != nil {
+		if err := s.forceRemoveWorktreePath(ctx, wt.Path); err != nil {
 			return report, err
 		}
-		report.RemovedWorktrees = append(report.RemovedWorktrees, wtPath)
+		report.RemovedWorktrees = append(report.RemovedWorktrees, wt.Path)
 	}
 
-	entries, err := os.ReadDir(s.worktreesDir)
-	if err != nil && !errors.Is(err, os.ErrNotExist) {
-		return report, fmt.Errorf("handoff: read worktrees dir %q: %w", s.worktreesDir, err)
+	if err := s.sweepOrphanEntries(s.worktreesDir, keptBuilder, qaWorktreesSubdir, &report); err != nil {
+		return report, err
 	}
-	for _, entry := range entries {
-		name := entry.Name()
-		if keptRegistered[name] {
-			continue
-		}
-		full := filepath.Join(s.worktreesDir, name)
-		fi, statErr := os.Lstat(full)
-		if errors.Is(statErr, os.ErrNotExist) {
-			continue
-		}
-		if statErr != nil {
-			return report, fmt.Errorf("handoff: stat orphan worktree %q: %w", full, statErr)
-		}
-		if fi.Mode()&os.ModeSymlink != 0 {
-			if rmErr := os.Remove(full); rmErr != nil {
-				return report, fmt.Errorf("handoff: remove orphan symlink %q: %w", full, rmErr)
-			}
-		} else {
-			if rmErr := os.RemoveAll(full); rmErr != nil {
-				return report, fmt.Errorf("handoff: remove orphan dir %q: %w", full, rmErr)
-			}
-		}
-		report.RemovedOrphanDirs = append(report.RemovedOrphanDirs, full)
+	if err := s.sweepOrphanEntries(s.qaWorktreesDir, keptQA, "", &report); err != nil {
+		return report, err
 	}
 
 	if _, stderr, err := s.runGit(ctx, s.repoRoot, nil, "worktree", "prune", "--expire=now"); err != nil {
@@ -1085,39 +1350,162 @@ func (s *Service) CleanupWorktrees(ctx context.Context) (CleanupReport, error) {
 	return report, nil
 }
 
-func (s *Service) listRegisteredWorktrees(ctx context.Context) ([]string, error) {
-	out, stderr, err := s.runGit(ctx, s.repoRoot, nil, "worktree", "list", "--porcelain")
-	if err != nil {
-		return nil, fmt.Errorf("handoff: list worktrees: %w (%s)", err, strings.TrimSpace(stderr))
+func (s *Service) isQAWorktreeStale(ctx context.Context, wt registeredWorktree) (bool, error) {
+	if wt.Prunable {
+		return true, nil
 	}
-	var paths []string
-	for _, line := range strings.Split(out, "\n") {
-		line = strings.TrimRight(line, "\r")
-		if strings.HasPrefix(line, "worktree ") {
-			p := strings.TrimPrefix(line, "worktree ")
-			if p != "" {
-				paths = append(paths, filepath.Clean(p))
+	meta, err := s.readQALeaseMetadata(ctx, wt.Path)
+	if err != nil {
+		if ctx != nil && ctx.Err() != nil {
+			return false, ctx.Err()
+		}
+		// Missing or corrupt lease inside .qa/ indicates a crashed mid-create QA worktree.
+		return true, nil
+	}
+	if meta.Kind != qaLeaseKind {
+		return false, nil
+	}
+	if meta.HandoffID != "" {
+		if h, getErr := s.store.GetHandoff(ctx, meta.HandoffID); getErr == nil {
+			if h.Status == "merged" || h.Status == "superseded" {
+				return true, nil
 			}
 		}
 	}
-	return paths, nil
+	if !s.isProcessAlive(meta.OwnerPID) {
+		return true, nil
+	}
+	if !meta.ExpiresAt.IsZero() && !s.now().UTC().Before(meta.ExpiresAt.UTC()) {
+		return true, nil
+	}
+	return false, nil
 }
 
-func (s *Service) childNameInWorktreesDir(candidate string) (string, bool) {
-	cleanDir := filepath.Clean(s.worktreesDir)
-	cleanCand := filepath.Clean(candidate)
-	if resolved, err := filepath.EvalSymlinks(cleanCand); err == nil {
-		cleanCand = filepath.Clean(resolved)
+func (s *Service) isCleanWorktreeAtHead(ctx context.Context, wtPath, expectedHeadSHA string) bool {
+	statusOut, _, err := s.runGit(ctx, wtPath, nil, "status", "--porcelain")
+	if err != nil || strings.TrimSpace(statusOut) != "" {
+		return false
 	}
-	if resolvedDir, err := filepath.EvalSymlinks(cleanDir); err == nil {
-		cleanDir = filepath.Clean(resolvedDir)
+	if expectedHeadSHA == "" {
+		return true
 	}
+	headOut, _, err := s.runGit(ctx, wtPath, nil, "rev-parse", "--verify", "--quiet", "HEAD^{commit}")
+	if err != nil {
+		return false
+	}
+	return strings.TrimSpace(headOut) == expectedHeadSHA
+}
+
+func (s *Service) sweepOrphanEntries(dir string, kept map[string]bool, skipName string, report *CleanupReport) error {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return fmt.Errorf("handoff: read worktrees dir %q: %w", dir, err)
+	}
+	for _, entry := range entries {
+		name := entry.Name()
+		if name == skipName || kept[name] {
+			continue
+		}
+		full := filepath.Join(dir, name)
+		fi, statErr := os.Lstat(full)
+		if errors.Is(statErr, os.ErrNotExist) {
+			continue
+		}
+		if statErr != nil {
+			return fmt.Errorf("handoff: stat orphan worktree %q: %w", full, statErr)
+		}
+		if fi.Mode()&os.ModeSymlink != 0 {
+			if rmErr := os.Remove(full); rmErr != nil {
+				return fmt.Errorf("handoff: remove orphan symlink %q: %w", full, rmErr)
+			}
+		} else {
+			if rmErr := os.RemoveAll(full); rmErr != nil {
+				return fmt.Errorf("handoff: remove orphan dir %q: %w", full, rmErr)
+			}
+		}
+		report.RemovedOrphanDirs = append(report.RemovedOrphanDirs, full)
+	}
+	return nil
+}
+
+func (s *Service) listRegisteredWorktrees(ctx context.Context) ([]registeredWorktree, error) {
+	out, stderr, err := s.runGit(ctx, s.repoRoot, nil, "worktree", "list", "--porcelain", "-z")
+	if err != nil {
+		return nil, fmt.Errorf("handoff: list worktrees: %w (%s)", err, strings.TrimSpace(stderr))
+	}
+	return parseWorktreePorcelainZ([]byte(out)), nil
+}
+
+func parseWorktreePorcelainZ(data []byte) []registeredWorktree {
+	var result []registeredWorktree
+	var cur *registeredWorktree
+
+	flush := func() {
+		if cur != nil && cur.Path != "" {
+			result = append(result, *cur)
+		}
+		cur = nil
+	}
+
+	records := bytes.Split(data, []byte{0})
+	for _, rec := range records {
+		if len(rec) == 0 {
+			flush()
+			continue
+		}
+		s := string(rec)
+		switch {
+		case strings.HasPrefix(s, "worktree "):
+			flush()
+			p := strings.TrimPrefix(s, "worktree ")
+			if p != "" {
+				cur = &registeredWorktree{Path: filepath.Clean(filepath.FromSlash(p))}
+			}
+		case cur == nil:
+			continue
+		case strings.HasPrefix(s, "HEAD "):
+			cur.HeadSHA = strings.TrimPrefix(s, "HEAD ")
+		case strings.HasPrefix(s, "branch "):
+			cur.Branch = strings.TrimPrefix(s, "branch ")
+		case s == "detached":
+			cur.Detached = true
+		case s == "bare":
+			cur.Bare = true
+		case s == "locked" || strings.HasPrefix(s, "locked "):
+			cur.Locked = true
+		case s == "prunable" || strings.HasPrefix(s, "prunable "):
+			cur.Prunable = true
+		}
+	}
+	flush()
+	return result
+}
+
+func childNameInDir(parentDir, candidate string) (string, bool) {
+	cleanDir := canonicalComparePath(parentDir)
+	cleanCand := canonicalComparePath(candidate)
 	rel, err := filepath.Rel(cleanDir, cleanCand)
 	if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) ||
 		strings.ContainsRune(rel, filepath.Separator) {
 		return "", false
 	}
 	return rel, true
+}
+
+func canonicalComparePath(p string) string {
+	clean := filepath.Clean(p)
+	if resolved, err := filepath.EvalSymlinks(clean); err == nil {
+		return filepath.Clean(resolved)
+	}
+	// If the leaf does not exist yet, resolve its parent so symlinked temp dirs match.
+	parent := filepath.Dir(clean)
+	if resolvedParent, err := filepath.EvalSymlinks(parent); err == nil {
+		return filepath.Clean(filepath.Join(resolvedParent, filepath.Base(clean)))
+	}
+	return clean
 }
 
 func (s *Service) forceRemoveWorktreePath(ctx context.Context, wtPath string) error {

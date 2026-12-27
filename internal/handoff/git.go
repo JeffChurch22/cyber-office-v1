@@ -7,10 +7,66 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"time"
 )
+
+const defaultCleanupTimeout = 10 * time.Second
+
+var blockedGitRepoEnvKeys = map[string]struct{}{
+	"GIT_DIR":                          {},
+	"GIT_WORK_TREE":                    {},
+	"GIT_COMMON_DIR":                   {},
+	"GIT_INDEX_FILE":                   {},
+	"GIT_OBJECT_DIRECTORY":             {},
+	"GIT_ALTERNATE_OBJECT_DIRECTORIES": {},
+	"GIT_SUPER_PREFIX":                 {},
+}
+
+// commandEnv builds a child process environment from s.env (or os.Environ()
+// when Config.Env is unset), strips Git repository-location overrides that
+// would hijack cmd.Dir, and applies extraEnv on top.
+func (s *Service) commandEnv(extraEnv []string) []string {
+	base := s.env
+	if len(base) == 0 {
+		base = os.Environ()
+	}
+
+	overrideKeys := make(map[string]struct{}, len(extraEnv))
+	for _, kv := range extraEnv {
+		if k, _, ok := strings.Cut(kv, "="); ok {
+			overrideKeys[strings.ToUpper(k)] = struct{}{}
+		}
+	}
+
+	env := make([]string, 0, len(base)+len(extraEnv))
+	for _, kv := range base {
+		k, _, ok := strings.Cut(kv, "=")
+		if !ok {
+			continue
+		}
+		upper := strings.ToUpper(k)
+		if _, blocked := blockedGitRepoEnvKeys[upper]; blocked {
+			continue
+		}
+		if _, overridden := overrideKeys[upper]; overridden {
+			continue
+		}
+		env = append(env, kv)
+	}
+	env = append(env, extraEnv...)
+	return env
+}
+
+func cleanupContext(parent context.Context) (context.Context, context.CancelFunc) {
+	if parent == nil {
+		return context.WithTimeout(context.Background(), defaultCleanupTimeout)
+	}
+	return context.WithTimeout(context.WithoutCancel(parent), defaultCleanupTimeout)
+}
 
 func (s *Service) runGit(ctx context.Context, dir string, extraEnv []string, args ...string) (string, string, error) {
 	if ctx != nil {
@@ -20,12 +76,7 @@ func (s *Service) runGit(ctx context.Context, dir string, extraEnv []string, arg
 	}
 	cmd := exec.CommandContext(ctx, "git", args...)
 	cmd.Dir = dir
-	if len(s.env) > 0 || len(extraEnv) > 0 {
-		env := make([]string, 0, len(s.env)+len(extraEnv))
-		env = append(env, s.env...)
-		env = append(env, extraEnv...)
-		cmd.Env = env
-	}
+	cmd.Env = s.commandEnv(extraEnv)
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
@@ -43,12 +94,7 @@ func (s *Service) runScript(ctx context.Context, scriptName string, extraEnv []s
 	cmdArgs := append([]string{scriptPath}, args...)
 	cmd := exec.CommandContext(ctx, "bash", cmdArgs...)
 	cmd.Dir = s.repoRoot
-	if len(s.env) > 0 || len(extraEnv) > 0 {
-		env := make([]string, 0, len(s.env)+len(extraEnv))
-		env = append(env, s.env...)
-		env = append(env, extraEnv...)
-		cmd.Env = env
-	}
+	cmd.Env = s.commandEnv(extraEnv)
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
@@ -67,6 +113,40 @@ func (s *Service) resolveCommitSHA(ctx context.Context, dir, sha string) (string
 	return strings.TrimSpace(stdout), nil
 }
 
+func (s *Service) gitCommonDir(ctx context.Context, dir string) (string, error) {
+	stdout, stderr, err := s.runGit(ctx, dir, nil, "rev-parse", "--git-common-dir")
+	if err != nil {
+		return "", fmt.Errorf("%w: resolve git common dir in %q: %v (%s)", ErrInvalidInput, dir, err, strings.TrimSpace(stderr))
+	}
+	return canonicalGitPath(dir, strings.TrimSpace(stdout))
+}
+
+func (s *Service) gitDir(ctx context.Context, dir string) (string, error) {
+	stdout, stderr, err := s.runGit(ctx, dir, nil, "rev-parse", "--git-dir")
+	if err != nil {
+		return "", fmt.Errorf("resolve git dir in %q: %w (%s)", dir, err, strings.TrimSpace(stderr))
+	}
+	return canonicalGitPath(dir, strings.TrimSpace(stdout))
+}
+
+func canonicalGitPath(baseDir, rawPath string) (string, error) {
+	if rawPath == "" {
+		return "", fmt.Errorf("%w: empty git directory path", ErrInvalidInput)
+	}
+	p := filepath.FromSlash(rawPath)
+	if !filepath.IsAbs(p) {
+		p = filepath.Join(baseDir, p)
+	}
+	absPath, err := filepath.Abs(p)
+	if err != nil {
+		return "", fmt.Errorf("resolve absolute git path %q: %w", rawPath, err)
+	}
+	if realPath, err := filepath.EvalSymlinks(absPath); err == nil {
+		return filepath.Clean(realPath), nil
+	}
+	return filepath.Clean(absPath), nil
+}
+
 func (s *Service) isAncestor(ctx context.Context, dir, ancestorSHA, descendantSHA string) (bool, error) {
 	_, stderr, err := s.runGit(ctx, dir, nil, "merge-base", "--is-ancestor", ancestorSHA, descendantSHA)
 	if err == nil {
@@ -77,6 +157,15 @@ func (s *Service) isAncestor(ctx context.Context, dir, ancestorSHA, descendantSH
 		return false, nil
 	}
 	return false, fmt.Errorf("check ancestry %s..%s: %v (%s)", ancestorSHA, descendantSHA, err, strings.TrimSpace(stderr))
+}
+
+func (s *Service) worktreesDirForScript() string {
+	rel, err := filepath.Rel(s.repoRoot, s.worktreesDir)
+	if err == nil && rel != "" && rel != "." && rel != ".." &&
+		!strings.HasPrefix(rel, ".."+string(filepath.Separator)) && !filepath.IsAbs(rel) {
+		return filepath.ToSlash(rel)
+	}
+	return filepath.ToSlash(s.worktreesDir)
 }
 
 func validateTicketID(ticketID string) error {
