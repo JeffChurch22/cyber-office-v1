@@ -244,11 +244,6 @@ func (m *ContractorManager) Engage(
 	expiresAt := m.now().UTC().Add(m.grantTTL)
 	relWT := contractorWorktreeRelPath(ticketID)
 
-	absWT, err := prepareCleanWorktree(m.workspaceRoot, ticketID)
-	if err != nil {
-		return EngagementResult{}, err
-	}
-
 	grant := store.ContractorGrant{
 		ID:               grantID,
 		ContractorID:     contractorID,
@@ -261,10 +256,23 @@ func (m *ContractorManager) Engage(
 		WorktreePath:     relWT,
 		ExpiresAt:        expiresAt,
 	}
+	// Acquire the unique active grant slot in SQLite BEFORE touching disk so a
+	// losing concurrent manager/process never deletes the winning grant's worktree.
 	if _, err := m.store.CreateContractorGrant(ctx, grant, approvedBy); err != nil {
-		_ = os.RemoveAll(absWT)
+		if errors.Is(err, store.ErrConflict) {
+			return EngagementResult{}, fmt.Errorf("%w: %v", ErrGrantAlreadyActive, err)
+		}
 		return EngagementResult{}, err
 	}
+
+	absWT, err := prepareCleanWorktree(m.workspaceRoot, ticketID)
+	if err != nil {
+		if rbErr := m.store.RevokeContractorGrantByID(ctx, grantID, approvedBy, "worktree_setup_failed"); rbErr != nil && !errors.Is(rbErr, store.ErrNotFound) {
+			return EngagementResult{}, errors.Join(err, rbErr)
+		}
+		return EngagementResult{}, err
+	}
+
 	stored, err := m.store.GetContractorGrant(ctx, grantID)
 	if err != nil {
 		return EngagementResult{}, err
@@ -306,6 +314,9 @@ func (m *ContractorManager) ApprovePendingGrant(ctx context.Context, grantID, ap
 		}
 		return EngagementResult{}, err
 	}
+	if pending.Status == store.ContractorGrantActive {
+		return EngagementResult{}, fmt.Errorf("%w: grant %q is already active for ticket %q", ErrGrantAlreadyActive, grantID, pending.TicketID)
+	}
 	if pending.Status != store.ContractorGrantPendingCEO {
 		return EngagementResult{}, fmt.Errorf("%w: grant %q is in status %q, want %q", ErrInvalidGrant, grantID, pending.Status, store.ContractorGrantPendingCEO)
 	}
@@ -325,14 +336,21 @@ func (m *ContractorManager) ApprovePendingGrant(ctx context.Context, grantID, ap
 	expiresAt := m.now().UTC().Add(m.grantTTL)
 	relWT := contractorWorktreeRelPath(pending.TicketID)
 
-	absWT, err := prepareCleanWorktree(m.workspaceRoot, pending.TicketID)
+	// Acquire the unique active grant slot in SQLite BEFORE touching disk so a
+	// losing concurrent approval never deletes the winning grant's worktree.
+	activated, _, err := m.store.ActivatePendingContractorGrant(ctx, grantID, tokenHash, relWT, expiresAt, approvedBy)
 	if err != nil {
+		if errors.Is(err, store.ErrConflict) {
+			return EngagementResult{}, fmt.Errorf("%w: %v", ErrGrantAlreadyActive, err)
+		}
 		return EngagementResult{}, err
 	}
 
-	activated, _, err := m.store.ActivatePendingContractorGrant(ctx, grantID, tokenHash, relWT, expiresAt, approvedBy)
+	absWT, err := prepareCleanWorktree(m.workspaceRoot, pending.TicketID)
 	if err != nil {
-		_ = os.RemoveAll(absWT)
+		if rbErr := m.store.RevokeContractorGrantByID(ctx, grantID, approvedBy, "worktree_setup_failed"); rbErr != nil && !errors.Is(rbErr, store.ErrNotFound) {
+			return EngagementResult{}, errors.Join(err, rbErr)
+		}
 		return EngagementResult{}, err
 	}
 
@@ -344,8 +362,9 @@ func (m *ContractorManager) ApprovePendingGrant(ctx context.Context, grantID, ap
 	}, nil
 }
 
-// RevokeOnClose immediately expires all contractor grants for ticketID, resets
-// contractor seats back to idle while preserving their profile info, zips the
+// RevokeOnClose immediately expires all contractor grants for ticketID,
+// reconciles affected contractor seats (keeping them working if another active
+// grant remains, or resetting to idle while preserving profile info), zips the
 // temporary worktree into .office/archives/tickets/<ticket>/, deletes the active
 // worktree, leaves Handoff Tray deliverables untouched, and logs
 // contractor.access_revoked.

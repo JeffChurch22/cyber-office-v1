@@ -741,3 +741,287 @@ func TestContractorConcurrentAuthorizeAndRevokeRaceFree(t *testing.T) {
 		t.Fatalf("final post-revoke check = %v, want ErrGrantRevoked", err)
 	}
 }
+
+func TestContractorMultiTicketPartialClose_KeepsSeatWorkingUntilLastClosed(t *testing.T) {
+	ctx := context.Background()
+	ws, st, mgr := setupContractorFixture(t, 50.0, nil)
+
+	g10, err := mgr.Engage(ctx, "audio-contractor", "CO-010", []string{"assets/**"}, 20.0, "boss")
+	if err != nil {
+		t.Fatalf("Engage(CO-010): %v", err)
+	}
+	g11, err := mgr.Engage(ctx, "audio-contractor", "CO-011", []string{"assets/**"}, 25.0, "boss")
+	if err != nil {
+		t.Fatalf("Engage(CO-011): %v", err)
+	}
+
+	auth10, err := mgr.AuthorizerForToken(ctx, g10.Token)
+	if err != nil {
+		t.Fatalf("AuthorizerForToken(CO-010): %v", err)
+	}
+	auth11, err := mgr.AuthorizerForToken(ctx, g11.Token)
+	if err != nil {
+		t.Fatalf("AuthorizerForToken(CO-011): %v", err)
+	}
+
+	// Close the most recently engaged ticket (CO-011).
+	if _, err := mgr.RevokeOnClose(ctx, "CO-011"); err != nil {
+		t.Fatalf("RevokeOnClose(CO-011): %v", err)
+	}
+
+	// CO-011 token must be revoked, while CO-010 token remains active.
+	if err := auth11.AuthorizePath(ctx, acp.FileOpWrite, filepath.Join(ws, ".worktrees", "contractor-CO-011", "assets", "b.wav")); !errors.Is(err, ErrGrantRevoked) {
+		t.Fatalf("CO-011 token after close err = %v, want ErrGrantRevoked", err)
+	}
+	if err := auth10.AuthorizePath(ctx, acp.FileOpWrite, filepath.Join(ws, ".worktrees", "contractor-CO-010", "assets", "a.wav")); err != nil {
+		t.Fatalf("CO-010 token should stay active after CO-011 close: %v", err)
+	}
+
+	// Seat must remain working and point to the remaining active ticket (CO-010).
+	seatMid, err := st.GetSeat(ctx, "audio-contractor")
+	if err != nil {
+		t.Fatalf("GetSeat after partial close: %v", err)
+	}
+	if seatMid.Status != "working" || seatMid.ActiveTicketID != "CO-010" {
+		t.Fatalf("seat after partial close = %+v, want status=working active_ticket_id=CO-010", seatMid)
+	}
+
+	// Closing the last active ticket (CO-010) flips the seat back to idle.
+	if _, err := mgr.RevokeOnClose(ctx, "CO-010"); err != nil {
+		t.Fatalf("RevokeOnClose(CO-010): %v", err)
+	}
+	seatEnd, err := st.GetSeat(ctx, "audio-contractor")
+	if err != nil {
+		t.Fatalf("GetSeat after final close: %v", err)
+	}
+	if seatEnd.Status != "idle" || seatEnd.ActiveTicketID != "" {
+		t.Fatalf("seat after final close = %+v, want status=idle active_ticket_id=''", seatEnd)
+	}
+}
+
+func TestContractorConcurrentTwoManagers_LoseRacePreservesWinnerWorktree(t *testing.T) {
+	ctx := context.Background()
+	ws, st1, mgr1 := setupContractorFixture(t, 50.0, nil)
+	// Open a second independent Store handle against the same SQLite DB to test
+	// cross-instance / cross-connection serialization as well as shared-store races.
+	st2, err := store.Open(ctx, st1.Path())
+	if err != nil {
+		t.Fatalf("store.Open(st2): %v", err)
+	}
+	t.Cleanup(func() { _ = st2.Close() })
+
+	mgr2, err := NewContractorManager(ContractorConfig{
+		WorkspaceRoot:    ws,
+		Store:            st2,
+		BossBudgetCapUSD: 50.0,
+		GrantTTL:         2 * time.Hour,
+	})
+	if err != nil {
+		t.Fatalf("NewContractorManager(mgr2): %v", err)
+	}
+
+	const iterations = 15
+	for i := 0; i < iterations; i++ {
+		tid := "CO-RACE-" + string(rune('A'+i))
+		if _, err := st1.CreateTicket(ctx, store.Ticket{ID: tid, Title: "Race " + tid}, "boss"); err != nil {
+			t.Fatalf("CreateTicket(%s): %v", tid, err)
+		}
+
+		type outcome struct {
+			res EngagementResult
+			err error
+		}
+		var (
+			start = make(chan struct{})
+			out   [2]outcome
+			wg    sync.WaitGroup
+		)
+		wg.Add(2)
+		for idx, mgr := range []*ContractorManager{mgr1, mgr2} {
+			go func(idx int, m *ContractorManager) {
+				defer wg.Done()
+				<-start
+				res, err := m.Engage(ctx, "audio-contractor", tid, []string{"assets/**"}, 20.0, "boss")
+				out[idx] = outcome{res: res, err: err}
+				if err == nil {
+					marker := filepath.Join(res.WorktreePath, "assets", "winner.txt")
+					if mkErr := os.MkdirAll(filepath.Dir(marker), 0o755); mkErr != nil {
+						t.Errorf("iter %d mkdir winner asset: %v", i, mkErr)
+						return
+					}
+					if wrErr := os.WriteFile(marker, []byte("owned-by-winner"), 0o644); wrErr != nil {
+						t.Errorf("iter %d write winner asset: %v", i, wrErr)
+					}
+				}
+			}(idx, mgr)
+		}
+		close(start)
+		wg.Wait()
+
+		var winner *EngagementResult
+		var loserErr error
+		wins := 0
+		for _, o := range out {
+			if o.err == nil {
+				wins++
+				r := o.res
+				winner = &r
+			} else {
+				loserErr = o.err
+			}
+		}
+		if wins != 1 {
+			t.Fatalf("iter %d (%s): wins=%d, out0=%v, out1=%v; want exactly 1 winner", i, tid, wins, out[0].err, out[1].err)
+		}
+		if !errors.Is(loserErr, ErrGrantAlreadyActive) {
+			t.Fatalf("iter %d (%s): loser err = %v, want ErrGrantAlreadyActive", i, tid, loserErr)
+		}
+		info, statErr := os.Stat(winner.WorktreePath)
+		if statErr != nil || !info.IsDir() {
+			t.Fatalf("iter %d (%s): winning worktree %s destroyed (info=%v err=%v)", i, tid, winner.WorktreePath, info, statErr)
+		}
+		data, readErr := os.ReadFile(filepath.Join(winner.WorktreePath, "assets", "winner.txt"))
+		if readErr != nil || string(data) != "owned-by-winner" {
+			t.Fatalf("iter %d (%s): winning marker file missing/corrupted (%q, %v)", i, tid, string(data), readErr)
+		}
+	}
+}
+
+func TestContractorConcurrentTwoManagers_ApprovePendingLoseRacePreservesWinnerWorktree(t *testing.T) {
+	ctx := context.Background()
+	ws, st, mgr1 := setupContractorFixture(t, 50.0, nil)
+	mgr2, err := NewContractorManager(ContractorConfig{
+		WorkspaceRoot:    ws,
+		Store:            st,
+		BossBudgetCapUSD: 50.0,
+		GrantTTL:         2 * time.Hour,
+	})
+	if err != nil {
+		t.Fatalf("NewContractorManager(mgr2): %v", err)
+	}
+
+	const iterations = 10
+	for i := 0; i < iterations; i++ {
+		tid := "CO-APPR-" + string(rune('A'+i))
+		if _, err := st.CreateTicket(ctx, store.Ticket{ID: tid, Title: "Approve Race " + tid}, "boss"); err != nil {
+			t.Fatalf("CreateTicket(%s): %v", tid, err)
+		}
+
+		// Queue two pending CEO grants for the same ticket.
+		p1, err := mgr1.Engage(ctx, "audio-contractor", tid, []string{"assets/**"}, 120.0, "boss")
+		if !errors.Is(err, ErrCEOApprovalRequired) {
+			t.Fatalf("iter %d pending 1 err = %v, want ErrCEOApprovalRequired", i, err)
+		}
+		p2, err := mgr2.Engage(ctx, "audio-contractor", tid, []string{"assets/**"}, 130.0, "boss")
+		if !errors.Is(err, ErrCEOApprovalRequired) {
+			t.Fatalf("iter %d pending 2 err = %v, want ErrCEOApprovalRequired", i, err)
+		}
+
+		type outcome struct {
+			res EngagementResult
+			err error
+		}
+		var (
+			start = make(chan struct{})
+			out   [2]outcome
+			wg    sync.WaitGroup
+		)
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			<-start
+			res, err := mgr1.ApprovePendingGrant(ctx, p1.Grant.ID, "ceo")
+			out[0] = outcome{res: res, err: err}
+		}()
+		go func() {
+			defer wg.Done()
+			<-start
+			res, err := mgr2.ApprovePendingGrant(ctx, p2.Grant.ID, "ceo")
+			out[1] = outcome{res: res, err: err}
+		}()
+		close(start)
+		wg.Wait()
+
+		var winner *EngagementResult
+		var loserErr error
+		wins := 0
+		for _, o := range out {
+			if o.err == nil {
+				wins++
+				r := o.res
+				winner = &r
+			} else {
+				loserErr = o.err
+			}
+		}
+		if wins != 1 {
+			t.Fatalf("iter %d (%s): wins=%d, out0=%v, out1=%v; want exactly 1 winner", i, tid, wins, out[0].err, out[1].err)
+		}
+		if !errors.Is(loserErr, ErrGrantAlreadyActive) {
+			t.Fatalf("iter %d (%s): loser err = %v, want ErrGrantAlreadyActive", i, tid, loserErr)
+		}
+		info, statErr := os.Stat(winner.WorktreePath)
+		if statErr != nil || !info.IsDir() {
+			t.Fatalf("iter %d (%s): winning approved worktree %s destroyed (info=%v err=%v)", i, tid, winner.WorktreePath, info, statErr)
+		}
+	}
+}
+
+func TestContractorWorktreeSetupFailure_RollsBackGrantWithoutTouchingOtherTickets(t *testing.T) {
+	ctx := context.Background()
+	ws, st, mgr := setupContractorFixture(t, 50.0, nil)
+
+	// Engage CO-010 first so the contractor already has an active ticket.
+	active10, err := mgr.Engage(ctx, "audio-contractor", "CO-010", []string{"assets/**"}, 20.0, "boss")
+	if err != nil {
+		t.Fatalf("Engage(CO-010): %v", err)
+	}
+
+	// Plant a regular file at .worktrees/contractor-CO-012 so prepareCleanWorktree must fail.
+	badPath := filepath.Join(ws, ".worktrees", "contractor-CO-012")
+	if err := os.WriteFile(badPath, []byte("not-a-dir"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := mgr.Engage(ctx, "audio-contractor", "CO-012", []string{"assets/**"}, 20.0, "boss"); err == nil {
+		t.Fatalf("Engage(CO-012) unexpectedly succeeded despite non-directory worktree path")
+	}
+
+	// No active grant should remain for CO-012.
+	if _, err := st.GetActiveContractorGrantByTicket(ctx, "CO-012"); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("GetActiveContractorGrantByTicket(CO-012) = %v, want store.ErrNotFound", err)
+	}
+
+	// Seat must still be working on CO-010 (not flipped to idle or left pointing at CO-012).
+	seat, err := st.GetSeat(ctx, "audio-contractor")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if seat.Status != "working" || seat.ActiveTicketID != "CO-010" {
+		t.Fatalf("seat after failed CO-012 setup = %+v, want working on CO-010", seat)
+	}
+
+	// CO-010 worktree must remain untouched.
+	if info, err := os.Stat(active10.WorktreePath); err != nil || !info.IsDir() {
+		t.Fatalf("CO-010 worktree missing after failed CO-012 setup: info=%v err=%v", info, err)
+	}
+
+	// Same rollback guarantee for ApprovePendingGrant when prepareCleanWorktree fails.
+	pending, err := mgr.Engage(ctx, "audio-contractor", "CO-012", []string{"assets/**"}, 200.0, "boss")
+	if !errors.Is(err, ErrCEOApprovalRequired) {
+		t.Fatalf("pending Engage(CO-012) err = %v, want ErrCEOApprovalRequired", err)
+	}
+	if _, err := mgr.ApprovePendingGrant(ctx, pending.Grant.ID, "ceo"); err == nil {
+		t.Fatalf("ApprovePendingGrant(CO-012) unexpectedly succeeded despite non-directory worktree path")
+	}
+	if _, err := st.GetActiveContractorGrantByTicket(ctx, "CO-012"); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("GetActiveContractorGrantByTicket(CO-012) after failed approve = %v, want store.ErrNotFound", err)
+	}
+	seatAfterApproveFail, err := st.GetSeat(ctx, "audio-contractor")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if seatAfterApproveFail.Status != "working" || seatAfterApproveFail.ActiveTicketID != "CO-010" {
+		t.Fatalf("seat after failed approve setup = %+v, want working on CO-010", seatAfterApproveFail)
+	}
+}

@@ -45,6 +45,11 @@ func (s *Store) CreateContractorGrant(ctx context.Context, grant ContractorGrant
 		if err := requireContractorSeatTx(ctx, tx, grant.ContractorID); err != nil {
 			return err
 		}
+		if grant.Status == ContractorGrantActive {
+			if err := requireNoActiveGrantForTicketTx(ctx, tx, grant.TicketID); err != nil {
+				return err
+			}
+		}
 
 		if _, err := tx.ExecContext(ctx, `
 			INSERT INTO contractor_grants (
@@ -57,6 +62,9 @@ func (s *Store) CreateContractorGrant(ctx context.Context, grant ContractorGrant
 			grant.BudgetCeilingUSD, grant.ApprovedBy, grant.Status, grant.WorktreePath, grant.ArchivePath,
 			nullableString(grant.KnockID), expiresStr, nullableTime(grant.RevokedAt), nowStr, nowStr,
 		); err != nil {
+			if grant.Status == ContractorGrantActive && isActiveTicketUniqueErr(err) {
+				return fmt.Errorf("%w: ticket %q already has an active contractor grant: %v", ErrConflict, grant.TicketID, err)
+			}
 			return fmt.Errorf("store: create contractor grant %q: %w", grant.ID, err)
 		}
 
@@ -194,10 +202,16 @@ func (s *Store) ActivatePendingContractorGrant(
 		if err != nil {
 			return err
 		}
+		if existing.Status == ContractorGrantActive {
+			return fmt.Errorf("%w: grant %q is already active for ticket %q", ErrConflict, grantID, existing.TicketID)
+		}
 		if existing.Status != ContractorGrantPendingCEO {
 			return fmt.Errorf("%w: grant %q is in status %q, want %q", ErrInvalidInput, grantID, existing.Status, ContractorGrantPendingCEO)
 		}
 		if err := requireContractorSeatTx(ctx, tx, existing.ContractorID); err != nil {
+			return err
+		}
+		if err := requireNoActiveGrantForTicketTx(ctx, tx, existing.TicketID); err != nil {
 			return err
 		}
 
@@ -228,6 +242,9 @@ func (s *Store) ActivatePendingContractorGrant(
 			    expires_at = ?, updated_at = ?
 			WHERE id = ?
 		`, tokenHash, ContractorGrantActive, worktreePath, expiresStr, nowStr, grantID); err != nil {
+			if isActiveTicketUniqueErr(err) {
+				return fmt.Errorf("%w: ticket %q already has an active contractor grant: %v", ErrConflict, existing.TicketID, err)
+			}
 			return fmt.Errorf("store: activate contractor grant %q: %w", grantID, err)
 		}
 
@@ -312,10 +329,12 @@ func (s *Store) ListContractorGrantsByContractor(ctx context.Context, contractor
 }
 
 // RevokeContractorGrantsForTicket immediately marks all active and pending_ceo
-// grants for ticketID as revoked, resets affected contractor seats to idle while
-// preserving profile info, resolves pending approval knocks for the closed ticket,
-// and appends a contractor.grant_revoked event in the same transaction.
-// Returns ErrNotFound if no active or pending grants exist for ticketID.
+// grants for ticketID as revoked, reconciles affected contractor seats (keeping
+// them working on any remaining active grant, or resetting to idle when none
+// remain) while preserving profile info, resolves pending approval knocks for
+// the closed ticket, and appends a contractor.grant_revoked event in the same
+// transaction. Returns ErrNotFound if no active or pending grants exist for
+// ticketID.
 func (s *Store) RevokeContractorGrantsForTicket(ctx context.Context, ticketID, actor string) ([]ContractorGrant, error) {
 	if strings.TrimSpace(ticketID) == "" {
 		return nil, fmt.Errorf("%w: ticket_id is required", ErrInvalidInput)
@@ -367,12 +386,8 @@ func (s *Store) RevokeContractorGrantsForTicket(ctx context.Context, ticketID, a
 			if !seenContractors[grants[i].ContractorID] {
 				seenContractors[grants[i].ContractorID] = true
 				contractorIDs = append(contractorIDs, grants[i].ContractorID)
-				if _, err := tx.ExecContext(
-					ctx,
-					`UPDATE seats SET status = 'idle', active_ticket_id = '', updated_at = ? WHERE id = ? AND active_ticket_id = ?`,
-					nowStr, grants[i].ContractorID, ticketID,
-				); err != nil {
-					return fmt.Errorf("store: reset contractor seat %q: %w", grants[i].ContractorID, err)
+				if err := syncContractorSeatStatusTx(ctx, tx, grants[i].ContractorID, nowStr); err != nil {
+					return err
 				}
 			}
 
@@ -411,6 +426,60 @@ func (s *Store) RevokeContractorGrantsForTicket(ctx context.Context, ticketID, a
 		return nil
 	})
 	return revoked, err
+}
+
+// RevokeContractorGrantByID revokes one specific active contractor grant by ID,
+// reconciles its contractor seat status against any remaining active grants, and
+// logs contractor.grant_revoked in the same transaction. Used to roll back a
+// newly committed grant if local worktree preparation fails.
+func (s *Store) RevokeContractorGrantByID(ctx context.Context, grantID, actor, reason string) error {
+	if strings.TrimSpace(grantID) == "" {
+		return fmt.Errorf("%w: grant_id is required", ErrInvalidInput)
+	}
+	if strings.TrimSpace(actor) == "" {
+		return fmt.Errorf("%w: actor is required", ErrInvalidInput)
+	}
+
+	now := s.now().UTC()
+	nowStr := formatTime(now)
+
+	return s.withTx(ctx, func(tx *sql.Tx) error {
+		existing, err := scanContractorGrant(tx.QueryRowContext(
+			ctx,
+			`SELECT `+contractorGrantSelectCols+` FROM contractor_grants WHERE id = ?`,
+			grantID,
+		))
+		if err != nil {
+			return err
+		}
+		if existing.Status != ContractorGrantActive {
+			return ErrNotFound
+		}
+
+		if _, err := tx.ExecContext(
+			ctx,
+			`UPDATE contractor_grants SET status = ?, revoked_at = ?, updated_at = ? WHERE id = ? AND status = ?`,
+			ContractorGrantRevoked, nowStr, nowStr, grantID, ContractorGrantActive,
+		); err != nil {
+			return fmt.Errorf("store: revoke contractor grant %q: %w", grantID, err)
+		}
+
+		if err := syncContractorSeatStatusTx(ctx, tx, existing.ContractorID, nowStr); err != nil {
+			return err
+		}
+
+		payload := map[string]any{
+			"ticket_id":      existing.TicketID,
+			"grant_ids":      []string{grantID},
+			"contractor_ids": []string{existing.ContractorID},
+			"revoked_at":     nowStr,
+		}
+		if strings.TrimSpace(reason) != "" {
+			payload["reason"] = reason
+		}
+		_, err = s.appendEventTx(ctx, tx, "contractor.grant_revoked", "ticket", existing.TicketID, actor, payload)
+		return err
+	})
 }
 
 // FinalizeContractorRevocation records the archive path on revoked grants and
@@ -514,6 +583,69 @@ func requireContractorSeatTx(ctx context.Context, tx *sql.Tx, seatID string) err
 	}
 	if kind != "contractor" {
 		return fmt.Errorf("%w: seat %q has kind %q, want contractor", ErrInvalidInput, seatID, kind)
+	}
+	return nil
+}
+
+func requireNoActiveGrantForTicketTx(ctx context.Context, tx *sql.Tx, ticketID string) error {
+	var existingID string
+	err := tx.QueryRowContext(
+		ctx,
+		`SELECT id FROM contractor_grants WHERE ticket_id = ? AND status = ? LIMIT 1`,
+		ticketID, ContractorGrantActive,
+	).Scan(&existingID)
+	if err == nil {
+		return fmt.Errorf("%w: ticket %q already has active grant %q", ErrConflict, ticketID, existingID)
+	}
+	if !errors.Is(err, sql.ErrNoRows) {
+		return fmt.Errorf("store: check active contractor grant for %q: %w", ticketID, err)
+	}
+	return nil
+}
+
+func isActiveTicketUniqueErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := err.Error()
+	return strings.Contains(msg, "UNIQUE constraint failed: contractor_grants.ticket_id") ||
+		strings.Contains(msg, "idx_contractor_grants_active_ticket")
+}
+
+// syncContractorSeatStatusTx reconciles a contractor seat's status and
+// active_ticket_id with its remaining active contractor_grants rows.
+// When at least one active grant remains, the seat stays 'working' pointing at
+// the most recent active ticket; otherwise it resets to 'idle' with an empty
+// active_ticket_id while preserving all profile fields.
+func syncContractorSeatStatusTx(ctx context.Context, tx *sql.Tx, contractorID, nowStr string) error {
+	var remainingTicketID string
+	err := tx.QueryRowContext(
+		ctx,
+		`SELECT ticket_id FROM contractor_grants
+		 WHERE contractor_id = ? AND status = ?
+		 ORDER BY created_at DESC, id DESC
+		 LIMIT 1`,
+		contractorID, ContractorGrantActive,
+	).Scan(&remainingTicketID)
+	if err == nil {
+		if _, err := tx.ExecContext(
+			ctx,
+			`UPDATE seats SET status = 'working', active_ticket_id = ?, updated_at = ? WHERE id = ?`,
+			remainingTicketID, nowStr, contractorID,
+		); err != nil {
+			return fmt.Errorf("store: update contractor seat %q to active ticket %q: %w", contractorID, remainingTicketID, err)
+		}
+		return nil
+	}
+	if !errors.Is(err, sql.ErrNoRows) {
+		return fmt.Errorf("store: query remaining active grants for contractor %q: %w", contractorID, err)
+	}
+	if _, err := tx.ExecContext(
+		ctx,
+		`UPDATE seats SET status = 'idle', active_ticket_id = '', updated_at = ? WHERE id = ?`,
+		nowStr, contractorID,
+	); err != nil {
+		return fmt.Errorf("store: reset contractor seat %q to idle: %w", contractorID, err)
 	}
 	return nil
 }

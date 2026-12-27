@@ -156,7 +156,7 @@ func TestContractorGrantsMigrationAndLifecycle(t *testing.T) {
 		t.Fatalf("GetActiveContractorGrantByTicket = (%+v, %v), want cg-1", byTicket, err)
 	}
 
-	// Second active grant on the same ticket is rejected by the partial unique index.
+	// Second active grant on the same ticket is rejected with ErrConflict.
 	if _, err := st.CreateContractorGrant(ctx, ContractorGrant{
 		ID:               "cg-dup",
 		ContractorID:     "audio-1",
@@ -168,8 +168,8 @@ func TestContractorGrantsMigrationAndLifecycle(t *testing.T) {
 		Status:           ContractorGrantActive,
 		WorktreePath:     ".worktrees/contractor-CO-010",
 		ExpiresAt:        expires,
-	}, "boss"); err == nil {
-		t.Fatalf("expected duplicate active grant on same ticket to fail")
+	}, "boss"); !errors.Is(err, ErrConflict) {
+		t.Fatalf("duplicate active grant err = %v, want ErrConflict", err)
 	}
 
 	// Revoke grants for ticket resets seat to idle while keeping profile fields.
@@ -277,5 +277,126 @@ func TestPendingCEOContractorGrantAndApproval(t *testing.T) {
 	seatActive, err := st.GetSeat(ctx, "audio-1")
 	if err != nil || seatActive.Status != "working" || seatActive.ActiveTicketID != "CO-011" {
 		t.Fatalf("seatActive = (%+v, %v)", seatActive, err)
+	}
+}
+
+func TestRevokeContractorGrantsForTicket_MultiTicketKeepsSeatWorking(t *testing.T) {
+	ctx := context.Background()
+	st, _ := openTestStore(t)
+
+	if _, err := st.UpsertSeat(ctx, Seat{
+		ID:             "audio-1",
+		Role:           "audio-specialist",
+		Department:     "Media",
+		Kind:           "contractor",
+		Status:         "idle",
+		ConversationID: "conv-audio-multi",
+	}, "boss"); err != nil {
+		t.Fatal(err)
+	}
+	for _, tid := range []string{"CO-010", "CO-011"} {
+		if _, err := st.CreateTicket(ctx, Ticket{ID: tid, Title: "Ticket " + tid}, "boss"); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	exp := time.Now().UTC().Add(2 * time.Hour).Truncate(time.Microsecond)
+	if _, err := st.CreateContractorGrant(ctx, ContractorGrant{
+		ID:               "cg-10",
+		ContractorID:     "audio-1",
+		TicketID:         "CO-010",
+		TokenHash:        "hash-10",
+		ScopeGlobs:       []string{"assets/**"},
+		BudgetCeilingUSD: 15,
+		ApprovedBy:       "boss",
+		Status:           ContractorGrantActive,
+		WorktreePath:     ".worktrees/contractor-CO-010",
+		ExpiresAt:        exp,
+	}, "boss"); err != nil {
+		t.Fatalf("CreateContractorGrant(CO-010): %v", err)
+	}
+	if _, err := st.CreateContractorGrant(ctx, ContractorGrant{
+		ID:               "cg-11",
+		ContractorID:     "audio-1",
+		TicketID:         "CO-011",
+		TokenHash:        "hash-11",
+		ScopeGlobs:       []string{"assets/**"},
+		BudgetCeilingUSD: 20,
+		ApprovedBy:       "boss",
+		Status:           ContractorGrantActive,
+		WorktreePath:     ".worktrees/contractor-CO-011",
+		ExpiresAt:        exp,
+	}, "boss"); err != nil {
+		t.Fatalf("CreateContractorGrant(CO-011): %v", err)
+	}
+
+	// Closing the latest ticket (CO-011) must keep the seat working on CO-010.
+	if _, err := st.RevokeContractorGrantsForTicket(ctx, "CO-011", "system"); err != nil {
+		t.Fatalf("RevokeContractorGrantsForTicket(CO-011): %v", err)
+	}
+	seatMid, err := st.GetSeat(ctx, "audio-1")
+	if err != nil {
+		t.Fatalf("GetSeat after partial close: %v", err)
+	}
+	if seatMid.Status != "working" || seatMid.ActiveTicketID != "CO-010" ||
+		seatMid.Role != "audio-specialist" || seatMid.ConversationID != "conv-audio-multi" {
+		t.Fatalf("seat after partial close = %+v, want working on CO-010", seatMid)
+	}
+
+	// Closing the final remaining active ticket (CO-010) resets the seat to idle.
+	if _, err := st.RevokeContractorGrantsForTicket(ctx, "CO-010", "system"); err != nil {
+		t.Fatalf("RevokeContractorGrantsForTicket(CO-010): %v", err)
+	}
+	seatEnd, err := st.GetSeat(ctx, "audio-1")
+	if err != nil {
+		t.Fatalf("GetSeat after final close: %v", err)
+	}
+	if seatEnd.Status != "idle" || seatEnd.ActiveTicketID != "" ||
+		seatEnd.Role != "audio-specialist" || seatEnd.ConversationID != "conv-audio-multi" {
+		t.Fatalf("seat after final close = %+v, want idle with empty active_ticket_id", seatEnd)
+	}
+}
+
+func TestRevokeContractorGrantByID_ReconcilesSeatStatus(t *testing.T) {
+	ctx := context.Background()
+	st, _ := openTestStore(t)
+
+	if _, err := st.UpsertSeat(ctx, Seat{ID: "audio-1", Role: "audio", Kind: "contractor", Status: "idle"}, "boss"); err != nil {
+		t.Fatal(err)
+	}
+	for _, tid := range []string{"CO-010", "CO-011"} {
+		if _, err := st.CreateTicket(ctx, Ticket{ID: tid, Title: tid}, "boss"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	exp := time.Now().UTC().Add(time.Hour).Truncate(time.Microsecond)
+	for _, g := range []ContractorGrant{
+		{ID: "cg-a", ContractorID: "audio-1", TicketID: "CO-010", TokenHash: "h-a", ScopeGlobs: []string{"assets/**"}, ApprovedBy: "boss", Status: ContractorGrantActive, WorktreePath: ".worktrees/contractor-CO-010", ExpiresAt: exp},
+		{ID: "cg-b", ContractorID: "audio-1", TicketID: "CO-011", TokenHash: "h-b", ScopeGlobs: []string{"assets/**"}, ApprovedBy: "boss", Status: ContractorGrantActive, WorktreePath: ".worktrees/contractor-CO-011", ExpiresAt: exp},
+	} {
+		if _, err := st.CreateContractorGrant(ctx, g, "boss"); err != nil {
+			t.Fatalf("CreateContractorGrant(%s): %v", g.ID, err)
+		}
+	}
+
+	// Revoking cg-b must leave cg-a active and seat working on CO-010.
+	if err := st.RevokeContractorGrantByID(ctx, "cg-b", "boss", "worktree_setup_failed"); err != nil {
+		t.Fatalf("RevokeContractorGrantByID(cg-b): %v", err)
+	}
+	seat, err := st.GetSeat(ctx, "audio-1")
+	if err != nil || seat.Status != "working" || seat.ActiveTicketID != "CO-010" {
+		t.Fatalf("seat after revoking cg-b = (%+v, %v), want working on CO-010", seat, err)
+	}
+	// Revoking cg-b again returns ErrNotFound.
+	if err := st.RevokeContractorGrantByID(ctx, "cg-b", "boss", "retry"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("second RevokeContractorGrantByID(cg-b) = %v, want ErrNotFound", err)
+	}
+	// Revoking cg-a resets seat to idle.
+	if err := st.RevokeContractorGrantByID(ctx, "cg-a", "boss", "cleanup"); err != nil {
+		t.Fatalf("RevokeContractorGrantByID(cg-a): %v", err)
+	}
+	seatIdle, err := st.GetSeat(ctx, "audio-1")
+	if err != nil || seatIdle.Status != "idle" || seatIdle.ActiveTicketID != "" {
+		t.Fatalf("seat after revoking cg-a = (%+v, %v), want idle", seatIdle, err)
 	}
 }
