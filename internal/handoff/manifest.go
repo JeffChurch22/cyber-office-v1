@@ -1,0 +1,126 @@
+package handoff
+
+import (
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"time"
+
+	"gopkg.in/yaml.v3"
+)
+
+// Manifest is the locked handoff.yaml written to .office/handoff/<ticket>/.
+type Manifest struct {
+	HandoffID           string    `yaml:"handoff_id,omitempty"`
+	TicketID            string    `yaml:"ticket_id"`
+	SeatID              string    `yaml:"seat_id,omitempty"`
+	BaseGitSHA          string    `yaml:"base_git_sha"`
+	HeadSHA             string    `yaml:"head_sha"`
+	SpecVersion         string    `yaml:"spec_version"`
+	QACheckCmd          string    `yaml:"qa_check_cmd"`
+	StagedArtifactOrURL string    `yaml:"staged_artifact_or_url"`
+	DiffStat            string    `yaml:"diff_stat"`
+	PreReviewOK         bool      `yaml:"pre_review_ok,omitempty"`
+	SubmittedAt         time.Time `yaml:"submitted_at,omitempty"`
+}
+
+// Validate checks that every required manifest field is present and safe.
+func (m Manifest) Validate() error {
+	if strings.TrimSpace(m.TicketID) == "" {
+		return fmt.Errorf("%w: ticket_id", ErrMissingField)
+	}
+	if err := validateTicketID(m.TicketID); err != nil {
+		return err
+	}
+	if strings.TrimSpace(m.BaseGitSHA) == "" {
+		return fmt.Errorf("%w: base_git_sha", ErrMissingField)
+	}
+	if err := validateSHA("base_git_sha", m.BaseGitSHA); err != nil {
+		return err
+	}
+	if strings.TrimSpace(m.HeadSHA) == "" {
+		return fmt.Errorf("%w: head_sha", ErrMissingField)
+	}
+	if err := validateSHA("head_sha", m.HeadSHA); err != nil {
+		return err
+	}
+	if strings.TrimSpace(m.SpecVersion) == "" {
+		return fmt.Errorf("%w: spec_version", ErrMissingField)
+	}
+	if strings.TrimSpace(m.QACheckCmd) == "" {
+		return fmt.Errorf("%w: qa_check_cmd", ErrMissingField)
+	}
+	if strings.TrimSpace(m.StagedArtifactOrURL) == "" {
+		return fmt.Errorf("%w: staged_artifact_or_url", ErrMissingField)
+	}
+	if strings.TrimSpace(m.DiffStat) == "" {
+		return fmt.Errorf("%w: diff_stat", ErrMissingField)
+	}
+	return nil
+}
+
+// MarshalYAML encodes the manifest after validating all required fields.
+func (m Manifest) MarshalYAML() ([]byte, error) {
+	if err := m.Validate(); err != nil {
+		return nil, err
+	}
+	raw, err := yaml.Marshal(m)
+	if err != nil {
+		return nil, fmt.Errorf("handoff: marshal manifest: %w", err)
+	}
+	return raw, nil
+}
+
+// ReadManifest loads and validates a handoff.yaml file from disk.
+func ReadManifest(path string) (Manifest, error) {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return Manifest{}, fmt.Errorf("handoff: read manifest %q: %w", path, err)
+	}
+	var m Manifest
+	if err := yaml.Unmarshal(raw, &m); err != nil {
+		return Manifest{}, fmt.Errorf("handoff: parse manifest %q: %w", path, err)
+	}
+	if err := m.Validate(); err != nil {
+		return Manifest{}, err
+	}
+	return m, nil
+}
+
+// writeManifestAtomic writes raw YAML bytes to dest via a temp file in the same
+// directory so readers never observe a partially written handoff.yaml.
+func writeManifestAtomic(dest string, data []byte) error {
+	dir := filepath.Dir(dest)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return fmt.Errorf("handoff: create tray dir %q: %w", dir, err)
+	}
+	tmp, err := os.CreateTemp(dir, ".handoff-*.yaml.tmp")
+	if err != nil {
+		return fmt.Errorf("handoff: create temp manifest: %w", err)
+	}
+	tmpName := tmp.Name()
+	cleanup := func(writeErr error) error {
+		_ = tmp.Close()
+		_ = os.Remove(tmpName)
+		return writeErr
+	}
+	if err := tmp.Chmod(0o644); err != nil {
+		return cleanup(fmt.Errorf("handoff: chmod temp manifest: %w", err))
+	}
+	if _, err := tmp.Write(data); err != nil {
+		return cleanup(fmt.Errorf("handoff: write temp manifest: %w", err))
+	}
+	if err := tmp.Sync(); err != nil {
+		return cleanup(fmt.Errorf("handoff: sync temp manifest: %w", err))
+	}
+	if err := tmp.Close(); err != nil {
+		_ = os.Remove(tmpName)
+		return fmt.Errorf("handoff: close temp manifest: %w", err)
+	}
+	if err := os.Rename(tmpName, dest); err != nil {
+		_ = os.Remove(tmpName)
+		return fmt.Errorf("handoff: rename manifest into place: %w", err)
+	}
+	return nil
+}
