@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 
 	"github.com/jbrinkman/kairon/internal/acp"
@@ -272,7 +273,7 @@ func (a *PathAuthorizer) authorizeWorktree(ctx context.Context, op acp.FileOp, p
 	}
 
 	subRel := strings.Join(parts[2:], "/")
-	if matchAnyGlob(a.forbiddenGlobs, subRel) {
+	if matchAnyForbiddenGlob(a.forbiddenGlobs, subRel) {
 		return deny("%q matches a forbidden path pattern", rawPath)
 	}
 
@@ -465,7 +466,7 @@ func (a *PathAuthorizer) AuthorizeToolCall(ctx context.Context, call ToolCall) e
 				return deny("relative path %q requires an absolute cwd", rawPath)
 			}
 			// Concatenate raw so filepath.Join does not collapse symlink/.. before ResolveRealPath.
-			target = strings.TrimRight(call.Cwd, "/\\") + string(filepath.Separator) + rawPath
+			target = call.Cwd + string(filepath.Separator) + rawPath
 		}
 		if err := a.AuthorizePath(ctx, op, target); err != nil {
 			return err
@@ -514,6 +515,19 @@ func copyValidatedGlobs(patterns []string) ([]string, error) {
 func matchAnyGlob(patterns []string, target string) bool {
 	for _, pat := range patterns {
 		if MatchGlob(pat, target) {
+			return true
+		}
+	}
+	return false
+}
+
+func matchAnyForbiddenGlob(patterns []string, target string) bool {
+	return matchAnyGlobForOS(patterns, target, runtime.GOOS == "windows" || runtime.GOOS == "darwin")
+}
+
+func matchAnyGlobForOS(patterns []string, target string, caseInsensitive bool) bool {
+	for _, pat := range patterns {
+		if matchGlobCase(pat, target, caseInsensitive) {
 			return true
 		}
 	}

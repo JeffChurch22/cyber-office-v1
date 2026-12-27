@@ -3,7 +3,6 @@ package territory
 import (
 	"context"
 	"errors"
-	"fmt"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -444,6 +443,17 @@ func TestPreToolHook_AuthorizeToolCall(t *testing.T) {
 				Paths:    []string{"hook-link-dir/../outside/secret.txt"},
 			}), false, "AuthorizeToolCall relative symlink+dotdot")
 		})
+		t.Run("trailing_backslash_cwd_not_trimmed_on_posix", func(t *testing.T) {
+			backslashDir := filepath.Join(wt, `internal\`)
+			if err := os.MkdirAll(backslashDir, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			assertDenied(t, lead.AuthorizeToolCall(ctx, ToolCall{
+				ToolName: "read_file",
+				Cwd:      backslashDir,
+				Paths:    []string{"note.txt"},
+			}), false, "AuthorizeToolCall trailing backslash cwd")
+		})
 	}
 }
 
@@ -665,7 +675,7 @@ func TestConcurrentAuthorizePathRaceFree(t *testing.T) {
 				}
 				if err := lead.AuthorizeToolCall(context.Background(), ToolCall{
 					ToolName: "write_file",
-					Paths:    []string{fmt.Sprintf("%s", wtFile)},
+					Paths:    []string{wtFile},
 				}); err != nil {
 					t.Errorf("g%d/%d wtFile: %v", id, j, err)
 				}

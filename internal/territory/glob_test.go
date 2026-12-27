@@ -100,4 +100,7 @@ func TestMatchGlobCaseSensitivity(t *testing.T) {
 	if matchGlobCase("INTERNAL/**", "internal/guard.go", false) {
 		t.Fatalf("expected case-sensitive prefix match to return false")
 	}
+	if !matchAnyGlobForOS([]string{"**/.env*"}, "app/.ENV.LOCAL", true) {
+		t.Fatalf("expected case-insensitive forbidden glob helper to match on Windows/macOS")
+	}
 }
