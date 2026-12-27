@@ -16,6 +16,12 @@ const maxSymlinkDepth = 40
 // Windows directory junctions), and resolves OS-level aliases on the deepest
 // existing prefix via filepath.EvalSymlinks.
 func ResolveRealPath(raw string) (string, error) {
+	return resolveRealPath(raw, "")
+}
+
+// resolveRealPath implements ResolveRealPath and, when denySymlinkUnder is
+// non-empty, fails closed if any symlink is encountered inside denySymlinkUnder.
+func resolveRealPath(raw, denySymlinkUnder string) (string, error) {
 	if raw == "" {
 		return "", deny("empty path")
 	}
@@ -49,6 +55,15 @@ func ResolveRealPath(raw string) (string, error) {
 			return "", deny("unsupported reparse point or irregular path component %q in %q", next, raw)
 		}
 		if err == nil && info.Mode()&os.ModeSymlink != 0 {
+			if denySymlinkUnder != "" {
+				curCanon, canonErr := evalExistingPrefix(filepath.Clean(cur))
+				if canonErr != nil {
+					return "", canonErr
+				}
+				if _, within := isWithinRoot(denySymlinkUnder, curCanon); within {
+					return "", deny("refusing symlink %q inside workspace root", next)
+				}
+			}
 			symlinkCount++
 			if symlinkCount > maxSymlinkDepth {
 				return "", deny("too many symlink levels in %q", raw)
@@ -57,15 +72,12 @@ func ResolveRealPath(raw string) (string, error) {
 			if readErr != nil {
 				return "", deny("reading symlink %q: %v", next, readErr)
 			}
-			if filepath.IsAbs(target) {
-				targetVol := filepath.VolumeName(target)
-				cur = targetVol + string(filepath.Separator)
-				targetParts := splitPathSegments(target[len(targetVol):])
-				parts = append(targetParts, parts...)
-			} else {
-				targetParts := splitPathSegments(target)
-				parts = append(targetParts, parts...)
+			nextCur, targetParts, targetErr := resolveSymlinkTarget(cur, target, runtime.GOOS == "windows")
+			if targetErr != nil {
+				return "", targetErr
 			}
+			cur = nextCur
+			parts = append(targetParts, parts...)
 			continue
 		}
 		if err == nil || errors.Is(err, os.ErrNotExist) {
@@ -102,6 +114,46 @@ func evalExistingPrefix(p string) (string, error) {
 		suffix = append(suffix, filepath.Base(cur))
 		cur = parent
 	}
+}
+
+// resolveSymlinkTarget interprets a symlink target relative to cur.
+// On Windows it fails closed on NT/device/verbatim prefixes (\??\, \\?\, \\.\),
+// UNC targets (\\server\share), drive-less volume-rooted targets (\foo, /foo),
+// and drive-relative targets (D:foo).
+func resolveSymlinkTarget(cur, target string, isWindows bool) (string, []string, error) {
+	if target == "" {
+		return "", nil, deny("empty symlink target")
+	}
+	if strings.ContainsRune(target, '\x00') {
+		return "", nil, deny("symlink target contains NUL byte")
+	}
+
+	if isWindows {
+		norm := strings.ReplaceAll(target, "/", `\`)
+		if strings.HasPrefix(norm, `\??\`) || norm == `\??` ||
+			strings.HasPrefix(norm, `\\?\`) || norm == `\\?` ||
+			strings.HasPrefix(norm, `\\.\`) || norm == `\\.` {
+			return "", nil, deny("unsupported NT or device symlink target %q", target)
+		}
+		if strings.HasPrefix(norm, `\\`) {
+			return "", nil, deny("unsupported UNC symlink target %q", target)
+		}
+		if strings.HasPrefix(norm, `\`) {
+			return "", nil, deny("unsupported volume-rooted symlink target %q", target)
+		}
+		if hasWindowsDrivePrefix(norm) {
+			if len(norm) < 3 || norm[2] != '\\' {
+				return "", nil, deny("unsupported drive-relative symlink target %q", target)
+			}
+			return norm[:2] + `\`, strings.Split(norm[2:], `\`), nil
+		}
+		return cur, strings.Split(norm, `\`), nil
+	}
+
+	if strings.HasPrefix(target, "/") {
+		return "/", strings.Split(target, "/"), nil
+	}
+	return cur, strings.Split(target, "/"), nil
 }
 
 // splitPathSegments splits a path suffix on the OS separator (and '/' on Windows).

@@ -352,14 +352,22 @@ func (a *PathAuthorizer) authorizeHandoff(ctx context.Context, op acp.FileOp, pa
 	return nil
 }
 
-// OpenRootFor opens an os.Root anchored at resolved's territory zone folder
-// (or WorkspaceRoot when the zone folder does not exist yet, such as a first
-// write into a new ticket's handoff tray). Implements acp.RootConfiningAuthorizer.
+// OpenRootFor opens an os.Root anchored at resolved's deepest existing
+// territory zone folder (or WorkspaceRoot when the zone folder does not exist
+// yet, such as a first write into a new ticket's handoff tray). It canonicalizes
+// resolved first, rejects symlinks inside WorkspaceRoot, and descends from
+// WorkspaceRoot one segment at a time via os.Root.Lstat + os.Root.OpenRoot so
+// ancestor symlink swaps cannot escape WorkspaceRoot. Implements
+// acp.RootConfiningAuthorizer.
 func (a *PathAuthorizer) OpenRootFor(resolved string) (*os.Root, string, error) {
 	if a == nil {
 		return nil, "", deny("no territory authorizer configured")
 	}
-	rel, ok := isWithinRoot(a.workspaceRoot, resolved)
+	canon, err := resolveRealPath(resolved, a.workspaceRoot)
+	if err != nil {
+		return nil, "", err
+	}
+	rel, ok := isWithinRoot(a.workspaceRoot, canon)
 	if !ok || rel == "" {
 		return nil, "", deny("%q is outside workspace root", resolved)
 	}
@@ -377,28 +385,43 @@ func (a *PathAuthorizer) OpenRootFor(resolved string) (*os.Root, string, error) 
 		return nil, "", deny("%q is outside allowed territory zones", resolved)
 	}
 
-	for depth := len(zoneParts); depth >= 0; depth-- {
-		candidate := a.workspaceRoot
-		if depth > 0 {
-			candidate = filepath.Join(append([]string{a.workspaceRoot}, zoneParts[:depth]...)...)
-		}
-		info, err := os.Lstat(candidate)
-		if err == nil {
-			if info.Mode()&os.ModeSymlink != 0 || info.Mode()&os.ModeIrregular != 0 || !info.IsDir() {
-				return nil, "", deny("territory root %q is not a real directory", candidate)
-			}
-			root, openErr := os.OpenRoot(candidate)
-			if openErr != nil {
-				return nil, "", fmt.Errorf("opening territory root: %w", openErr)
-			}
-			subRel := filepath.FromSlash(strings.Join(parts[depth:], "/"))
-			return root, subRel, nil
-		}
-		if !errors.Is(err, os.ErrNotExist) {
-			return nil, "", deny("inspecting territory root %q: %v", candidate, err)
-		}
+	wsInfo, err := os.Lstat(a.workspaceRoot)
+	if err != nil {
+		return nil, "", deny("inspecting workspace root %q: %v", a.workspaceRoot, err)
 	}
-	return nil, "", deny("no existing territory root for %q", resolved)
+	if wsInfo.Mode()&os.ModeSymlink != 0 || wsInfo.Mode()&os.ModeIrregular != 0 || !wsInfo.IsDir() {
+		return nil, "", deny("workspace root %q is not a real directory", a.workspaceRoot)
+	}
+
+	curRoot, err := os.OpenRoot(a.workspaceRoot)
+	if err != nil {
+		return nil, "", fmt.Errorf("opening workspace root: %w", err)
+	}
+
+	for depth, seg := range zoneParts {
+		info, statErr := curRoot.Lstat(seg)
+		if errors.Is(statErr, os.ErrNotExist) {
+			subRel := filepath.FromSlash(strings.Join(parts[depth:], "/"))
+			return curRoot, subRel, nil
+		}
+		if statErr != nil {
+			_ = curRoot.Close()
+			return nil, "", deny("inspecting territory root segment %q: %v", seg, statErr)
+		}
+		if info.Mode()&os.ModeSymlink != 0 || info.Mode()&os.ModeIrregular != 0 || !info.IsDir() {
+			_ = curRoot.Close()
+			return nil, "", deny("territory root segment %q is not a real directory", seg)
+		}
+		nextRoot, openErr := curRoot.OpenRoot(seg)
+		_ = curRoot.Close()
+		if openErr != nil {
+			return nil, "", deny("opening territory root segment %q: %v", seg, openErr)
+		}
+		curRoot = nextRoot
+	}
+
+	subRel := filepath.FromSlash(strings.Join(parts[len(zoneParts):], "/"))
+	return curRoot, subRel, nil
 }
 
 // AuthorizeToolCall verifies every path touched by a pre-tool hook invocation.
@@ -435,6 +458,9 @@ func (a *PathAuthorizer) AuthorizeToolCall(ctx context.Context, call ToolCall) e
 		}
 		target := rawPath
 		if !filepath.IsAbs(target) {
+			if hasRootOrVolumePrefix(rawPath) {
+				return deny("path %q is rooted or drive-relative and cannot be joined onto cwd", rawPath)
+			}
 			if call.Cwd == "" || !filepath.IsAbs(call.Cwd) {
 				return deny("relative path %q requires an absolute cwd", rawPath)
 			}
@@ -446,6 +472,19 @@ func (a *PathAuthorizer) AuthorizeToolCall(ctx context.Context, call ToolCall) e
 		}
 	}
 	return nil
+}
+
+func hasRootOrVolumePrefix(p string) bool {
+	if p == "" {
+		return false
+	}
+	if p[0] == '/' || p[0] == '\\' {
+		return true
+	}
+	if filepath.VolumeName(p) != "" {
+		return true
+	}
+	return hasWindowsDrivePrefix(p)
 }
 
 func validateSegment(field, value string) error {

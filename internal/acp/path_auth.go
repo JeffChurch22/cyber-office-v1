@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 )
 
@@ -137,15 +138,12 @@ func resolvePath(raw string) (string, error) {
 			if readErr != nil {
 				return "", fmt.Errorf("%w: reading symlink %q: %v", ErrPathDenied, next, readErr)
 			}
-			if filepath.IsAbs(target) {
-				targetVol := filepath.VolumeName(target)
-				cur = targetVol + string(filepath.Separator)
-				targetParts := splitPathSegments(target[len(targetVol):])
-				parts = append(targetParts, parts...)
-			} else {
-				targetParts := splitPathSegments(target)
-				parts = append(targetParts, parts...)
+			nextCur, targetParts, targetErr := resolveSymlinkTarget(cur, target, runtime.GOOS == "windows")
+			if targetErr != nil {
+				return "", targetErr
 			}
+			cur = nextCur
+			parts = append(targetParts, parts...)
 			continue
 		}
 		if err == nil || errors.Is(err, os.ErrNotExist) {
@@ -156,6 +154,55 @@ func resolvePath(raw string) (string, error) {
 	}
 
 	return filepath.Clean(cur), nil
+}
+
+// resolveSymlinkTarget interprets a symlink target relative to cur.
+// On Windows it fails closed on NT/device/verbatim prefixes (\??\, \\?\, \\.\),
+// UNC targets (\\server\share), drive-less volume-rooted targets (\foo, /foo),
+// and drive-relative targets (D:foo).
+func resolveSymlinkTarget(cur, target string, isWindows bool) (string, []string, error) {
+	if target == "" {
+		return "", nil, fmt.Errorf("%w: empty symlink target", ErrPathDenied)
+	}
+	if strings.ContainsRune(target, '\x00') {
+		return "", nil, fmt.Errorf("%w: symlink target contains NUL byte", ErrPathDenied)
+	}
+
+	if isWindows {
+		norm := strings.ReplaceAll(target, "/", `\`)
+		if strings.HasPrefix(norm, `\??\`) || norm == `\??` ||
+			strings.HasPrefix(norm, `\\?\`) || norm == `\\?` ||
+			strings.HasPrefix(norm, `\\.\`) || norm == `\\.` {
+			return "", nil, fmt.Errorf("%w: unsupported NT or device symlink target %q", ErrPathDenied, target)
+		}
+		if strings.HasPrefix(norm, `\\`) {
+			return "", nil, fmt.Errorf("%w: unsupported UNC symlink target %q", ErrPathDenied, target)
+		}
+		if strings.HasPrefix(norm, `\`) {
+			return "", nil, fmt.Errorf("%w: unsupported volume-rooted symlink target %q", ErrPathDenied, target)
+		}
+		if hasWindowsDrivePrefix(norm) {
+			if len(norm) < 3 || norm[2] != '\\' {
+				return "", nil, fmt.Errorf("%w: unsupported drive-relative symlink target %q", ErrPathDenied, target)
+			}
+			return norm[:2] + `\`, strings.Split(norm[2:], `\`), nil
+		}
+		return cur, strings.Split(norm, `\`), nil
+	}
+
+	if strings.HasPrefix(target, "/") {
+		return "/", strings.Split(target, "/"), nil
+	}
+	return cur, strings.Split(target, "/"), nil
+}
+
+func hasWindowsDrivePrefix(p string) bool {
+	if len(p) < 2 {
+		return false
+	}
+	ch := p[0]
+	isLetter := (ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z')
+	return isLetter && p[1] == ':'
 }
 
 // splitPathSegments splits a path suffix on the OS separator (and '/' on Windows).

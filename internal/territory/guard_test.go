@@ -447,6 +447,157 @@ func TestPreToolHook_AuthorizeToolCall(t *testing.T) {
 	}
 }
 
+func TestAuthorizeToolCall_DeniesRootedAndDriveRelativePaths(t *testing.T) {
+	ws, _ := setupOfficeFixture(t)
+	ctx := context.Background()
+	wt := filepath.Join(ws, ".worktrees", "CO-008")
+
+	lead := mustAuth(t, Policy{
+		WorkspaceRoot: ws,
+		SeatID:        "backend-lead",
+		Role:          RoleLead,
+		ActiveTickets: []string{"CO-008"},
+		ReadGlobs:     []string{"**"},
+		WriteGlobs:    []string{"**"},
+	})
+
+	cases := []struct {
+		name string
+		path string
+	}{
+		{"backslash_rooted", `\Windows\System32\drivers\etc\hosts`},
+		{"slash_rooted", `/etc/passwd`},
+		{"drive_relative_other", `D:secret.txt`},
+		{"drive_relative_c", `C:secret.txt`},
+		{"drive_relative_lower", `c:notes.md`},
+		{"drive_only", `C:`},
+		{"nt_native_path", `\??\C:\Windows\win.ini`},
+		{"unc_fragment", `\\server`},
+		{"windows_abs_path", `C:\outside\secret.txt`},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			assertDenied(t, lead.AuthorizeToolCall(ctx, ToolCall{
+				ToolName: "read_file",
+				Cwd:      wt,
+				Paths:    []string{tc.path},
+			}), false, "read "+tc.name)
+			assertDenied(t, lead.AuthorizeToolCall(ctx, ToolCall{
+				ToolName: "write_file",
+				Cwd:      wt,
+				Paths:    []string{tc.path},
+			}), false, "write "+tc.name)
+		})
+	}
+}
+
+func TestOpenRootFor_RejectsAncestorSymlinkSwap(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX symlink swap test runs on Linux/macOS")
+	}
+
+	t.Run("ancestor_symlink_outside_workspace", func(t *testing.T) {
+		ws, outsideDir := setupOfficeFixture(t)
+		escapedTicketDir := filepath.Join(outsideDir, "CO-008")
+		if err := os.MkdirAll(escapedTicketDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(escapedTicketDir, "secret.txt"), []byte("ESCAPED"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		lead := mustAuth(t, Policy{
+			WorkspaceRoot: ws,
+			SeatID:        "backend-lead",
+			Role:          RoleLead,
+			ActiveTickets: []string{"CO-008"},
+		})
+
+		// Swap .office/handoff to a symlink pointing outside the workspace.
+		handoffRoot := filepath.Join(ws, ".office", "handoff")
+		if err := os.RemoveAll(handoffRoot); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(outsideDir, handoffRoot); err != nil {
+			t.Fatal(err)
+		}
+
+		root, rel, err := lead.OpenRootFor(filepath.Join(handoffRoot, "CO-008", "secret.txt"))
+		if root != nil {
+			_ = root.Close()
+			t.Fatalf("OpenRootFor unexpectedly succeeded with root=%q rel=%q", root.Name(), rel)
+		}
+		assertDenied(t, err, false, "OpenRootFor ancestor symlink outside workspace")
+	})
+
+	t.Run("ancestor_symlink_to_peer_zone_inside_workspace", func(t *testing.T) {
+		ws, _ := setupOfficeFixture(t)
+		peerDir := filepath.Join(ws, ".office", "desks", "frontend-lead")
+		if err := os.MkdirAll(filepath.Join(peerDir, "CO-008"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(peerDir, "CO-008", "secret.txt"), []byte("PEER_SECRET"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		lead := mustAuth(t, Policy{
+			WorkspaceRoot: ws,
+			SeatID:        "backend-lead",
+			Role:          RoleLead,
+			ActiveTickets: []string{"CO-008"},
+		})
+
+		// Swap .office/handoff to a symlink pointing to a peer desk inside the workspace.
+		handoffRoot := filepath.Join(ws, ".office", "handoff")
+		if err := os.RemoveAll(handoffRoot); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(peerDir, handoffRoot); err != nil {
+			t.Fatal(err)
+		}
+
+		root, rel, err := lead.OpenRootFor(filepath.Join(handoffRoot, "CO-008", "secret.txt"))
+		if root != nil {
+			_ = root.Close()
+			t.Fatalf("OpenRootFor unexpectedly succeeded with root=%q rel=%q", root.Name(), rel)
+		}
+		assertDenied(t, err, false, "OpenRootFor ancestor symlink to peer zone")
+	})
+
+	t.Run("canonicalizes_workspace_prefix_alias", func(t *testing.T) {
+		ws, _ := setupOfficeFixture(t)
+		wsAlias := filepath.Join(t.TempDir(), "ws-alias")
+		if err := os.Symlink(ws, wsAlias); err != nil {
+			t.Fatal(err)
+		}
+		canonWS, err := ResolveRealPath(ws)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		lead := mustAuth(t, Policy{
+			WorkspaceRoot: ws,
+			SeatID:        "backend-lead",
+			Role:          RoleLead,
+			ActiveTickets: []string{"CO-008"},
+		})
+
+		aliasedTarget := filepath.Join(wsAlias, ".office", "handoff", "CO-008", "handoff.yaml")
+		root, rel, err := lead.OpenRootFor(aliasedTarget)
+		if err != nil {
+			t.Fatalf("OpenRootFor(aliased workspace prefix): %v", err)
+		}
+		gotRoot := root.Name()
+		_ = root.Close()
+
+		wantRoot := filepath.Join(canonWS, ".office", "handoff", "CO-008")
+		if gotRoot != wantRoot || rel != "handoff.yaml" {
+			t.Fatalf("OpenRootFor = (%q, %q), want (%q, %q)", gotRoot, rel, wantRoot, "handoff.yaml")
+		}
+	})
+}
+
 func TestPolicyValidationAndNilFailClosed(t *testing.T) {
 	ws, _ := setupOfficeFixture(t)
 	filePath := filepath.Join(ws, "src", "main.go")
