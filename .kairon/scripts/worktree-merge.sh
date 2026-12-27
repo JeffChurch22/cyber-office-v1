@@ -53,25 +53,72 @@ fi
 if git merge "$MERGE_TARGET" --no-ff -m "$MERGE_MSG"; then
     echo -e "${GREEN}✓ Merge successful${NC}"
 
+    EXPECTED_SHA="$MERGE_SHA"
+    if [ -z "$EXPECTED_SHA" ]; then
+        EXPECTED_SHA=$(git rev-parse --verify --quiet "HEAD^2^{commit}" 2>/dev/null || true)
+    fi
     CURRENT_BRANCH_SHA=$(git rev-parse --verify --quiet "refs/heads/${BRANCH_NAME}^{commit}" 2>/dev/null || true)
-    if [ -n "$MERGE_SHA" ] && [ -n "$CURRENT_BRANCH_SHA" ] && [ "$CURRENT_BRANCH_SHA" != "$MERGE_SHA" ]; then
-        echo -e "${YELLOW}Warning: Branch ${BRANCH_NAME} moved to ${CURRENT_BRANCH_SHA} (merged ${MERGE_SHA}); preserving worktree and branch.${NC}"
+    if [ -n "$EXPECTED_SHA" ] && [ -n "$CURRENT_BRANCH_SHA" ] && [ "$CURRENT_BRANCH_SHA" != "$EXPECTED_SHA" ]; then
+        echo -e "${YELLOW}Warning: Branch ${BRANCH_NAME} moved to ${CURRENT_BRANCH_SHA} (merged ${EXPECTED_SHA}); preserving worktree and branch.${NC}"
     else
-        # Remove worktree without --force so uncommitted builder files are never destroyed.
-        WORKTREE_KEPT=0
+        HAS_WORKTREE=0
         if [ -d "$WORKTREE_PATH" ] && git worktree list --porcelain | grep -qxF "worktree ${FULL_WORKTREE_PATH}"; then
-            if git worktree remove "$WORKTREE_PATH" 2>/dev/null; then
-                echo -e "${GREEN}✓ Worktree removed${NC}"
-            else
-                WORKTREE_KEPT=1
+            HAS_WORKTREE=1
+        fi
+
+        CAN_CLEANUP=1
+        if [ "$HAS_WORKTREE" -eq 1 ]; then
+            if [ -n "$(git -C "$WORKTREE_PATH" status --porcelain 2>/dev/null)" ]; then
+                CAN_CLEANUP=0
                 echo -e "${YELLOW}Warning: Worktree ${WORKTREE_PATH} has uncommitted changes; preserving worktree and branch.${NC}"
+            elif [ -n "$EXPECTED_SHA" ]; then
+                WT_HEAD=$(git -C "$WORKTREE_PATH" rev-parse --verify --quiet "HEAD^{commit}" 2>/dev/null || true)
+                if [ "$WT_HEAD" != "$EXPECTED_SHA" ]; then
+                    CAN_CLEANUP=0
+                    echo -e "${YELLOW}Warning: Worktree ${WORKTREE_PATH} HEAD moved to ${WT_HEAD} (merged ${EXPECTED_SHA}); preserving worktree and branch.${NC}"
+                fi
             fi
         fi
 
-        # Delete branch only when worktree cleanup succeeded (or worktree was absent).
-        if [ "$WORKTREE_KEPT" -eq 0 ] && [ -n "$CURRENT_BRANCH_SHA" ]; then
-            if git branch -d "$BRANCH_NAME" 2>/dev/null; then
-                echo -e "${GREEN}✓ Branch ${BRANCH_NAME} deleted${NC}"
+        if [ "$CAN_CLEANUP" -eq 1 ]; then
+            BRANCH_DELETED=0
+            if [ -n "$CURRENT_BRANCH_SHA" ]; then
+                DELETE_OLD_SHA="${EXPECTED_SHA:-$CURRENT_BRANCH_SHA}"
+                # Atomic compare-and-delete: fails immediately if a concurrent
+                # builder commit advanced refs/heads/<branch> past DELETE_OLD_SHA.
+                if git update-ref -d "refs/heads/${BRANCH_NAME}" "$DELETE_OLD_SHA" 2>/dev/null; then
+                    BRANCH_DELETED=1
+                else
+                    CAN_CLEANUP=0
+                    echo -e "${YELLOW}Warning: Branch ${BRANCH_NAME} advanced concurrently (expected ${DELETE_OLD_SHA}); preserving worktree and branch.${NC}"
+                fi
+            fi
+
+            if [ "$CAN_CLEANUP" -eq 1 ]; then
+                if [ "$HAS_WORKTREE" -eq 1 ]; then
+                    # Detach the worktree HEAD to the exact merged SHA after the
+                    # atomic branch delete so git worktree remove (without --force)
+                    # evaluates cleanliness against the merged tree rather than an
+                    # unborn ref, while still protecting locked or dirty checkouts.
+                    if [ "$BRANCH_DELETED" -eq 1 ]; then
+                        git -C "$WORKTREE_PATH" update-ref --no-deref HEAD "$DELETE_OLD_SHA" 2>/dev/null || true
+                    fi
+                    if git worktree remove "$WORKTREE_PATH" 2>/dev/null; then
+                        echo -e "${GREEN}✓ Worktree removed${NC}"
+                        if [ "$BRANCH_DELETED" -eq 1 ]; then
+                            echo -e "${GREEN}✓ Branch ${BRANCH_NAME} deleted${NC}"
+                        fi
+                    else
+                        if [ "$BRANCH_DELETED" -eq 1 ]; then
+                            # Restore branch atomically only if still absent and re-attach HEAD.
+                            git update-ref "refs/heads/${BRANCH_NAME}" "$DELETE_OLD_SHA" "" 2>/dev/null || true
+                            git -C "$WORKTREE_PATH" symbolic-ref HEAD "refs/heads/${BRANCH_NAME}" 2>/dev/null || true
+                        fi
+                        echo -e "${YELLOW}Warning: Worktree ${WORKTREE_PATH} could not be cleanly removed (dirty or locked); preserving worktree and branch.${NC}"
+                    fi
+                elif [ "$BRANCH_DELETED" -eq 1 ]; then
+                    echo -e "${GREEN}✓ Branch ${BRANCH_NAME} deleted${NC}"
+                fi
             fi
         fi
     fi

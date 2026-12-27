@@ -22,4 +22,5 @@ var (
 	ErrCEOOnly          = store.ErrCEOOnly
 	ErrMergeConflict    = errors.New("handoff: merge failed")
 	ErrWorktreeNotFound = errors.New("handoff: worktree not found")
+	ErrWorktreeExists   = errors.New("handoff: worktree or branch already exists")
 )

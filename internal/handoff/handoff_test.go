@@ -1099,12 +1099,9 @@ func TestCleanupWorktrees_CleansCrashedAndOrphanWorktreesPreservingHandoffHistor
 		t.Fatalf("simulate vanished worktree dir: %v", err)
 	}
 
-	// 5. Create an orphan unregistered directory inside .worktrees/ from a mid-create crash.
+	// 5. Create an empty orphan unregistered directory inside .worktrees/ from a mid-create crash.
 	orphanDir := filepath.Join(f.local, ".worktrees", "crashed-orphan")
 	if err := os.MkdirAll(orphanDir, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(orphanDir, "partial.tmp"), []byte("crash"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 
@@ -1979,4 +1976,705 @@ func TestSubmit_CrossInstanceAtomicLock(t *testing.T) {
 	if len(rows) != 1 {
 		t.Fatalf("expected exactly 1 handoff row in SQLite, got %d", len(rows))
 	}
+}
+
+func TestBaseBranch_RejectsNonLocalRefsAndVerifiesLocalBranchMoved(t *testing.T) {
+	f := newHandoffFixture(t)
+	ctx := context.Background()
+
+	// 1. NewService rejects non-local refs as DefaultBaseBranch.
+	badBranches := []string{"HEAD", "head", "@", "origin/main", "refs/heads/main", "refs/remotes/origin/main", "remotes/origin/main"}
+	for _, b := range badBranches {
+		if _, err := NewService(Config{
+			RepoRoot:          f.local,
+			Store:             f.store,
+			ScriptsDir:        f.scriptsDir,
+			DefaultBaseBranch: b,
+			Env:               f.env,
+		}); !errors.Is(err, ErrInvalidConfig) {
+			t.Fatalf("NewService(DefaultBaseBranch=%q) err = %v, want ErrInvalidConfig", b, err)
+		}
+		if _, err := f.svc.CreateWorktree(ctx, "CO-009", b, "backend-lead"); !errors.Is(err, ErrInvalidInput) {
+			t.Fatalf("CreateWorktree(baseBranch=%q) err = %v, want ErrInvalidInput", b, err)
+		}
+	}
+
+	// 2. Prepare a valid approved handoff on CO-009.
+	wt, err := f.svc.CreateWorktree(ctx, "CO-009", "main", "backend-lead")
+	if err != nil {
+		t.Fatalf("CreateWorktree: %v", err)
+	}
+	sha := f.commitFile(wt.Path, "local_base.txt", "ok\n", "commit")
+	sub, err := f.svc.Submit(ctx, SubmitRequest{
+		TicketID:            "CO-009",
+		SeatID:              "backend-lead",
+		BaseGitSHA:          wt.BaseGitSHA,
+		SpecVersion:         "v1",
+		QACheckCmd:          "go test ./...",
+		StagedArtifactOrURL: "https://example.invalid/pr/201",
+	})
+	if err != nil {
+		t.Fatalf("Submit: %v", err)
+	}
+	if _, err := f.store.RecordQAVerdict(ctx, store.QAVerdict{
+		ID:             "v-base-check",
+		HandoffID:      sub.Handoff.ID,
+		TicketID:       "CO-009",
+		HeadSHA:        sha,
+		Verdict:        "PASS",
+		ReviewerSeatID: "qa-verifier",
+		Summary:        "pass",
+	}, "qa-verifier"); err != nil {
+		t.Fatal(err)
+	}
+
+	// Add a non-origin remote ref "upstream/main" to verify non-existent local refs fail closed too.
+	f.git(f.local, "update-ref", "refs/remotes/upstream/main", f.baseSHA)
+
+	for _, b := range append(badBranches, "upstream/main") {
+		if _, err := f.svc.MergeIfApproved(ctx, "CO-009", WithBaseBranch(b)); !errors.Is(err, ErrInvalidInput) {
+			t.Fatalf("MergeIfApproved(WithBaseBranch=%q) err = %v, want ErrInvalidInput", b, err)
+		}
+	}
+
+	// Confirm main did not move and handoff is still submitted.
+	if mainHead := f.git(f.local, "rev-parse", "refs/heads/main"); mainHead != f.baseSHA {
+		t.Fatalf("refs/heads/main moved to %s after rejected non-local merges", mainHead)
+	}
+	hRow, err := f.store.GetHandoff(ctx, sub.Handoff.ID)
+	if err != nil || hRow.Status != "submitted" {
+		t.Fatalf("handoff status = %q (err=%v), want submitted", hRow.Status, err)
+	}
+
+	// 3. Valid local branch "main" still succeeds and advances refs/heads/main to MergeCommitSHA.
+	res, err := f.svc.MergeIfApproved(ctx, "CO-009", WithBaseBranch("main"))
+	if err != nil {
+		t.Fatalf("MergeIfApproved(main): %v", err)
+	}
+	if got := f.git(f.local, "rev-parse", "refs/heads/main"); got != res.MergeCommitSHA {
+		t.Fatalf("refs/heads/main = %q, want MergeCommitSHA %q", got, res.MergeCommitSHA)
+	}
+}
+
+func TestCreateWorktree_PreservesUnmergedBranchAndRejectsDuplicateWorktree(t *testing.T) {
+	f := newHandoffFixture(t)
+	ctx := context.Background()
+
+	// Case A: Worktree directory vanished after crash while spec/CO-009 holds unmerged commits.
+	wt009, err := f.svc.CreateWorktree(ctx, "CO-009", "main", "backend-lead")
+	if err != nil {
+		t.Fatalf("CreateWorktree(CO-009): %v", err)
+	}
+	unmergedSHA := f.commitFile(wt009.Path, "unmerged.txt", "precious work\n", "unmerged builder commit")
+	if err := os.RemoveAll(wt009.Path); err != nil {
+		t.Fatal(err)
+	}
+	f.git(f.local, "worktree", "prune")
+
+	_, err = f.svc.CreateWorktree(ctx, "CO-009", "main", "backend-lead")
+	if !errors.Is(err, ErrWorktreeExists) {
+		t.Fatalf("CreateWorktree(vanished wt with unmerged branch) err = %v, want ErrWorktreeExists", err)
+	}
+	if got := f.git(f.local, "rev-parse", "refs/heads/spec/CO-009"); got != unmergedSHA {
+		t.Fatalf("spec/CO-009 = %q after refused CreateWorktree, want preserved %q", got, unmergedSHA)
+	}
+
+	// Case B: Existing worktree with advanced commits must not be mislabeled as BaseGitSHA
+	// or emit a duplicate worktree.created event.
+	f.seedTicket("CO-010", "main")
+	wt010, err := f.svc.CreateWorktree(ctx, "CO-010", "main", "backend-lead")
+	if err != nil {
+		t.Fatalf("CreateWorktree(CO-010): %v", err)
+	}
+	f.commitFile(wt010.Path, "advanced.txt", "advanced\n", "advanced commit")
+
+	countCreated := func() int {
+		events, err := f.store.EventsSinceSeq(ctx, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		n := 0
+		for _, ev := range events {
+			if ev.EventType == "worktree.created" && ev.EntityID == "CO-010" {
+				n++
+			}
+		}
+		return n
+	}
+	if before := countCreated(); before != 1 {
+		t.Fatalf("initial worktree.created count = %d, want 1", before)
+	}
+
+	_, err = f.svc.CreateWorktree(ctx, "CO-010", "main", "backend-lead")
+	if !errors.Is(err, ErrWorktreeExists) {
+		t.Fatalf("CreateWorktree(existing worktree) err = %v, want ErrWorktreeExists", err)
+	}
+	if after := countCreated(); after != 1 {
+		t.Fatalf("worktree.created count after duplicate CreateWorktree = %d, want 1", after)
+	}
+}
+
+func TestCleanupWorktrees_PreservesLiveOwnerQAPastLeaseTTL(t *testing.T) {
+	f := newHandoffFixture(t)
+	ctx := context.Background()
+
+	now := time.Date(2026, 12, 27, 8, 0, 0, 0, time.UTC)
+	alive := true
+	f.svc.now = func() time.Time { return now }
+	f.svc.isProcessAlive = func(int) bool { return alive }
+
+	wt, err := f.svc.CreateWorktree(ctx, "CO-009", "main", "backend-lead")
+	if err != nil {
+		t.Fatalf("CreateWorktree: %v", err)
+	}
+	f.commitFile(wt.Path, "long_qa.txt", "run\n", "long qa run")
+	sub, err := f.svc.Submit(ctx, SubmitRequest{
+		TicketID:            "CO-009",
+		SeatID:              "backend-lead",
+		BaseGitSHA:          wt.BaseGitSHA,
+		SpecVersion:         "v1",
+		QACheckCmd:          "go test ./...",
+		StagedArtifactOrURL: "https://example.invalid/pr/202",
+	})
+	if err != nil {
+		t.Fatalf("Submit: %v", err)
+	}
+	qaWT, err := f.svc.PrepareQAWorktree(ctx, sub.Handoff.ID)
+	if err != nil {
+		t.Fatalf("PrepareQAWorktree: %v", err)
+	}
+
+	// Advance clock well past the default 30m lease TTL while owner PID is still alive.
+	now = now.Add(2 * time.Hour)
+	if _, err := f.svc.CleanupWorktrees(ctx); err != nil {
+		t.Fatalf("CleanupWorktrees(live owner past TTL): %v", err)
+	}
+	if _, err := os.Stat(qaWT.Path); err != nil {
+		t.Fatalf("active QA worktree %q deleted while owner PID still alive (past TTL): %v", qaWT.Path, err)
+	}
+
+	// Once owner PID exits, CleanupWorktrees reaps the leftover QA worktree cleanly.
+	alive = false
+	if _, err := f.svc.CleanupWorktrees(ctx); err != nil {
+		t.Fatalf("CleanupWorktrees(dead owner): %v", err)
+	}
+	if _, err := os.Stat(qaWT.Path); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("stale QA worktree %q still exists after owner PID died: %v", qaWT.Path, err)
+	}
+}
+
+func TestQARemovalAndCleanup_RequireConfirmedQAIdentityMetadata(t *testing.T) {
+	f := newHandoffFixture(t)
+	ctx := context.Background()
+
+	qaDir := filepath.Join(f.local, ".worktrees", ".qa")
+	if err := os.MkdirAll(qaDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Unregistered non-worktree dir inside .qa/ must be rejected by RemoveQAWorktree.
+	unregDir := filepath.Join(qaDir, "not-a-qa-worktree")
+	if err := os.MkdirAll(unregDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	unregFile := filepath.Join(unregDir, "keep.txt")
+	if err := os.WriteFile(unregFile, []byte("important\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.svc.RemoveQAWorktree(ctx, unregDir); !errors.Is(err, ErrInvalidInput) {
+		t.Fatalf("RemoveQAWorktree(unregistered dir) err = %v, want ErrInvalidInput", err)
+	}
+	if data, err := os.ReadFile(unregFile); err != nil || string(data) != "important\n" {
+		t.Fatalf("unregistered dir in .qa/ was deleted or modified: data=%q err=%v", string(data), err)
+	}
+
+	// 2. Registered detached worktree with missing co-qa-worktree.json must be rejected by RemoveQAWorktree.
+	manual1 := filepath.Join(qaDir, "manual-detached-1")
+	f.git(f.local, "worktree", "add", "--quiet", "--detach", manual1, f.baseSHA)
+	if err := f.svc.RemoveQAWorktree(ctx, manual1); !errors.Is(err, ErrInvalidInput) {
+		t.Fatalf("RemoveQAWorktree(missing metadata) err = %v, want ErrInvalidInput", err)
+	}
+	if _, err := os.Stat(manual1); err != nil {
+		t.Fatalf("manual detached worktree %q deleted despite missing QA metadata: %v", manual1, err)
+	}
+
+	// 3. Registered detached worktree with corrupt co-qa-worktree.json must be rejected by both RemoveQAWorktree and CleanupWorktrees.
+	manualCorrupt := filepath.Join(qaDir, "manual-detached-corrupt")
+	f.git(f.local, "worktree", "add", "--quiet", "--detach", manualCorrupt, f.baseSHA)
+	wtGitDir, err := f.svc.gitDir(ctx, manualCorrupt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(wtGitDir, qaLeaseFileName), []byte("{corrupt"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.svc.RemoveQAWorktree(ctx, manualCorrupt); !errors.Is(err, ErrInvalidInput) {
+		t.Fatalf("RemoveQAWorktree(corrupt metadata) err = %v, want ErrInvalidInput", err)
+	}
+
+	// 4. CleanupWorktrees must preserve both unverified detached worktrees (missing and corrupt lease).
+	manual2 := filepath.Join(qaDir, "manual-detached-2")
+	f.git(f.local, "worktree", "add", "--quiet", "--detach", manual2, f.baseSHA)
+
+	if _, err := f.svc.CleanupWorktrees(ctx); err != nil {
+		t.Fatalf("CleanupWorktrees: %v", err)
+	}
+	for _, keep := range []string{manual1, manualCorrupt, manual2} {
+		if _, err := os.Stat(keep); err != nil {
+			t.Fatalf("CleanupWorktrees deleted unverified detached worktree %q without valid QA metadata: %v", keep, err)
+		}
+	}
+}
+
+func TestCleanupWorktrees_PreservesLockedBuilderAndNonEmptyUnregisteredDirs(t *testing.T) {
+	f := newHandoffFixture(t)
+	ctx := context.Background()
+
+	// 1. Merged builder worktree that is explicitly locked via `git worktree lock`.
+	wtLocked, err := f.svc.CreateWorktree(ctx, "CO-009", "main", "backend-lead")
+	if err != nil {
+		t.Fatalf("CreateWorktree(CO-009): %v", err)
+	}
+	f.commitFile(wtLocked.Path, "locked.txt", "locked\n", "locked commit")
+	subLocked, err := f.svc.Submit(ctx, SubmitRequest{
+		TicketID:            "CO-009",
+		SeatID:              "backend-lead",
+		BaseGitSHA:          wtLocked.BaseGitSHA,
+		SpecVersion:         "v1",
+		QACheckCmd:          "go test ./...",
+		StagedArtifactOrURL: "https://example.invalid/pr/203",
+	})
+	if err != nil {
+		t.Fatalf("Submit(CO-009): %v", err)
+	}
+	if _, err := f.store.UpdateHandoffStatus(ctx, subLocked.Handoff.ID, "merged", "merge-service"); err != nil {
+		t.Fatal(err)
+	}
+	f.git(f.local, "worktree", "lock", wtLocked.Path)
+
+	// 2. Unregistered directory in .worktrees/ holding uncommitted user work.
+	recoveredDir := filepath.Join(f.local, ".worktrees", "CO-999-recovered")
+	if err := os.MkdirAll(recoveredDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	wipPath := filepath.Join(recoveredDir, "wip.go")
+	if err := os.WriteFile(wipPath, []byte("package wip\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// 3. Unregistered non-empty dir inside .worktrees/.qa/.
+	qaUnreg := filepath.Join(f.local, ".worktrees", ".qa", "unregistered-notes")
+	if err := os.MkdirAll(qaUnreg, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	qaNote := filepath.Join(qaUnreg, "notes.txt")
+	if err := os.WriteFile(qaNote, []byte("keep\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// 4. Empty orphan directory inside .worktrees/ (safe to clean).
+	emptyOrphan := filepath.Join(f.local, ".worktrees", "empty-leftover")
+	if err := os.MkdirAll(emptyOrphan, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := f.svc.CleanupWorktrees(ctx); err != nil {
+		t.Fatalf("CleanupWorktrees: %v", err)
+	}
+
+	// Locked builder worktree must survive.
+	if _, err := os.Stat(wtLocked.Path); err != nil {
+		t.Fatalf("locked merged builder worktree %q was deleted: %v", wtLocked.Path, err)
+	}
+	// Non-empty unregistered directories must survive.
+	if data, err := os.ReadFile(wipPath); err != nil || string(data) != "package wip\n" {
+		t.Fatalf("unregistered dir %q wip.go lost: data=%q err=%v", recoveredDir, string(data), err)
+	}
+	if data, err := os.ReadFile(qaNote); err != nil || string(data) != "keep\n" {
+		t.Fatalf("unregistered .qa dir %q notes.txt lost: data=%q err=%v", qaUnreg, string(data), err)
+	}
+	// Empty orphan dir must be cleaned up.
+	if _, err := os.Stat(emptyOrphan); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("empty orphan dir %q was not cleaned up (statErr=%v)", emptyOrphan, err)
+	}
+}
+
+func TestSubmit_RecoversFromCrashedIncompleteSubmission(t *testing.T) {
+	f := newHandoffFixture(t)
+	ctx := context.Background()
+
+	// Scenario A: Crash after store.SubmitHandoff committed status='submitted'
+	// and before handoff.yaml was written to disk.
+	wt009, err := f.svc.CreateWorktree(ctx, "CO-009", "main", "backend-lead")
+	if err != nil {
+		t.Fatalf("CreateWorktree(CO-009): %v", err)
+	}
+	sha009 := f.commitFile(wt009.Path, "crash_submit.txt", "v1\n", "commit")
+	if _, _, err := f.store.SubmitHandoff(ctx, store.Handoff{
+		ID:                  "hoff-crashed-db",
+		TicketID:            "CO-009",
+		SeatID:              "backend-lead",
+		BaseGitSHA:          wt009.BaseGitSHA,
+		HeadSHA:             sha009,
+		SpecVersion:         "v1",
+		QACheckCmd:          "go test ./...",
+		StagedArtifactOrURL: "https://example.invalid/pr/204",
+		DiffStat:            "crash_submit.txt | 1 +",
+		HandoffPath:         ".office/handoff/CO-009/handoff.yaml",
+		Status:              "submitted",
+	}, "backend-lead"); err != nil {
+		t.Fatalf("simulate crashed DB commit: %v", err)
+	}
+
+	// Before recovery, PrepareQAWorktree still fails closed because handoff.yaml is missing.
+	if _, err := f.svc.PrepareQAWorktree(ctx, "hoff-crashed-db"); err == nil {
+		t.Fatalf("PrepareQAWorktree succeeded with missing handoff.yaml; want fail-closed error")
+	}
+
+	// Retrying Submit reconciles the incomplete crashed submission and writes handoff.yaml.
+	sub, err := f.svc.Submit(ctx, SubmitRequest{
+		TicketID:            "CO-009",
+		SeatID:              "backend-lead",
+		BaseGitSHA:          wt009.BaseGitSHA,
+		SpecVersion:         "v1",
+		QACheckCmd:          "go test ./...",
+		StagedArtifactOrURL: "https://example.invalid/pr/204",
+	})
+	if err != nil {
+		t.Fatalf("Submit recovery after crashed DB-only commit failed: %v", err)
+	}
+	onDisk, err := ReadManifest(sub.ManifestPath)
+	if err != nil {
+		t.Fatalf("ReadManifest after recovery: %v", err)
+	}
+	if onDisk.HandoffID != sub.Handoff.ID || onDisk.HeadSHA != sha009 {
+		t.Fatalf("recovered manifest mismatch: %+v vs row %+v", onDisk, sub.Handoff)
+	}
+	qaWT, err := f.svc.PrepareQAWorktree(ctx, sub.Handoff.ID)
+	if err != nil {
+		t.Fatalf("PrepareQAWorktree after recovery failed: %v", err)
+	}
+	if err := f.svc.RemoveQAWorktree(ctx, qaWT.Path); err != nil {
+		t.Fatalf("RemoveQAWorktree: %v", err)
+	}
+
+	// Now that handoff.yaml is present and valid, another Submit MUST be rejected as locked.
+	if _, err := f.svc.Submit(ctx, SubmitRequest{
+		TicketID:            "CO-009",
+		SeatID:              "backend-lead",
+		BaseGitSHA:          wt009.BaseGitSHA,
+		SpecVersion:         "v1",
+		QACheckCmd:          "go test ./...",
+		StagedArtifactOrURL: "https://example.invalid/pr/204",
+	}); !errors.Is(err, ErrHandoffLocked) {
+		t.Fatalf("Submit after completed recovery err = %v, want ErrHandoffLocked", err)
+	}
+
+	// Scenario B: Orphan handoff.yaml exists on disk with no active DB row.
+	f.seedTicket("CO-010", "main")
+	wt010, err := f.svc.CreateWorktree(ctx, "CO-010", "main", "backend-lead")
+	if err != nil {
+		t.Fatalf("CreateWorktree(CO-010): %v", err)
+	}
+	sha010 := f.commitFile(wt010.Path, "orphan_manifest.txt", "v1\n", "orphan commit")
+	orphanTray := filepath.Join(f.local, ".office", "handoff", "CO-010")
+	if err := os.MkdirAll(orphanTray, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(orphanTray, "handoff.yaml"), []byte("ticket_id: CO-010\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	sub010, err := f.svc.Submit(ctx, SubmitRequest{
+		TicketID:            "CO-010",
+		SeatID:              "backend-lead",
+		BaseGitSHA:          wt010.BaseGitSHA,
+		SpecVersion:         "v1",
+		QACheckCmd:          "go test ./...",
+		StagedArtifactOrURL: "https://example.invalid/pr/205",
+	})
+	if err != nil {
+		t.Fatalf("Submit with orphan manifest on disk failed: %v", err)
+	}
+	if sub010.Handoff.HeadSHA != sha010 {
+		t.Fatalf("sub010.Handoff.HeadSHA = %q, want %q", sub010.Handoff.HeadSHA, sha010)
+	}
+	archivePath := filepath.Join(orphanTray, "handoff-orphan-"+sub010.Handoff.ID+".yaml")
+	if _, err := os.Stat(archivePath); err != nil {
+		t.Fatalf("expected archived orphan manifest at %q: %v", archivePath, err)
+	}
+}
+
+func TestManifestIntegrity_RejectsSymlinkedOfficeParentDirectory(t *testing.T) {
+	f := newHandoffFixture(t)
+	ctx := context.Background()
+
+	// Open a store outside <repo>/.office so we can replace <repo>/.office with a symlink cleanly.
+	extDB := filepath.Join(f.root, "external-office.db")
+	st, err := store.Open(ctx, extDB)
+	if err != nil {
+		t.Fatalf("open external store: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	if _, err := st.UpsertSeat(ctx, store.Seat{
+		ID: "backend-lead", Role: "lead", Department: "Governance & State", Kind: "permanent", Status: "active",
+	}, "system"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.UpsertSeat(ctx, store.Seat{
+		ID: "qa-verifier", Role: "qa_verifier", Department: "Quality", Kind: "permanent", Status: "active",
+	}, "system"); err != nil {
+		t.Fatal(err)
+	}
+	for _, tid := range []string{"CO-009", "CO-010"} {
+		if _, err := st.CreateTicket(ctx, store.Ticket{
+			ID: tid, Title: "Ticket " + tid, Department: "Governance & State", Status: "In Progress", OwnerSeatID: "backend-lead", BaseBranch: "main",
+		}, "boss"); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	svc, err := NewService(Config{
+		RepoRoot:          f.local,
+		Store:             st,
+		ScriptsDir:        f.scriptsDir,
+		DefaultBaseBranch: "main",
+		Env:               f.env,
+	})
+	if err != nil {
+		t.Fatalf("NewService: %v", err)
+	}
+
+	wt009, err := svc.CreateWorktree(ctx, "CO-009", "main", "backend-lead")
+	if err != nil {
+		t.Fatalf("CreateWorktree: %v", err)
+	}
+	sha009 := f.commitFile(wt009.Path, "symparent.txt", "ok\n", "commit")
+	sub, err := svc.Submit(ctx, SubmitRequest{
+		TicketID:            "CO-009",
+		SeatID:              "backend-lead",
+		BaseGitSHA:          wt009.BaseGitSHA,
+		SpecVersion:         "v1",
+		QACheckCmd:          "go test ./...",
+		StagedArtifactOrURL: "https://example.invalid/pr/206",
+	})
+	if err != nil {
+		t.Fatalf("Submit: %v", err)
+	}
+	if _, err := st.RecordQAVerdict(ctx, store.QAVerdict{
+		ID:             "v-sym-parent",
+		HandoffID:      sub.Handoff.ID,
+		TicketID:       "CO-009",
+		HeadSHA:        sha009,
+		Verdict:        "PASS",
+		ReviewerSeatID: "qa-verifier",
+		Summary:        "pass",
+	}, "qa-verifier"); err != nil {
+		t.Fatal(err)
+	}
+
+	// Close fixture's default store (which opened f.local/.office/office.db) before moving .office.
+	_ = f.store.Close()
+	officeDir := filepath.Join(f.local, ".office")
+	outsideOffice := filepath.Join(f.root, "outside-office")
+	if err := os.Rename(officeDir, outsideOffice); err != nil {
+		t.Fatalf("move .office outside repo: %v", err)
+	}
+	if err := os.Symlink(outsideOffice, officeDir); err != nil {
+		t.Fatalf("symlink .office: %v", err)
+	}
+
+	// PrepareQAWorktree and MergeIfApproved must reject the symlinked .office ancestor.
+	if _, err := svc.PrepareQAWorktree(ctx, sub.Handoff.ID); !errors.Is(err, ErrInvalidInput) {
+		t.Fatalf("PrepareQAWorktree(symlinked .office) err = %v, want ErrInvalidInput", err)
+	}
+	if _, err := svc.MergeIfApproved(ctx, "CO-009"); !errors.Is(err, ErrInvalidInput) {
+		t.Fatalf("MergeIfApproved(symlinked .office) err = %v, want ErrInvalidInput", err)
+	}
+
+	// Submit on another ticket must also reject the symlinked .office ancestor without writing outside.
+	wt010, err := svc.CreateWorktree(ctx, "CO-010", "main", "backend-lead")
+	if err != nil {
+		t.Fatalf("CreateWorktree(CO-010): %v", err)
+	}
+	f.commitFile(wt010.Path, "sym010.txt", "ok\n", "commit")
+	if _, err := svc.Submit(ctx, SubmitRequest{
+		TicketID:            "CO-010",
+		SeatID:              "backend-lead",
+		BaseGitSHA:          wt010.BaseGitSHA,
+		SpecVersion:         "v1",
+		QACheckCmd:          "go test ./...",
+		StagedArtifactOrURL: "https://example.invalid/pr/207",
+	}); !errors.Is(err, ErrInvalidInput) {
+		t.Fatalf("Submit(symlinked .office) err = %v, want ErrInvalidInput", err)
+	}
+	if _, err := os.Stat(filepath.Join(outsideOffice, "handoff", "CO-010")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("Submit wrote through symlinked .office into outside dir (statErr=%v)", err)
+	}
+}
+
+func TestRunGitAndRunScript_PreserveContextErrOnMidRunCancel(t *testing.T) {
+	f := newHandoffFixture(t)
+
+	// 1. Mid-run deadline cancellation in runGit must preserve context.DeadlineExceeded.
+	ctxGit, cancelGit := context.WithTimeout(context.Background(), 120*time.Millisecond)
+	defer cancelGit()
+	_, _, err := f.svc.runGit(ctxGit, f.local, nil, "-c", "alias.hang=!sleep 1", "hang")
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("runGit mid-run cancel err = %v, want errors.Is(_, context.DeadlineExceeded)", err)
+	}
+
+	// 2. Mid-run deadline cancellation in runScript must preserve context.DeadlineExceeded.
+	tmpScripts := t.TempDir()
+	for _, name := range []string{"worktree-create.sh", "worktree-merge.sh"} {
+		raw, readErr := os.ReadFile(filepath.Join(f.scriptsDir, name))
+		if readErr != nil {
+			t.Fatal(readErr)
+		}
+		if err := os.WriteFile(filepath.Join(tmpScripts, name), raw, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(tmpScripts, "slow.sh"), []byte("#!/bin/bash\nsleep 1\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	svc, err := NewService(Config{
+		RepoRoot:          f.local,
+		Store:             f.store,
+		ScriptsDir:        tmpScripts,
+		DefaultBaseBranch: "main",
+		Env:               f.env,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctxScript, cancelScript := context.WithTimeout(context.Background(), 120*time.Millisecond)
+	defer cancelScript()
+	_, _, err = svc.runScript(ctxScript, "slow.sh", nil)
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("runScript mid-run cancel err = %v, want errors.Is(_, context.DeadlineExceeded)", err)
+	}
+}
+
+func TestWorktreeMergeScript_AtomicCompareAndDeleteProtectsConcurrentBranchAdvance(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX bash git-shim race harness runs on Linux/macOS")
+	}
+
+	runRaceCase := func(t *testing.T, triggerOn string) {
+		t.Helper()
+		f := newHandoffFixture(t)
+		ctx := context.Background()
+
+		wtInfo, err := f.svc.CreateWorktree(ctx, "CO-009", "main", "backend-lead")
+		if err != nil {
+			t.Fatalf("CreateWorktree: %v", err)
+		}
+		approvedSHA := f.commitFile(wtInfo.Path, "approved.txt", "approved\n", "approved commit")
+
+		realGit, err := exec.LookPath("git")
+		if err != nil {
+			t.Fatalf("LookPath git: %v", err)
+		}
+		shimDir := t.TempDir()
+		markerFile := filepath.Join(shimDir, "raced.marker")
+		shimPath := filepath.Join(shimDir, "git")
+		// Trigger a clean builder commit right before cleanup or right before
+		// atomic `git update-ref -d` so both the worktree check AND the atomic
+		// compare-and-delete ref guard are exercised deterministically.
+		var matchExpr string
+		if triggerOn == "update-ref" {
+			matchExpr = `[ "$1" = "update-ref" ] && [ "$2" = "-d" ]`
+		} else {
+			matchExpr = `[ "$1" = "rev-parse" ] && [ "$4" = "refs/heads/spec/CO-009^{commit}" ]`
+		}
+		shimScript := "#!/bin/bash\n" +
+			"REAL_GIT=\"" + realGit + "\"\n" +
+			"WT_DIR=\"" + wtInfo.Path + "\"\n" +
+			"MARKER=\"" + markerFile + "\"\n" +
+			"if " + matchExpr + " && [ ! -f \"$MARKER\" ]; then\n" +
+			"  touch \"$MARKER\"\n" +
+			"  if [ \"" + triggerOn + "\" = \"update-ref\" ]; then\n" +
+			"    printf 'raced\\n' > \"$WT_DIR/raced.txt\"\n" +
+			"    \"$REAL_GIT\" -C \"$WT_DIR\" add raced.txt >/dev/null 2>&1\n" +
+			"    \"$REAL_GIT\" -C \"$WT_DIR\" commit --quiet -m 'concurrent builder commit' >/dev/null 2>&1\n" +
+			"    exec \"$REAL_GIT\" \"$@\"\n" +
+			"  else\n" +
+			"    OUT=$(\"$REAL_GIT\" \"$@\")\n" +
+			"    RC=$?\n" +
+			"    printf 'raced\\n' > \"$WT_DIR/raced.txt\"\n" +
+			"    \"$REAL_GIT\" -C \"$WT_DIR\" add raced.txt >/dev/null 2>&1\n" +
+			"    \"$REAL_GIT\" -C \"$WT_DIR\" commit --quiet -m 'concurrent builder commit' >/dev/null 2>&1\n" +
+			"    printf '%s\\n' \"$OUT\"\n" +
+			"    exit $RC\n" +
+			"  fi\n" +
+			"fi\n" +
+			"exec \"$REAL_GIT\" \"$@\"\n"
+		if err := os.WriteFile(shimPath, []byte(shimScript), 0o755); err != nil {
+			t.Fatal(err)
+		}
+
+		var curPath string
+		for _, kv := range f.env {
+			if strings.HasPrefix(kv, "PATH=") {
+				curPath = strings.TrimPrefix(kv, "PATH=")
+				break
+			}
+		}
+		_, stderr, err := f.svc.runScript(ctx, "worktree-merge.sh", []string{
+			"PATH=" + shimDir + string(os.PathListSeparator) + curPath,
+			"KAIRON_WORKTREES_DIR=" + f.svc.worktreesDirForScript(),
+			"KAIRON_MERGE_SHA=" + approvedSHA,
+		}, "CO-009")
+		if err != nil {
+			t.Fatalf("worktree-merge.sh failed: %v (%s)", err, stderr)
+		}
+
+		if _, err := os.Stat(markerFile); err != nil {
+			t.Fatalf("race shim (%s) did not trigger: %v", triggerOn, err)
+		}
+		if p2 := f.git(f.local, "rev-parse", "HEAD^2"); p2 != approvedSHA {
+			t.Fatalf("HEAD^2 = %q, want approvedSHA %q", p2, approvedSHA)
+		}
+		if _, err := os.Stat(filepath.Join(f.local, "raced.txt")); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("raced.txt leaked onto main (statErr=%v)", err)
+		}
+		if _, err := os.Stat(filepath.Join(wtInfo.Path, "raced.txt")); err != nil {
+			t.Fatalf("concurrently advanced builder worktree deleted (%s): %v", triggerOn, err)
+		}
+		racedHead := f.git(f.local, "rev-parse", "refs/heads/spec/CO-009")
+		if racedHead == approvedSHA {
+			t.Fatalf("expected spec/CO-009 to be preserved at advanced commit, got %q", racedHead)
+		}
+	}
+
+	t.Run("advance after initial SHA check", func(t *testing.T) { runRaceCase(t, "rev-parse") })
+	t.Run("advance right before atomic update-ref -d", func(t *testing.T) { runRaceCase(t, "update-ref") })
+
+	t.Run("locked worktree restores branch and preserves worktree", func(t *testing.T) {
+		f := newHandoffFixture(t)
+		ctx := context.Background()
+		wtInfo, err := f.svc.CreateWorktree(ctx, "CO-009", "main", "backend-lead")
+		if err != nil {
+			t.Fatal(err)
+		}
+		approvedSHA := f.commitFile(wtInfo.Path, "locked_merge.txt", "ok\n", "commit")
+		f.git(f.local, "worktree", "lock", wtInfo.Path)
+
+		_, stderr, err := f.svc.runScript(ctx, "worktree-merge.sh", []string{
+			"KAIRON_WORKTREES_DIR=" + f.svc.worktreesDirForScript(),
+			"KAIRON_MERGE_SHA=" + approvedSHA,
+		}, "CO-009")
+		if err != nil {
+			t.Fatalf("worktree-merge.sh(locked wt) failed: %v (%s)", err, stderr)
+		}
+		if _, err := os.Stat(wtInfo.Path); err != nil {
+			t.Fatalf("locked worktree was removed: %v", err)
+		}
+		if got := f.git(f.local, "rev-parse", "refs/heads/spec/CO-009"); got != approvedSHA {
+			t.Fatalf("spec/CO-009 was not restored after locked worktree removal declined: got %q, want %q", got, approvedSHA)
+		}
+		if ref := f.git(wtInfo.Path, "symbolic-ref", "HEAD"); ref != "refs/heads/spec/CO-009" {
+			t.Fatalf("locked worktree HEAD = %q, want re-attached refs/heads/spec/CO-009", ref)
+		}
+	})
 }

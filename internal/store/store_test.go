@@ -1225,3 +1225,81 @@ func TestSubmitAndCompleteHandoffAtomicTransactions(t *testing.T) {
 		t.Fatalf("second CompleteHandoffMerge err = %v, want ErrConflict", err)
 	}
 }
+
+func TestSubmitHandoffAtomic_RollbackAndIncompleteReconciliation(t *testing.T) {
+	ctx := context.Background()
+	st, _ := openTestStore(t)
+	if _, err := st.UpsertSeat(ctx, Seat{ID: "backend-lead", Role: "lead", Department: "Governance & State", Kind: "permanent", Status: "active"}, "system"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.UpsertSeat(ctx, Seat{ID: "qa-verifier", Role: "qa_verifier", Department: "Quality", Kind: "permanent", Status: "active"}, "system"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.CreateTicket(ctx, Ticket{ID: "CO-009", Title: "Atomic", Department: "Governance & State", Status: "In Progress", OwnerSeatID: "backend-lead", BaseBranch: "main"}, "boss"); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. beforeCommit failure rolls back the entire transaction cleanly.
+	diskErr := errors.New("simulated disk full")
+	if _, _, err := st.SubmitHandoffAtomic(ctx, Handoff{
+		ID:         "h-rollback",
+		TicketID:   "CO-009",
+		SeatID:     "backend-lead",
+		BaseGitSHA: "aaaa1111",
+		HeadSHA:    "bbbb2222",
+	}, "backend-lead", nil, func([]string) error {
+		return diskErr
+	}); !errors.Is(err, diskErr) {
+		t.Fatalf("SubmitHandoffAtomic(beforeCommit err) = %v, want %v", err, diskErr)
+	}
+	if rows, err := st.ListHandoffsByTicket(ctx, "CO-009"); err != nil || len(rows) != 0 {
+		t.Fatalf("expected 0 handoffs after rolled-back SubmitHandoffAtomic, got %d (err=%v)", len(rows), err)
+	}
+
+	// 2. Incomplete submitted row (no verdicts/overrides) can be superseded when callback confirms.
+	if _, _, err := st.SubmitHandoff(ctx, Handoff{
+		ID:         "h-crashed",
+		TicketID:   "CO-009",
+		SeatID:     "backend-lead",
+		BaseGitSHA: "aaaa1111",
+		HeadSHA:    "bbbb2222",
+	}, "backend-lead"); err != nil {
+		t.Fatal(err)
+	}
+	_, sup, err := st.SubmitHandoffAtomic(ctx, Handoff{
+		ID:         "h-recovered",
+		TicketID:   "CO-009",
+		SeatID:     "backend-lead",
+		BaseGitSHA: "aaaa1111",
+		HeadSHA:    "bbbb2222",
+	}, "backend-lead", func(existing Handoff) (bool, error) {
+		return existing.ID == "h-crashed", nil
+	}, nil)
+	if err != nil || len(sup) != 1 || sup[0] != "h-crashed" {
+		t.Fatalf("SubmitHandoffAtomic(reconcile) sup=%v err=%v", sup, err)
+	}
+
+	// 3. Once a QA verdict exists for a submitted row, reconciliation is refused even if callback returns true.
+	if _, err := st.RecordQAVerdict(ctx, QAVerdict{
+		ID:             "v-1",
+		HandoffID:      "h-recovered",
+		TicketID:       "CO-009",
+		HeadSHA:        "bbbb2222",
+		Verdict:        "PASS",
+		ReviewerSeatID: "qa-verifier",
+		Summary:        "pass",
+	}, "qa-verifier"); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := st.SubmitHandoffAtomic(ctx, Handoff{
+		ID:         "h-blocked",
+		TicketID:   "CO-009",
+		SeatID:     "backend-lead",
+		BaseGitSHA: "aaaa1111",
+		HeadSHA:    "cccc3333",
+	}, "backend-lead", func(Handoff) (bool, error) {
+		return true, nil
+	}, nil); !errors.Is(err, ErrConflict) {
+		t.Fatalf("SubmitHandoffAtomic(with QA verdict) err = %v, want ErrConflict", err)
+	}
+}

@@ -1,6 +1,7 @@
 package handoff
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -131,6 +132,60 @@ func verifyNoSymlinkFileChain(rootDir, targetFile string) error {
 			return fmt.Errorf("%w: symlink not allowed in manifest path %q", ErrInvalidInput, cur)
 		}
 		if i < len(parts)-1 {
+			if !fi.IsDir() {
+				return fmt.Errorf("%w: %q is not a real directory", ErrInvalidInput, cur)
+			}
+		} else if !fi.Mode().IsRegular() {
+			return fmt.Errorf("%w: manifest %q is not a regular file", ErrInvalidInput, cur)
+		}
+	}
+	return nil
+}
+
+// verifyNoSymlinkPathAllowMissing verifies that targetPath sits strictly inside
+// rootDir and that rootDir plus every existing segment down to targetPath has
+// no symlinks and matches the expected directory/file kind. Missing trailing
+// segments are allowed (for pre-write inspection).
+func verifyNoSymlinkPathAllowMissing(rootDir, targetPath string, leafMustBeFile bool) error {
+	cleanRoot := filepath.Clean(rootDir)
+	cleanTarget := filepath.Clean(targetPath)
+
+	rel, err := filepath.Rel(cleanRoot, cleanTarget)
+	if err != nil || rel == ".." ||
+		strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
+		return fmt.Errorf("%w: manifest path %q escapes root %q", ErrInvalidInput, targetPath, rootDir)
+	}
+
+	rootInfo, err := os.Lstat(cleanRoot)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("handoff: stat manifest root %q: %w", cleanRoot, err)
+	}
+	if rootInfo.Mode()&os.ModeSymlink != 0 || !rootInfo.IsDir() {
+		return fmt.Errorf("%w: manifest root %q is not a real directory", ErrInvalidInput, cleanRoot)
+	}
+	if rel == "." {
+		return nil
+	}
+
+	parts := strings.Split(rel, string(filepath.Separator))
+	cur := cleanRoot
+	for i, part := range parts {
+		cur = filepath.Join(cur, part)
+		fi, err := os.Lstat(cur)
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		if err != nil {
+			return fmt.Errorf("handoff: inspect manifest path %q: %w", cur, err)
+		}
+		if fi.Mode()&os.ModeSymlink != 0 {
+			return fmt.Errorf("%w: symlink not allowed in manifest path %q", ErrInvalidInput, cur)
+		}
+		isLeaf := i == len(parts)-1
+		if !isLeaf || !leafMustBeFile {
 			if !fi.IsDir() {
 				return fmt.Errorf("%w: %q is not a real directory", ErrInvalidInput, cur)
 			}

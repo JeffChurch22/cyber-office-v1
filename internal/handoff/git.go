@@ -81,6 +81,9 @@ func (s *Service) runGit(ctx context.Context, dir string, extraEnv []string, arg
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
 	err := cmd.Run()
+	if err != nil && ctx != nil && ctx.Err() != nil && !errors.Is(err, ctx.Err()) {
+		err = errors.Join(ctx.Err(), err)
+	}
 	return stdout.String(), stderr.String(), err
 }
 
@@ -99,6 +102,9 @@ func (s *Service) runScript(ctx context.Context, scriptName string, extraEnv []s
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
 	err := cmd.Run()
+	if err != nil && ctx != nil && ctx.Err() != nil && !errors.Is(err, ctx.Err()) {
+		err = errors.Join(ctx.Err(), err)
+	}
 	return stdout.String(), stderr.String(), err
 }
 
@@ -212,11 +218,23 @@ func validateBranchName(branch string) error {
 	if branch == "" || strings.TrimSpace(branch) != branch {
 		return fmt.Errorf("%w: base_branch cannot be empty or have surrounding whitespace", ErrInvalidInput)
 	}
-	if strings.HasPrefix(branch, "-") || strings.ContainsAny(branch, " \t\r\n~^:?*[\\\x00") ||
-		strings.Contains(branch, "..") || strings.Contains(branch, "@{") ||
+	if strings.EqualFold(branch, "HEAD") || branch == "@" ||
+		strings.HasPrefix(branch, "refs/") ||
+		strings.HasPrefix(branch, "origin/") ||
+		strings.HasPrefix(branch, "remotes/") {
+		return fmt.Errorf("%w: base_branch %q must be a local branch name, not a ref or remote-tracking branch", ErrInvalidInput, branch)
+	}
+	if strings.HasPrefix(branch, "-") || strings.ContainsAny(branch, " 	\r\n~^:?*[\\\x00") ||
+		strings.Contains(branch, "..") || strings.Contains(branch, "@{") || strings.Contains(branch, "//") ||
 		strings.HasPrefix(branch, "/") || strings.HasSuffix(branch, "/") ||
 		strings.HasSuffix(branch, ".") || strings.HasSuffix(branch, ".lock") {
 		return fmt.Errorf("%w: invalid base_branch %q", ErrInvalidInput, branch)
+	}
+	for _, seg := range strings.Split(branch, "/") {
+		if seg == "" || seg == "." || seg == ".." ||
+			strings.HasPrefix(seg, ".") || strings.HasSuffix(seg, ".") || strings.HasSuffix(seg, ".lock") {
+			return fmt.Errorf("%w: invalid base_branch %q", ErrInvalidInput, branch)
+		}
 	}
 	return nil
 }
