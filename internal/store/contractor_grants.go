@@ -1,0 +1,590 @@
+package store
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"math"
+	"strings"
+	"time"
+)
+
+const contractorGrantSelectCols = `
+	id, contractor_id, ticket_id, token_hash, scope_globs_json,
+	budget_ceiling_usd, approved_by, status, worktree_path, archive_path,
+	knock_id, expires_at, revoked_at, created_at, updated_at
+`
+
+// CreateContractorGrant inserts a contractor grant row, activates the contractor
+// seat when status is "active", and logs a same-transaction event.
+func (s *Store) CreateContractorGrant(ctx context.Context, grant ContractorGrant, actor string) (Event, error) {
+	if err := validateContractorGrantInput(&grant, actor); err != nil {
+		return Event{}, err
+	}
+
+	globsJSON, err := marshalScopeGlobs(grant.ScopeGlobs)
+	if err != nil {
+		return Event{}, err
+	}
+
+	now := s.now().UTC()
+	grant.CreatedAt = now
+	grant.UpdatedAt = now
+	nowStr := formatTime(now)
+
+	expiresStr := ""
+	if !grant.ExpiresAt.IsZero() {
+		grant.ExpiresAt = grant.ExpiresAt.UTC()
+		expiresStr = formatTime(grant.ExpiresAt)
+	}
+
+	var ev Event
+	err = s.withTx(ctx, func(tx *sql.Tx) error {
+		if err := requireContractorSeatTx(ctx, tx, grant.ContractorID); err != nil {
+			return err
+		}
+
+		if _, err := tx.ExecContext(ctx, `
+			INSERT INTO contractor_grants (
+				id, contractor_id, ticket_id, token_hash, scope_globs_json,
+				budget_ceiling_usd, approved_by, status, worktree_path, archive_path,
+				knock_id, expires_at, revoked_at, created_at, updated_at
+			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		`,
+			grant.ID, grant.ContractorID, grant.TicketID, nullableString(grant.TokenHash), globsJSON,
+			grant.BudgetCeilingUSD, grant.ApprovedBy, grant.Status, grant.WorktreePath, grant.ArchivePath,
+			nullableString(grant.KnockID), expiresStr, nullableTime(grant.RevokedAt), nowStr, nowStr,
+		); err != nil {
+			return fmt.Errorf("store: create contractor grant %q: %w", grant.ID, err)
+		}
+
+		if grant.Status == ContractorGrantActive {
+			if _, err := tx.ExecContext(
+				ctx,
+				`UPDATE seats SET status = 'working', active_ticket_id = ?, updated_at = ? WHERE id = ?`,
+				grant.TicketID, nowStr, grant.ContractorID,
+			); err != nil {
+				return fmt.Errorf("store: activate contractor seat %q: %w", grant.ContractorID, err)
+			}
+		}
+
+		eventType := "contractor.engaged"
+		if grant.Status == ContractorGrantPendingCEO {
+			eventType = "contractor.approval_requested"
+		}
+		ev, err = s.appendEventTx(ctx, tx, eventType, "contractor_grant", grant.ID, actor, grant)
+		return err
+	})
+	return ev, err
+}
+
+// CreatePendingContractorGrantWithKnock atomically inserts a pending CEO approval
+// knock and a pending_ceo contractor grant row, logging knock.created and
+// contractor.approval_requested in the same transaction.
+func (s *Store) CreatePendingContractorGrantWithKnock(
+	ctx context.Context,
+	grant ContractorGrant,
+	knock Knock,
+	actor string,
+) (Event, error) {
+	grant.Status = ContractorGrantPendingCEO
+	grant.TokenHash = ""
+	grant.WorktreePath = ""
+	grant.KnockID = knock.ID
+
+	if err := validateContractorGrantInput(&grant, actor); err != nil {
+		return Event{}, err
+	}
+	if strings.TrimSpace(knock.ID) == "" || strings.TrimSpace(knock.SeatID) == "" ||
+		strings.TrimSpace(knock.Category) == "" || strings.TrimSpace(knock.Summary) == "" {
+		return Event{}, fmt.Errorf("%w: knock id, seat_id, category, and summary are required", ErrInvalidInput)
+	}
+	if knock.Status == "" {
+		knock.Status = "pending"
+	}
+
+	globsJSON, err := marshalScopeGlobs(grant.ScopeGlobs)
+	if err != nil {
+		return Event{}, err
+	}
+
+	now := s.now().UTC()
+	nowStr := formatTime(now)
+	knock.CreatedAt = now
+	grant.CreatedAt = now
+	grant.UpdatedAt = now
+
+	var ev Event
+	err = s.withTx(ctx, func(tx *sql.Tx) error {
+		if err := requireContractorSeatTx(ctx, tx, grant.ContractorID); err != nil {
+			return err
+		}
+
+		if _, err := tx.ExecContext(ctx, `
+			INSERT INTO knocks (
+				id, seat_id, category, status, summary, ticket_id,
+				cost, resolution_note, resolved_by, created_at, resolved_at
+			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		`,
+			knock.ID, knock.SeatID, knock.Category, knock.Status, knock.Summary,
+			nullableString(knock.TicketID), knock.Cost, knock.ResolutionNote,
+			knock.ResolvedBy, nowStr, nullableTime(knock.ResolvedAt),
+		); err != nil {
+			return fmt.Errorf("store: create contractor approval knock %q: %w", knock.ID, err)
+		}
+		if _, err := s.appendEventTx(ctx, tx, "knock.created", "knock", knock.ID, actor, knock); err != nil {
+			return err
+		}
+
+		if _, err := tx.ExecContext(ctx, `
+			INSERT INTO contractor_grants (
+				id, contractor_id, ticket_id, token_hash, scope_globs_json,
+				budget_ceiling_usd, approved_by, status, worktree_path, archive_path,
+				knock_id, expires_at, revoked_at, created_at, updated_at
+			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		`,
+			grant.ID, grant.ContractorID, grant.TicketID, sql.NullString{}, globsJSON,
+			grant.BudgetCeilingUSD, grant.ApprovedBy, ContractorGrantPendingCEO, "", "",
+			nullableString(grant.KnockID), "", sql.NullString{}, nowStr, nowStr,
+		); err != nil {
+			return fmt.Errorf("store: create pending contractor grant %q: %w", grant.ID, err)
+		}
+
+		ev, err = s.appendEventTx(ctx, tx, "contractor.approval_requested", "contractor_grant", grant.ID, actor, grant)
+		return err
+	})
+	return ev, err
+}
+
+// ActivatePendingContractorGrant transitions a pending_ceo grant to active,
+// resolves its linked CEO knock as waved_in, activates the contractor seat,
+// and logs knock.resolved + contractor.engaged in the same transaction.
+// Only actor == "ceo" is allowed.
+func (s *Store) ActivatePendingContractorGrant(
+	ctx context.Context,
+	grantID, tokenHash, worktreePath string,
+	expiresAt time.Time,
+	actor string,
+) (ContractorGrant, Event, error) {
+	if actor != "ceo" {
+		return ContractorGrant{}, Event{}, ErrCEOOnly
+	}
+	if strings.TrimSpace(grantID) == "" || strings.TrimSpace(tokenHash) == "" ||
+		strings.TrimSpace(worktreePath) == "" || expiresAt.IsZero() {
+		return ContractorGrant{}, Event{}, fmt.Errorf("%w: grant_id, token_hash, worktree_path, and expires_at are required", ErrInvalidInput)
+	}
+
+	now := s.now().UTC()
+	nowStr := formatTime(now)
+	expiresAt = expiresAt.UTC()
+	expiresStr := formatTime(expiresAt)
+
+	var (
+		updated ContractorGrant
+		ev      Event
+	)
+	err := s.withTx(ctx, func(tx *sql.Tx) error {
+		existing, err := scanContractorGrant(tx.QueryRowContext(
+			ctx,
+			`SELECT `+contractorGrantSelectCols+` FROM contractor_grants WHERE id = ?`,
+			grantID,
+		))
+		if err != nil {
+			return err
+		}
+		if existing.Status != ContractorGrantPendingCEO {
+			return fmt.Errorf("%w: grant %q is in status %q, want %q", ErrInvalidInput, grantID, existing.Status, ContractorGrantPendingCEO)
+		}
+		if err := requireContractorSeatTx(ctx, tx, existing.ContractorID); err != nil {
+			return err
+		}
+
+		if existing.KnockID != "" {
+			res, err := tx.ExecContext(
+				ctx,
+				`UPDATE knocks SET status = 'waved_in', resolution_note = 'CEO approved contractor engagement', resolved_by = 'ceo', resolved_at = ? WHERE id = ? AND status = 'pending'`,
+				nowStr, existing.KnockID,
+			)
+			if err != nil {
+				return fmt.Errorf("store: resolve knock %q: %w", existing.KnockID, err)
+			}
+			if rows, _ := res.RowsAffected(); rows > 0 {
+				if _, err := s.appendEventTx(ctx, tx, "knock.resolved", "knock", existing.KnockID, "ceo", map[string]string{
+					"knock_id":        existing.KnockID,
+					"status":          "waved_in",
+					"resolution_note": "CEO approved contractor engagement",
+					"resolved_by":     "ceo",
+				}); err != nil {
+					return err
+				}
+			}
+		}
+
+		if _, err := tx.ExecContext(ctx, `
+			UPDATE contractor_grants
+			SET token_hash = ?, approved_by = 'ceo', status = ?, worktree_path = ?,
+			    expires_at = ?, updated_at = ?
+			WHERE id = ?
+		`, tokenHash, ContractorGrantActive, worktreePath, expiresStr, nowStr, grantID); err != nil {
+			return fmt.Errorf("store: activate contractor grant %q: %w", grantID, err)
+		}
+
+		if _, err := tx.ExecContext(
+			ctx,
+			`UPDATE seats SET status = 'working', active_ticket_id = ?, updated_at = ? WHERE id = ?`,
+			existing.TicketID, nowStr, existing.ContractorID,
+		); err != nil {
+			return fmt.Errorf("store: activate contractor seat %q: %w", existing.ContractorID, err)
+		}
+
+		updated, err = scanContractorGrant(tx.QueryRowContext(
+			ctx,
+			`SELECT `+contractorGrantSelectCols+` FROM contractor_grants WHERE id = ?`,
+			grantID,
+		))
+		if err != nil {
+			return err
+		}
+		ev, err = s.appendEventTx(ctx, tx, "contractor.engaged", "contractor_grant", updated.ID, "ceo", updated)
+		return err
+	})
+	return updated, ev, err
+}
+
+// GetContractorGrant returns one contractor grant by ID or ErrNotFound.
+func (s *Store) GetContractorGrant(ctx context.Context, id string) (ContractorGrant, error) {
+	return scanContractorGrant(s.readDB.QueryRowContext(
+		ctx,
+		`SELECT `+contractorGrantSelectCols+` FROM contractor_grants WHERE id = ?`,
+		id,
+	))
+}
+
+// GetContractorGrantByTokenHash returns one contractor grant by its SHA-256 token hash or ErrNotFound.
+func (s *Store) GetContractorGrantByTokenHash(ctx context.Context, tokenHash string) (ContractorGrant, error) {
+	if strings.TrimSpace(tokenHash) == "" {
+		return ContractorGrant{}, ErrNotFound
+	}
+	return scanContractorGrant(s.readDB.QueryRowContext(
+		ctx,
+		`SELECT `+contractorGrantSelectCols+` FROM contractor_grants WHERE token_hash = ?`,
+		tokenHash,
+	))
+}
+
+// GetActiveContractorGrantByTicket returns the active contractor grant for ticketID or ErrNotFound.
+func (s *Store) GetActiveContractorGrantByTicket(ctx context.Context, ticketID string) (ContractorGrant, error) {
+	return scanContractorGrant(s.readDB.QueryRowContext(
+		ctx,
+		`SELECT `+contractorGrantSelectCols+` FROM contractor_grants WHERE ticket_id = ? AND status = ?`,
+		ticketID, ContractorGrantActive,
+	))
+}
+
+// ListContractorGrantsByTicket returns all grants for a ticket ordered by creation time.
+func (s *Store) ListContractorGrantsByTicket(ctx context.Context, ticketID string) ([]ContractorGrant, error) {
+	rows, err := s.readDB.QueryContext(
+		ctx,
+		`SELECT `+contractorGrantSelectCols+` FROM contractor_grants WHERE ticket_id = ? ORDER BY created_at ASC, id ASC`,
+		ticketID,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("store: list contractor grants for ticket %q: %w", ticketID, err)
+	}
+	defer rows.Close()
+	return scanContractorGrantRows(rows)
+}
+
+// ListContractorGrantsByContractor returns all grants for a contractor seat ordered by creation time.
+func (s *Store) ListContractorGrantsByContractor(ctx context.Context, contractorID string) ([]ContractorGrant, error) {
+	rows, err := s.readDB.QueryContext(
+		ctx,
+		`SELECT `+contractorGrantSelectCols+` FROM contractor_grants WHERE contractor_id = ? ORDER BY created_at ASC, id ASC`,
+		contractorID,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("store: list contractor grants for contractor %q: %w", contractorID, err)
+	}
+	defer rows.Close()
+	return scanContractorGrantRows(rows)
+}
+
+// RevokeContractorGrantsForTicket immediately marks all active and pending_ceo
+// grants for ticketID as revoked, resets affected contractor seats to idle while
+// preserving profile info, resolves pending approval knocks for the closed ticket,
+// and appends a contractor.grant_revoked event in the same transaction.
+// Returns ErrNotFound if no active or pending grants exist for ticketID.
+func (s *Store) RevokeContractorGrantsForTicket(ctx context.Context, ticketID, actor string) ([]ContractorGrant, error) {
+	if strings.TrimSpace(ticketID) == "" {
+		return nil, fmt.Errorf("%w: ticket_id is required", ErrInvalidInput)
+	}
+	if strings.TrimSpace(actor) == "" {
+		return nil, fmt.Errorf("%w: actor is required", ErrInvalidInput)
+	}
+
+	now := s.now().UTC()
+	nowStr := formatTime(now)
+
+	var revoked []ContractorGrant
+	err := s.withTx(ctx, func(tx *sql.Tx) error {
+		rows, err := tx.QueryContext(
+			ctx,
+			`SELECT `+contractorGrantSelectCols+` FROM contractor_grants WHERE ticket_id = ? AND status IN (?, ?) ORDER BY created_at ASC, id ASC`,
+			ticketID, ContractorGrantActive, ContractorGrantPendingCEO,
+		)
+		if err != nil {
+			return fmt.Errorf("store: query grants to revoke for %q: %w", ticketID, err)
+		}
+		grants, err := scanContractorGrantRows(rows)
+		_ = rows.Close()
+		if err != nil {
+			return err
+		}
+		if len(grants) == 0 {
+			return ErrNotFound
+		}
+
+		if _, err := tx.ExecContext(
+			ctx,
+			`UPDATE contractor_grants SET status = ?, revoked_at = ?, updated_at = ? WHERE ticket_id = ? AND status IN (?, ?)`,
+			ContractorGrantRevoked, nowStr, nowStr, ticketID, ContractorGrantActive, ContractorGrantPendingCEO,
+		); err != nil {
+			return fmt.Errorf("store: revoke contractor grants for %q: %w", ticketID, err)
+		}
+
+		seenContractors := make(map[string]bool, len(grants))
+		grantIDs := make([]string, 0, len(grants))
+		contractorIDs := make([]string, 0, len(grants))
+		for i := range grants {
+			grants[i].Status = ContractorGrantRevoked
+			t := now
+			grants[i].RevokedAt = &t
+			grants[i].UpdatedAt = now
+			grantIDs = append(grantIDs, grants[i].ID)
+
+			if !seenContractors[grants[i].ContractorID] {
+				seenContractors[grants[i].ContractorID] = true
+				contractorIDs = append(contractorIDs, grants[i].ContractorID)
+				if _, err := tx.ExecContext(
+					ctx,
+					`UPDATE seats SET status = 'idle', active_ticket_id = '', updated_at = ? WHERE id = ? AND active_ticket_id = ?`,
+					nowStr, grants[i].ContractorID, ticketID,
+				); err != nil {
+					return fmt.Errorf("store: reset contractor seat %q: %w", grants[i].ContractorID, err)
+				}
+			}
+
+			if grants[i].KnockID != "" {
+				res, err := tx.ExecContext(
+					ctx,
+					`UPDATE knocks SET status = 'resolved', resolution_note = 'ticket closed before ceo approval', resolved_by = ?, resolved_at = ? WHERE id = ? AND status = 'pending'`,
+					actor, nowStr, grants[i].KnockID,
+				)
+				if err != nil {
+					return fmt.Errorf("store: close pending knock %q: %w", grants[i].KnockID, err)
+				}
+				if affected, _ := res.RowsAffected(); affected > 0 {
+					if _, err := s.appendEventTx(ctx, tx, "knock.resolved", "knock", grants[i].KnockID, actor, map[string]string{
+						"knock_id":        grants[i].KnockID,
+						"status":          "resolved",
+						"resolution_note": "ticket closed before ceo approval",
+						"resolved_by":     actor,
+					}); err != nil {
+						return err
+					}
+				}
+			}
+		}
+
+		if _, err := s.appendEventTx(ctx, tx, "contractor.grant_revoked", "ticket", ticketID, actor, map[string]any{
+			"ticket_id":      ticketID,
+			"grant_ids":      grantIDs,
+			"contractor_ids": contractorIDs,
+			"revoked_at":     nowStr,
+		}); err != nil {
+			return err
+		}
+
+		revoked = grants
+		return nil
+	})
+	return revoked, err
+}
+
+// FinalizeContractorRevocation records the archive path on revoked grants and
+// appends the contractor.access_revoked event in the same transaction.
+func (s *Store) FinalizeContractorRevocation(
+	ctx context.Context,
+	ticketID string,
+	grantIDs []string,
+	contractorIDs []string,
+	archivePath string,
+	worktreeRemoved bool,
+	cleanupErr string,
+	actor string,
+) (Event, error) {
+	if strings.TrimSpace(ticketID) == "" {
+		return Event{}, fmt.Errorf("%w: ticket_id is required", ErrInvalidInput)
+	}
+	if strings.TrimSpace(actor) == "" {
+		return Event{}, fmt.Errorf("%w: actor is required", ErrInvalidInput)
+	}
+
+	now := s.now().UTC()
+	nowStr := formatTime(now)
+
+	var ev Event
+	err := s.withTx(ctx, func(tx *sql.Tx) error {
+		if archivePath != "" {
+			for _, id := range grantIDs {
+				if _, err := tx.ExecContext(
+					ctx,
+					`UPDATE contractor_grants SET archive_path = ?, updated_at = ? WHERE id = ? AND worktree_path != ''`,
+					archivePath, nowStr, id,
+				); err != nil {
+					return fmt.Errorf("store: record archive path on grant %q: %w", id, err)
+				}
+			}
+		}
+
+		payload := map[string]any{
+			"ticket_id":        ticketID,
+			"grant_ids":        grantIDs,
+			"contractor_ids":   contractorIDs,
+			"archive_path":     archivePath,
+			"worktree_removed": worktreeRemoved,
+			"revoked_at":       nowStr,
+		}
+		if cleanupErr != "" {
+			payload["cleanup_error"] = cleanupErr
+		}
+		var err error
+		ev, err = s.appendEventTx(ctx, tx, "contractor.access_revoked", "ticket", ticketID, actor, payload)
+		return err
+	})
+	return ev, err
+}
+
+func validateContractorGrantInput(grant *ContractorGrant, actor string) error {
+	if strings.TrimSpace(grant.ID) == "" || strings.TrimSpace(grant.ContractorID) == "" ||
+		strings.TrimSpace(grant.TicketID) == "" || strings.TrimSpace(grant.ApprovedBy) == "" {
+		return fmt.Errorf("%w: grant id, contractor_id, ticket_id, and approved_by are required", ErrInvalidInput)
+	}
+	if strings.TrimSpace(actor) == "" {
+		return fmt.Errorf("%w: actor is required", ErrInvalidInput)
+	}
+	if math.IsNaN(grant.BudgetCeilingUSD) || math.IsInf(grant.BudgetCeilingUSD, 0) || grant.BudgetCeilingUSD < 0 {
+		return fmt.Errorf("%w: budget_ceiling_usd must be finite and non-negative", ErrInvalidInput)
+	}
+	if grant.Status == "" {
+		grant.Status = ContractorGrantActive
+	}
+	switch grant.Status {
+	case ContractorGrantActive:
+		if strings.TrimSpace(grant.TokenHash) == "" {
+			return fmt.Errorf("%w: active contractor grant requires token_hash", ErrInvalidInput)
+		}
+		if grant.ExpiresAt.IsZero() {
+			return fmt.Errorf("%w: active contractor grant requires expires_at", ErrInvalidInput)
+		}
+		if len(grant.ScopeGlobs) == 0 {
+			return fmt.Errorf("%w: active contractor grant requires at least one scope glob", ErrInvalidInput)
+		}
+	case ContractorGrantPendingCEO:
+		if len(grant.ScopeGlobs) == 0 {
+			return fmt.Errorf("%w: pending contractor grant requires at least one scope glob", ErrInvalidInput)
+		}
+	case ContractorGrantRevoked, ContractorGrantExpired:
+	default:
+		return fmt.Errorf("%w: unknown contractor grant status %q", ErrInvalidInput, grant.Status)
+	}
+	return nil
+}
+
+func requireContractorSeatTx(ctx context.Context, tx *sql.Tx, seatID string) error {
+	var kind string
+	err := tx.QueryRowContext(ctx, `SELECT kind FROM seats WHERE id = ?`, seatID).Scan(&kind)
+	if errors.Is(err, sql.ErrNoRows) {
+		return fmt.Errorf("%w: contractor seat %q", ErrNotFound, seatID)
+	}
+	if err != nil {
+		return fmt.Errorf("store: inspect seat %q: %w", seatID, err)
+	}
+	if kind != "contractor" {
+		return fmt.Errorf("%w: seat %q has kind %q, want contractor", ErrInvalidInput, seatID, kind)
+	}
+	return nil
+}
+
+func marshalScopeGlobs(globs []string) (string, error) {
+	if globs == nil {
+		globs = []string{}
+	}
+	raw, err := json.Marshal(globs)
+	if err != nil {
+		return "", fmt.Errorf("%w: marshal scope_globs: %v", ErrInvalidInput, err)
+	}
+	return string(raw), nil
+}
+
+func scanContractorGrant(r rowScanner) (ContractorGrant, error) {
+	var (
+		g          ContractorGrant
+		tokenHash  sql.NullString
+		globsJSON  string
+		knockID    sql.NullString
+		expiresStr string
+		revokedStr sql.NullString
+		createdStr string
+		updatedStr string
+	)
+	err := r.Scan(
+		&g.ID, &g.ContractorID, &g.TicketID, &tokenHash, &globsJSON,
+		&g.BudgetCeilingUSD, &g.ApprovedBy, &g.Status, &g.WorktreePath, &g.ArchivePath,
+		&knockID, &expiresStr, &revokedStr, &createdStr, &updatedStr,
+	)
+	if errors.Is(err, sql.ErrNoRows) {
+		return ContractorGrant{}, ErrNotFound
+	}
+	if err != nil {
+		return ContractorGrant{}, fmt.Errorf("store: scan contractor grant: %w", err)
+	}
+	if tokenHash.Valid {
+		g.TokenHash = tokenHash.String
+	}
+	if knockID.Valid {
+		g.KnockID = knockID.String
+	}
+	if err := json.Unmarshal([]byte(globsJSON), &g.ScopeGlobs); err != nil {
+		return ContractorGrant{}, fmt.Errorf("store: decode scope_globs for grant %q: %w", g.ID, err)
+	}
+	if strings.TrimSpace(expiresStr) != "" {
+		if g.ExpiresAt, err = parseTime(expiresStr); err != nil {
+			return ContractorGrant{}, err
+		}
+	}
+	if g.RevokedAt, err = parseOptionalTime(revokedStr); err != nil {
+		return ContractorGrant{}, err
+	}
+	if g.CreatedAt, err = parseTime(createdStr); err != nil {
+		return ContractorGrant{}, err
+	}
+	if g.UpdatedAt, err = parseTime(updatedStr); err != nil {
+		return ContractorGrant{}, err
+	}
+	return g, nil
+}
+
+func scanContractorGrantRows(rows *sql.Rows) ([]ContractorGrant, error) {
+	out := make([]ContractorGrant, 0)
+	for rows.Next() {
+		g, err := scanContractorGrant(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, g)
+	}
+	return out, rows.Err()
+}
