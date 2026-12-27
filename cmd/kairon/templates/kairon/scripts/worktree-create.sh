@@ -91,8 +91,13 @@ fi
 
 echo -e "${BLUE}Creating worktree for spec ${SPEC_NAME}...${NC}" >&2
 
-# If branch already exists but worktree doesn't, remove the stale branch
-if git branch --list "$BRANCH_NAME" | grep -q "$BRANCH_NAME"; then
+# If branch already exists but worktree doesn't, either refuse (when opt-in
+# guard KAIRON_REFUSE_EXISTING_BRANCH=1 is set) or remove the stale branch.
+if git show-ref --verify --quiet "refs/heads/${BRANCH_NAME}"; then
+    if [ "${KAIRON_REFUSE_EXISTING_BRANCH:-0}" = "1" ]; then
+        echo -e "${RED}Error: Branch ${BRANCH_NAME} already exists; refusing to overwrite.${NC}" >&2
+        exit 1
+    fi
     echo -e "${YELLOW}Removing stale branch ${BRANCH_NAME}...${NC}" >&2
     # stdout is reserved for the worktree path; git prints "Deleted branch ..." on stdout
     git branch -D "$BRANCH_NAME" >&2

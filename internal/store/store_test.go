@@ -1272,7 +1272,7 @@ func TestSubmitHandoffAtomic_RollbackAndIncompleteReconciliation(t *testing.T) {
 		SeatID:     "backend-lead",
 		BaseGitSHA: "aaaa1111",
 		HeadSHA:    "bbbb2222",
-	}, "backend-lead", func(existing Handoff) (bool, error) {
+	}, "backend-lead", func(existing Handoff, _ []Handoff) (bool, error) {
 		return existing.ID == "h-crashed", nil
 	}, nil)
 	if err != nil || len(sup) != 1 || sup[0] != "h-crashed" {
@@ -1297,9 +1297,72 @@ func TestSubmitHandoffAtomic_RollbackAndIncompleteReconciliation(t *testing.T) {
 		SeatID:     "backend-lead",
 		BaseGitSHA: "aaaa1111",
 		HeadSHA:    "cccc3333",
-	}, "backend-lead", func(Handoff) (bool, error) {
+	}, "backend-lead", func(Handoff, []Handoff) (bool, error) {
 		return true, nil
 	}, nil); !errors.Is(err, ErrConflict) {
 		t.Fatalf("SubmitHandoffAtomic(with QA verdict) err = %v, want ErrConflict", err)
+	}
+
+	// 4. Ticket-level CEO override (empty handoff_id) blocks incomplete reconciliation.
+	if _, err := st.CreateTicket(ctx, Ticket{ID: "CO-010", Title: "Override Guard", Department: "Governance & State", Status: "In Progress", OwnerSeatID: "backend-lead", BaseBranch: "main"}, "boss"); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := st.SubmitHandoff(ctx, Handoff{
+		ID:         "h-ovr-crashed",
+		TicketID:   "CO-010",
+		SeatID:     "backend-lead",
+		BaseGitSHA: "aaaa1111",
+		HeadSHA:    "eeee5555",
+	}, "backend-lead"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.RecordCEOOverride(ctx, CEOOverride{
+		ID:       "ovr-ticket-null-hid",
+		TicketID: "CO-010",
+		HeadSHA:  "eeee5555",
+		Actor:    "ceo",
+		Reason:   "ticket-level override",
+	}, "ceo"); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := st.SubmitHandoffAtomic(ctx, Handoff{
+		ID:         "h-ovr-blocked",
+		TicketID:   "CO-010",
+		SeatID:     "backend-lead",
+		BaseGitSHA: "aaaa1111",
+		HeadSHA:    "ffff6666",
+	}, "backend-lead", func(Handoff, []Handoff) (bool, error) {
+		return true, nil
+	}, nil); !errors.Is(err, ErrConflict) {
+		t.Fatalf("SubmitHandoffAtomic(with ticket-level CEO override) err = %v, want ErrConflict", err)
+	}
+
+	// 5. CompleteHandoffMergeAtomic atomically merges and locks out subsequent verdicts/status changes.
+	ev, err := st.CompleteHandoffMergeAtomic(ctx, "CO-009", func(snap MergeSnapshot) (MergeDecision, error) {
+		if snap.Ticket.ID != "CO-009" || len(snap.Verdicts) != 1 {
+			t.Fatalf("unexpected MergeSnapshot: ticket=%q verdicts=%d", snap.Ticket.ID, len(snap.Verdicts))
+		}
+		return MergeDecision{
+			HandoffID:    "h-recovered",
+			Actor:        "merge-service",
+			MergePayload: map[string]string{"handoff_id": "h-recovered"},
+		}, nil
+	})
+	if err != nil || ev.EventType != "merge.completed" {
+		t.Fatalf("CompleteHandoffMergeAtomic = (%+v, %v)", ev, err)
+	}
+	if _, err := st.RecordQAVerdict(ctx, QAVerdict{
+		ID:             "v-after-merge",
+		HandoffID:      "h-recovered",
+		TicketID:       "CO-009",
+		HeadSHA:        "bbbb2222",
+		Verdict:        "FAIL",
+		ReviewerSeatID: "qa-verifier",
+		Summary:        "too late",
+	}, "qa-verifier"); !errors.Is(err, ErrConflict) {
+		t.Fatalf("RecordQAVerdict(merged handoff) err = %v, want ErrConflict", err)
+	}
+	if _, err := st.UpdateHandoffStatus(ctx, "h-recovered", "qa_failed", "qa-verifier"); !errors.Is(err, ErrConflict) {
+		t.Fatalf("UpdateHandoffStatus(merged handoff) err = %v, want ErrConflict", err)
 	}
 }

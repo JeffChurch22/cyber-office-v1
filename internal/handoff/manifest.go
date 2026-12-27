@@ -99,6 +99,22 @@ func ReadManifest(path string) (Manifest, error) {
 	return m, nil
 }
 
+// parseManifestHandoffID extracts a safe handoff_id from raw manifest bytes
+// when present, returning "" if absent, unparseable, or invalid as a filename segment.
+func parseManifestHandoffID(raw []byte) string {
+	var parsed struct {
+		HandoffID string `yaml:"handoff_id"`
+	}
+	if err := yaml.Unmarshal(raw, &parsed); err != nil {
+		return ""
+	}
+	id := strings.TrimSpace(parsed.HandoffID)
+	if id == "" || validateSegment("handoff_id", id) != nil {
+		return ""
+	}
+	return id
+}
+
 // verifyNoSymlinkFileChain verifies that targetFile sits strictly inside
 // rootDir and that rootDir, every intermediate directory, and targetFile itself
 // exist without symlinks.

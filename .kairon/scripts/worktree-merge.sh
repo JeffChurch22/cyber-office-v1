@@ -68,7 +68,11 @@ if git merge "$MERGE_TARGET" --no-ff -m "$MERGE_MSG"; then
 
         CAN_CLEANUP=1
         if [ "$HAS_WORKTREE" -eq 1 ]; then
-            if [ -n "$(git -C "$WORKTREE_PATH" status --porcelain 2>/dev/null)" ]; then
+            WT_REF=$(git -C "$WORKTREE_PATH" symbolic-ref --quiet HEAD 2>/dev/null || true)
+            if [ "$WT_REF" != "refs/heads/${BRANCH_NAME}" ]; then
+                CAN_CLEANUP=0
+                echo -e "${YELLOW}Warning: Worktree ${WORKTREE_PATH} is on ${WT_REF:-detached HEAD} (expected refs/heads/${BRANCH_NAME}); preserving worktree and branch.${NC}"
+            elif [ -n "$(git -C "$WORKTREE_PATH" status --porcelain 2>/dev/null)" ]; then
                 CAN_CLEANUP=0
                 echo -e "${YELLOW}Warning: Worktree ${WORKTREE_PATH} has uncommitted changes; preserving worktree and branch.${NC}"
             elif [ -n "$EXPECTED_SHA" ]; then
@@ -81,43 +85,29 @@ if git merge "$MERGE_TARGET" --no-ff -m "$MERGE_MSG"; then
         fi
 
         if [ "$CAN_CLEANUP" -eq 1 ]; then
-            BRANCH_DELETED=0
-            if [ -n "$CURRENT_BRANCH_SHA" ]; then
-                DELETE_OLD_SHA="${EXPECTED_SHA:-$CURRENT_BRANCH_SHA}"
-                # Atomic compare-and-delete: fails immediately if a concurrent
-                # builder commit advanced refs/heads/<branch> past DELETE_OLD_SHA.
-                if git update-ref -d "refs/heads/${BRANCH_NAME}" "$DELETE_OLD_SHA" 2>/dev/null; then
-                    BRANCH_DELETED=1
+            DELETE_OLD_SHA="${EXPECTED_SHA:-$CURRENT_BRANCH_SHA}"
+            if [ "$HAS_WORKTREE" -eq 1 ]; then
+                # Remove the clean, unlocked builder worktree FIRST while
+                # refs/heads/<branch> remains attached. If a concurrent builder
+                # commit lands before removal, HEAD is still attached so the
+                # commit advances refs/heads/<branch>; the subsequent atomic
+                # compare-and-delete then refuses to delete the branch and the
+                # commit stays reachable on refs/heads/<branch>.
+                if git worktree remove "$WORKTREE_PATH" 2>/dev/null; then
+                    echo -e "${GREEN}✓ Worktree removed${NC}"
                 else
                     CAN_CLEANUP=0
-                    echo -e "${YELLOW}Warning: Branch ${BRANCH_NAME} advanced concurrently (expected ${DELETE_OLD_SHA}); preserving worktree and branch.${NC}"
+                    echo -e "${YELLOW}Warning: Worktree ${WORKTREE_PATH} could not be cleanly removed (dirty or locked); preserving worktree and branch.${NC}"
                 fi
             fi
 
-            if [ "$CAN_CLEANUP" -eq 1 ]; then
-                if [ "$HAS_WORKTREE" -eq 1 ]; then
-                    # Detach the worktree HEAD to the exact merged SHA after the
-                    # atomic branch delete so git worktree remove (without --force)
-                    # evaluates cleanliness against the merged tree rather than an
-                    # unborn ref, while still protecting locked or dirty checkouts.
-                    if [ "$BRANCH_DELETED" -eq 1 ]; then
-                        git -C "$WORKTREE_PATH" update-ref --no-deref HEAD "$DELETE_OLD_SHA" 2>/dev/null || true
-                    fi
-                    if git worktree remove "$WORKTREE_PATH" 2>/dev/null; then
-                        echo -e "${GREEN}✓ Worktree removed${NC}"
-                        if [ "$BRANCH_DELETED" -eq 1 ]; then
-                            echo -e "${GREEN}✓ Branch ${BRANCH_NAME} deleted${NC}"
-                        fi
-                    else
-                        if [ "$BRANCH_DELETED" -eq 1 ]; then
-                            # Restore branch atomically only if still absent and re-attach HEAD.
-                            git update-ref "refs/heads/${BRANCH_NAME}" "$DELETE_OLD_SHA" "" 2>/dev/null || true
-                            git -C "$WORKTREE_PATH" symbolic-ref HEAD "refs/heads/${BRANCH_NAME}" 2>/dev/null || true
-                        fi
-                        echo -e "${YELLOW}Warning: Worktree ${WORKTREE_PATH} could not be cleanly removed (dirty or locked); preserving worktree and branch.${NC}"
-                    fi
-                elif [ "$BRANCH_DELETED" -eq 1 ]; then
+            if [ "$CAN_CLEANUP" -eq 1 ] && [ -n "$CURRENT_BRANCH_SHA" ]; then
+                # Atomic compare-and-delete: fails immediately if a concurrent
+                # commit advanced refs/heads/<branch> past DELETE_OLD_SHA.
+                if git update-ref -d "refs/heads/${BRANCH_NAME}" "$DELETE_OLD_SHA" 2>/dev/null; then
                     echo -e "${GREEN}✓ Branch ${BRANCH_NAME} deleted${NC}"
+                else
+                    echo -e "${YELLOW}Warning: Branch ${BRANCH_NAME} advanced concurrently (expected ${DELETE_OLD_SHA}); preserving branch.${NC}"
                 fi
             fi
         fi
