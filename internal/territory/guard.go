@@ -44,6 +44,11 @@ var validRoles = map[Role]bool{
 	RoleQAVerifier: true,
 }
 
+// IsValidRole reports whether role is a recognized three-way territory role.
+func IsValidRole(role Role) bool {
+	return validRoles[role]
+}
+
 var defaultToolActions = map[string]ToolAction{
 	"read_file":                  ToolActionRead,
 	"view_file":                  ToolActionRead,

@@ -1,0 +1,395 @@
+package charter
+
+import (
+	"errors"
+	"math"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/jbrinkman/kairon/internal/territory"
+)
+
+const validBackendLeadCharterYAML = `role: backend-lead
+mission: Own Go orchestration, SQLite event spine, governance guards, and daemon APIs.
+authority:
+  - Split assigned backend tickets into bounded chunks with race-tested Go checks.
+  - Delegate bounded subtasks to down-tier Helium subagents within depth limits.
+  - Stamp pre_review_ok and submit clean branches to the QA Handoff Tray.
+tools:
+  - read_file
+  - write_file
+  - edit_file
+  - run_command
+  - invoke_subagent
+  - send_message
+territory:
+  role: lead
+  department: backend
+  read_globs:
+    - "**"
+  write_globs:
+    - "cmd/**"
+    - "internal/**"
+    - "go.mod"
+    - "go.sum"
+  forbidden_globs:
+    - "web/**"
+    - "tests/**"
+    - "charters/**"
+subagents:
+  allowed: true
+  max_depth: 1
+  down_tier_models:
+    - gemini-helium-medium
+    - gemini-4-hydrogen-medium
+model:
+  agy_slug: gemini-4-neon-high
+  effort: high
+  escalation_models:
+    - gemini-4-carbon-high
+budget:
+  max_usd_per_ticket: 5.0
+  knock_budget: 2
+escalation:
+  - Route routine blockers and cross-department contract changes to @boss.
+  - Escalate failed down-tier subtasks strictly up-tier rather than retrying sideways.
+forbidden:
+  - id: no-merge
+    description: Never merge pull requests or push directly to main.
+    deny_permissions:
+      - "command(git merge)"
+      - "command(gh pr merge)"
+    deny_actions:
+      - "pr.merge"
+  - id: no-close-ticket
+    description: Never close tickets or bypass QA review.
+    deny_actions:
+      - "ticket.close"
+      - "qa.override"
+  - id: no-frontend-or-charters
+    description: Never edit frontend paths, QA tests, or charter files.
+    forbidden_globs:
+      - "web/**"
+      - "tests/**"
+      - "charters/**"
+  - id: no-web-search
+    description: Never run external web searches during backend execution.
+    forbid_tools:
+      - search_web
+audit_metrics:
+  - first_pass_qa_rate
+  - cost_per_passed_ticket
+  - rework_loop_count
+permissions_allow:
+  - "command(go test)"
+  - "command(go vet)"
+  - "command(git status)"
+`
+
+func TestParseCharterValid(t *testing.T) {
+	c, err := ParseCharter([]byte(validBackendLeadCharterYAML))
+	if err != nil {
+		t.Fatalf("ParseCharter(valid) unexpected error: %v", err)
+	}
+	if c.Role != "backend-lead" {
+		t.Errorf("Role = %q, want backend-lead", c.Role)
+	}
+	if c.Territory.Role != territory.RoleLead {
+		t.Errorf("Territory.Role = %q, want %q", c.Territory.Role, territory.RoleLead)
+	}
+	if c.Model.AgySlug != "gemini-4-neon-high" || c.Model.Effort != "high" {
+		t.Errorf("Model = %+v, want gemini-4-neon-high/high", c.Model)
+	}
+	if !c.Subagents.Allowed || c.Subagents.MaxDepth != 1 {
+		t.Errorf("Subagents = %+v, want allowed=true max_depth=1", c.Subagents)
+	}
+	if c.Budget.MaxUSDPerTicket != 5.0 || c.Budget.KnockBudget != 2 {
+		t.Errorf("Budget = %+v, want 5.0/2", c.Budget)
+	}
+	if len(c.Forbidden) != 4 {
+		t.Errorf("len(Forbidden) = %d, want 4", len(c.Forbidden))
+	}
+}
+
+func TestParseCharterRejectsToolTyposAndLegacyNames(t *testing.T) {
+	badTools := []string{
+		"read_flie",
+		"run_comand",
+		"read",
+		"write",
+		"shell",
+		"web_search",
+		"web_fetch",
+		"view_file",
+		"write_to_file",
+		"replace_file_content",
+		"bash",
+	}
+	for _, bad := range badTools {
+		t.Run(bad, func(t *testing.T) {
+			raw := strings.Replace(validBackendLeadCharterYAML, "  - read_file", "  - "+bad, 1)
+			_, err := ParseCharter([]byte(raw))
+			if !errors.Is(err, ErrUnknownTool) {
+				t.Fatalf("tool %q: err = %v, want ErrUnknownTool", bad, err)
+			}
+			if !strings.Contains(err.Error(), bad) {
+				t.Errorf("error %q should name offending tool %q", err.Error(), bad)
+			}
+		})
+	}
+}
+
+func TestParseCharterRejectsUnknownAgyModelsAndBadEffort(t *testing.T) {
+	badModels := []string{
+		"gemini-4-neonn-high",
+		"gemini-4-carbon-ultra",
+		"claude-sonnet-5.5",
+		"gpt-4o",
+		"unknown-model",
+	}
+	for _, slug := range badModels {
+		t.Run("model/"+slug, func(t *testing.T) {
+			raw := strings.Replace(validBackendLeadCharterYAML, "agy_slug: gemini-4-neon-high", "agy_slug: "+slug, 1)
+			_, err := ParseCharter([]byte(raw))
+			if !errors.Is(err, ErrUnknownModel) {
+				t.Fatalf("model %q: err = %v, want ErrUnknownModel", slug, err)
+			}
+			if !strings.Contains(err.Error(), slug) {
+				t.Errorf("error %q should name unknown slug %q", err.Error(), slug)
+			}
+		})
+	}
+
+	t.Run("unknown down_tier_model", func(t *testing.T) {
+		raw := strings.Replace(validBackendLeadCharterYAML, "- gemini-helium-medium", "- gemini-helium-turbo", 1)
+		_, err := ParseCharter([]byte(raw))
+		if !errors.Is(err, ErrUnknownModel) {
+			t.Fatalf("down_tier_model err = %v, want ErrUnknownModel", err)
+		}
+	})
+
+	t.Run("unknown escalation_model", func(t *testing.T) {
+		raw := strings.Replace(validBackendLeadCharterYAML, "- gemini-4-carbon-high", "- claude-sonnet-5.5", 1)
+		_, err := ParseCharter([]byte(raw))
+		if !errors.Is(err, ErrUnknownModel) {
+			t.Fatalf("escalation_model err = %v, want ErrUnknownModel", err)
+		}
+	})
+
+	t.Run("invalid effort", func(t *testing.T) {
+		raw := strings.Replace(validBackendLeadCharterYAML, "effort: high", "effort: turbo", 1)
+		_, err := ParseCharter([]byte(raw))
+		if !errors.Is(err, ErrInvalidCharter) {
+			t.Fatalf("invalid effort err = %v, want ErrInvalidCharter", err)
+		}
+	})
+
+	t.Run("mismatched slug effort suffix", func(t *testing.T) {
+		raw := strings.Replace(validBackendLeadCharterYAML, "effort: high", "effort: low", 1)
+		_, err := ParseCharter([]byte(raw))
+		if !errors.Is(err, ErrInvalidCharter) {
+			t.Fatalf("mismatched effort err = %v, want ErrInvalidCharter", err)
+		}
+	})
+}
+
+func TestParseCharterRejectsMissingRequiredSections(t *testing.T) {
+	sections := []struct {
+		name   string
+		remove string
+		want   string
+	}{
+		{"missing role", "role: backend-lead\n", "role"},
+		{"missing mission", "mission: Own Go orchestration, SQLite event spine, governance guards, and daemon APIs.\n", "mission"},
+		{"missing authority", "authority:\n  - Split assigned backend tickets into bounded chunks with race-tested Go checks.\n  - Delegate bounded subtasks to down-tier Helium subagents within depth limits.\n  - Stamp pre_review_ok and submit clean branches to the QA Handoff Tray.\n", "authority"},
+		{"missing tools", "tools:\n  - read_file\n  - write_file\n  - edit_file\n  - run_command\n  - invoke_subagent\n  - send_message\n", "tools"},
+		{"missing territory.write_globs", "  write_globs:\n    - \"cmd/**\"\n    - \"internal/**\"\n    - \"go.mod\"\n    - \"go.sum\"\n", "write_globs"},
+		{"missing territory.read_globs", "  read_globs:\n    - \"**\"\n", "read_globs"},
+		{"missing territory.forbidden_globs", "  forbidden_globs:\n    - \"web/**\"\n    - \"tests/**\"\n    - \"charters/**\"\n", "forbidden_globs"},
+		{"missing subagents.allowed", "  allowed: true\n", "allowed"},
+		{"missing subagents.max_depth", "  max_depth: 1\n", "max_depth"},
+		{"missing subagents.down_tier_models", "  down_tier_models:\n    - gemini-helium-medium\n    - gemini-4-hydrogen-medium\n", "down_tier_models"},
+		{"missing model.agy_slug", "  agy_slug: gemini-4-neon-high\n", "agy_slug"},
+		{"missing model.effort", "  effort: high\n", "effort"},
+		{"missing budget.max_usd_per_ticket", "  max_usd_per_ticket: 5.0\n", "max_usd_per_ticket"},
+		{"missing budget.knock_budget", "  knock_budget: 2\n", "knock_budget"},
+		{"missing escalation", "escalation:\n  - Route routine blockers and cross-department contract changes to @boss.\n  - Escalate failed down-tier subtasks strictly up-tier rather than retrying sideways.\n", "escalation"},
+		{"missing audit_metrics", "audit_metrics:\n  - first_pass_qa_rate\n  - cost_per_passed_ticket\n  - rework_loop_count\n", "audit_metrics"},
+	}
+
+	for _, tc := range sections {
+		t.Run(tc.name, func(t *testing.T) {
+			if !strings.Contains(validBackendLeadCharterYAML, tc.remove) {
+				t.Fatalf("test fixture does not contain %q", tc.remove)
+			}
+			raw := strings.Replace(validBackendLeadCharterYAML, tc.remove, "", 1)
+			_, err := ParseCharter([]byte(raw))
+			if !errors.Is(err, ErrInvalidCharter) {
+				t.Fatalf("%s: err = %v, want ErrInvalidCharter", tc.name, err)
+			}
+			if !strings.Contains(err.Error(), tc.want) {
+				t.Errorf("%s: error %q should mention %q", tc.name, err.Error(), tc.want)
+			}
+		})
+	}
+}
+
+func TestParseCharterRejectsUnknownFieldsAndPersonalityKeys(t *testing.T) {
+	cases := []struct {
+		name  string
+		extra string
+	}{
+		{"unknown top-level key", "unknown_field: true\n"},
+		{"personality inside charter", "personality:\n  skin: neon\n"},
+		{"welcomeMessage inside charter", "welcomeMessage: hello\n"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := ParseCharter([]byte(validBackendLeadCharterYAML + "\n" + tc.extra))
+			if !errors.Is(err, ErrInvalidCharter) {
+				t.Fatalf("%s: err = %v, want ErrInvalidCharter", tc.name, err)
+			}
+		})
+	}
+}
+
+func TestParseCharterRejectsSemanticAndForbiddenViolations(t *testing.T) {
+	t.Run("prose-only forbidden rule rejected", func(t *testing.T) {
+		raw := validBackendLeadCharterYAML + `
+  - id: prose-only
+    description: Please be nice and do not break anything.
+`
+		// Insert prose-only inside forbidden block instead of at end of document.
+		raw = strings.Replace(validBackendLeadCharterYAML, "audit_metrics:", "  - id: prose-only\n    description: Please do not break things.\naudit_metrics:", 1)
+		_, err := ParseCharter([]byte(raw))
+		if !errors.Is(err, ErrInvalidCharter) {
+			t.Fatalf("prose-only forbidden err = %v, want ErrInvalidCharter", err)
+		}
+		if !strings.Contains(err.Error(), "prose-only") {
+			t.Errorf("error %q should name rule id prose-only", err.Error())
+		}
+	})
+
+	t.Run("forbid_tools conflicts with tools allowlist", func(t *testing.T) {
+		raw := strings.Replace(validBackendLeadCharterYAML, "      - search_web", "      - read_file", 1)
+		_, err := ParseCharter([]byte(raw))
+		if !errors.Is(err, ErrForbiddenConflict) {
+			t.Fatalf("forbid_tools conflict err = %v, want ErrForbiddenConflict", err)
+		}
+	})
+
+	t.Run("deny_permissions conflicts with permissions_allow", func(t *testing.T) {
+		raw := strings.Replace(validBackendLeadCharterYAML, `      - "command(git merge)"`, `      - "command(go test)"`, 1)
+		_, err := ParseCharter([]byte(raw))
+		if !errors.Is(err, ErrForbiddenConflict) {
+			t.Fatalf("deny_permissions conflict err = %v, want ErrForbiddenConflict", err)
+		}
+	})
+
+	t.Run("subagents disallowed with invoke_subagent tool", func(t *testing.T) {
+		raw := strings.Replace(validBackendLeadCharterYAML, "  allowed: true\n  max_depth: 1\n  down_tier_models:\n    - gemini-helium-medium\n    - gemini-4-hydrogen-medium", "  allowed: false\n  max_depth: 0\n  down_tier_models: []", 1)
+		_, err := ParseCharter([]byte(raw))
+		if !errors.Is(err, ErrInvalidCharter) {
+			t.Fatalf("subagents disallowed with tool err = %v, want ErrInvalidCharter", err)
+		}
+	})
+
+	t.Run("subagents max_depth exceeds cap", func(t *testing.T) {
+		raw := strings.Replace(validBackendLeadCharterYAML, "max_depth: 1", "max_depth: 4", 1)
+		_, err := ParseCharter([]byte(raw))
+		if !errors.Is(err, ErrInvalidCharter) {
+			t.Fatalf("max_depth > 3 err = %v, want ErrInvalidCharter", err)
+		}
+	})
+
+	t.Run("blanket write_globs rejected", func(t *testing.T) {
+		raw := strings.Replace(validBackendLeadCharterYAML, `    - "cmd/**"`, `    - "**"`, 1)
+		_, err := ParseCharter([]byte(raw))
+		if !errors.Is(err, ErrInvalidCharter) {
+			t.Fatalf("blanket write_globs err = %v, want ErrInvalidCharter", err)
+		}
+	})
+
+	t.Run("command permission without run_command tool rejected", func(t *testing.T) {
+		raw := strings.Replace(validBackendLeadCharterYAML, "  - run_command\n", "", 1)
+		_, err := ParseCharter([]byte(raw))
+		if !errors.Is(err, ErrInvalidCharter) {
+			t.Fatalf("command permission without run_command err = %v, want ErrInvalidCharter", err)
+		}
+	})
+
+	t.Run("NaN budget rejected in Go struct validation", func(t *testing.T) {
+		c, err := ParseCharter([]byte(validBackendLeadCharterYAML))
+		if err != nil {
+			t.Fatalf("unexpected parse err: %v", err)
+		}
+		c.Budget.MaxUSDPerTicket = math.NaN()
+		if err := c.Validate(); !errors.Is(err, ErrInvalidCharter) {
+			t.Fatalf("NaN budget err = %v, want ErrInvalidCharter", err)
+		}
+	})
+
+	t.Run("subagents allowed with empty down_tier_models rejected", func(t *testing.T) {
+		raw := strings.Replace(validBackendLeadCharterYAML, "  down_tier_models:\n    - gemini-helium-medium\n    - gemini-4-hydrogen-medium", "  down_tier_models: []", 1)
+		if _, err := ParseCharter([]byte(raw)); !errors.Is(err, ErrInvalidCharter) {
+			t.Fatalf("allowed=true with empty down_tier_models err = %v, want ErrInvalidCharter", err)
+		}
+	})
+
+	t.Run("write_globs exact conflict with forbidden_globs rejected", func(t *testing.T) {
+		raw := strings.Replace(validBackendLeadCharterYAML, `    - "go.sum"`, `    - "web/**"`, 1)
+		if _, err := ParseCharter([]byte(raw)); !errors.Is(err, ErrForbiddenConflict) {
+			t.Fatalf("write_globs conflict err = %v, want ErrForbiddenConflict", err)
+		}
+	})
+
+	t.Run("permissions_allow targeting forbidden_glob rejected", func(t *testing.T) {
+		raw := validBackendLeadCharterYAML + "  - \"write_file(web/app.tsx)\"\n"
+		if _, err := ParseCharter([]byte(raw)); !errors.Is(err, ErrForbiddenConflict) {
+			t.Fatalf("permissions_allow targeting forbidden_glob err = %v, want ErrForbiddenConflict", err)
+		}
+	})
+
+	t.Run("duplicate YAML keys rejected", func(t *testing.T) {
+		raw := validBackendLeadCharterYAML + "role: backend-lead\n"
+		if _, err := ParseCharter([]byte(raw)); !errors.Is(err, ErrInvalidCharter) {
+			t.Fatalf("duplicate key err = %v, want ErrInvalidCharter", err)
+		}
+	})
+
+	t.Run("multi-document YAML rejected", func(t *testing.T) {
+		raw := validBackendLeadCharterYAML + "\n---\nrole: extra\n"
+		if _, err := ParseCharter([]byte(raw)); !errors.Is(err, ErrInvalidCharter) {
+			t.Fatalf("multi-doc YAML err = %v, want ErrInvalidCharter", err)
+		}
+	})
+}
+
+func TestLoadCharterFileChecksRoleMatchesDirectory(t *testing.T) {
+	dir := t.TempDir()
+	goodDir := filepath.Join(dir, "charters", "backend-lead")
+	if err := os.MkdirAll(goodDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	goodPath := filepath.Join(goodDir, "charter.yaml")
+	if err := os.WriteFile(goodPath, []byte(validBackendLeadCharterYAML), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := LoadCharterFile(goodPath); err != nil {
+		t.Fatalf("LoadCharterFile(matching dir) unexpected error: %v", err)
+	}
+
+	wrongDir := filepath.Join(dir, "charters", "frontend-lead")
+	if err := os.MkdirAll(wrongDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	wrongPath := filepath.Join(wrongDir, "charter.yaml")
+	if err := os.WriteFile(wrongPath, []byte(validBackendLeadCharterYAML), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := LoadCharterFile(wrongPath); !errors.Is(err, ErrInvalidCharter) {
+		t.Fatalf("LoadCharterFile(mismatched dir) err = %v, want ErrInvalidCharter", err)
+	}
+}

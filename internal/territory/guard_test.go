@@ -684,3 +684,16 @@ func TestConcurrentAuthorizePathRaceFree(t *testing.T) {
 	}
 	wg.Wait()
 }
+
+func TestIsValidRole(t *testing.T) {
+	for _, r := range []Role{RoleCEO, RoleBoss, RoleAuditor, RoleArchitect, RoleLead, RoleStaff, RoleContractor, RoleQAVerifier} {
+		if !IsValidRole(r) {
+			t.Errorf("IsValidRole(%q) = false, want true", r)
+		}
+	}
+	for _, bad := range []Role{"", "unknown", "admin", "Lead"} {
+		if IsValidRole(bad) {
+			t.Errorf("IsValidRole(%q) = true, want false", bad)
+		}
+	}
+}

@@ -462,6 +462,13 @@ func resolveAuditResources(conf agentConfigFile, skillsFS fs.FS) (skills []audit
 	return skills, hooks, ignored, problems
 }
 
+// CheckRTCC returns one message per RTCC problem in prompt text: each missing
+// level-2 heading, and an out-of-order report if the present ones are not in
+// Role, Task, Context, Constraints order. Headings in code fences do not count.
+func CheckRTCC(text string) []string {
+	return checkRTCC(text)
+}
+
 // checkRTCC returns one message per RTCC problem in prompt text: each missing
 // level-2 heading, and an out-of-order report if the present ones are not in
 // Role, Task, Context, Constraints order. Headings in code fences do not count.

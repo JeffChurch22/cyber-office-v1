@@ -1,0 +1,645 @@
+package charter
+
+import (
+	"bytes"
+	"errors"
+	"fmt"
+	"io"
+	"math"
+	"os"
+	"path/filepath"
+	"regexp"
+	"strings"
+
+	"gopkg.in/yaml.v3"
+
+	"github.com/jbrinkman/kairon/internal/config"
+	"github.com/jbrinkman/kairon/internal/territory"
+)
+
+// Sentinel errors returned by charter parsing, validation, compilation, and enforcement.
+var (
+	ErrInvalidCharter     = errors.New("charter: invalid charter")
+	ErrUnknownTool        = errors.New("charter: unknown Antigravity tool")
+	ErrUnknownModel       = errors.New("charter: unknown agy model slug")
+	ErrInvalidPersonality = errors.New("charter: invalid personality overlay")
+	ErrRTCCViolation      = errors.New("charter: compiled prompt failed RTCC heading audit")
+	ErrForbiddenConflict  = errors.New("charter: forbidden rule conflicts with allowlist")
+	ErrActionForbidden    = errors.New("charter: action forbidden by role charter")
+	ErrToolForbidden      = errors.New("charter: tool forbidden by role charter")
+)
+
+var (
+	kebabIDRe     = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,63}$`)
+	actionIDRe    = regexp.MustCompile(`^[a-z][a-z0-9_]*(\.[a-z][a-z0-9_]*)+$`)
+	atxHeadingRe  = regexp.MustCompile(`^ {0,3}#{1,6}([ 	]|$)`)
+	frontmatterRe = regexp.MustCompile(`^---[ 	]*$`)
+	codeFenceRe   = regexp.MustCompile("^ {0,3}(`{3,}|~{3,})")
+)
+
+// Charter is the strict, auditable role definition loaded from charters/<role>/charter.yaml.
+// Personality and visual skin fields are intentionally excluded so they can never alter permissions.
+type Charter struct {
+	Role             string          `yaml:"role" json:"role"`
+	Mission          string          `yaml:"mission" json:"mission"`
+	Authority        []string        `yaml:"authority" json:"authority"`
+	Tools            []string        `yaml:"tools" json:"tools"`
+	Territory        TerritorySpec   `yaml:"territory" json:"territory"`
+	Subagents        SubagentSpec    `yaml:"subagents" json:"subagents"`
+	Model            ModelSpec       `yaml:"model" json:"model"`
+	Budget           BudgetSpec      `yaml:"budget" json:"budget"`
+	Escalation       []string        `yaml:"escalation" json:"escalation"`
+	Forbidden        []ForbiddenRule `yaml:"forbidden" json:"forbidden"`
+	AuditMetrics     []string        `yaml:"audit_metrics" json:"audit_metrics"`
+	PermissionsAllow []string        `yaml:"permissions_allow,omitempty" json:"permissions_allow,omitempty"`
+	TaskSteps        []string        `yaml:"task_steps,omitempty" json:"task_steps,omitempty"`
+	ContextNotes     []string        `yaml:"context_notes,omitempty" json:"context_notes,omitempty"`
+	Resources        []string        `yaml:"resources,omitempty" json:"resources,omitempty"`
+}
+
+// TerritorySpec defines three-way file access patterns for the role.
+type TerritorySpec struct {
+	Role           territory.Role `yaml:"role,omitempty" json:"role,omitempty"`
+	Department     string         `yaml:"department,omitempty" json:"department,omitempty"`
+	ReadGlobs      []string       `yaml:"read_globs" json:"read_globs"`
+	WriteGlobs     []string       `yaml:"write_globs" json:"write_globs"`
+	ForbiddenGlobs []string       `yaml:"forbidden_globs" json:"forbidden_globs"`
+}
+
+// SubagentSpec defines whether and how deeply the role may delegate to down-tier models.
+type SubagentSpec struct {
+	Allowed        bool     `yaml:"allowed" json:"allowed"`
+	MaxDepth       int      `yaml:"max_depth" json:"max_depth"`
+	DownTierModels []string `yaml:"down_tier_models" json:"down_tier_models"`
+}
+
+// ModelSpec pins the role's Antigravity CLI (`agy`) model slug and reasoning effort.
+type ModelSpec struct {
+	AgySlug          string   `yaml:"agy_slug" json:"agy_slug"`
+	Effort           string   `yaml:"effort" json:"effort"`
+	EscalationModels []string `yaml:"escalation_models,omitempty" json:"escalation_models,omitempty"`
+}
+
+// BudgetSpec sets per-ticket shadow USD cap and CEO knock budget.
+type BudgetSpec struct {
+	MaxUSDPerTicket float64 `yaml:"max_usd_per_ticket" json:"max_usd_per_ticket"`
+	KnockBudget     int     `yaml:"knock_budget" json:"knock_budget"`
+}
+
+// ForbiddenRule pairs a human-readable constraint with at least one Go-enforced
+// control (territory glob, agy permission deny rule, forbidden tool, or denied governance action).
+type ForbiddenRule struct {
+	ID              string   `yaml:"id" json:"id"`
+	Description     string   `yaml:"description" json:"description"`
+	ForbiddenGlobs  []string `yaml:"forbidden_globs,omitempty" json:"forbidden_globs,omitempty"`
+	DenyPermissions []string `yaml:"deny_permissions,omitempty" json:"deny_permissions,omitempty"`
+	ForbidTools     []string `yaml:"forbid_tools,omitempty" json:"forbid_tools,omitempty"`
+	DenyActions     []string `yaml:"deny_actions,omitempty" json:"deny_actions,omitempty"`
+}
+
+// ParseCharter strictly decodes and validates a charter.yaml document.
+// It rejects unknown fields, duplicate YAML keys, multi-document YAML, missing
+// required sections, unknown Antigravity tools, unknown agy model slugs, and
+// forbidden rules lacking Go code enforcement.
+func ParseCharter(data []byte) (Charter, error) {
+	root, err := parseStrictYAMLMapping(data, ErrInvalidCharter)
+	if err != nil {
+		return Charter{}, err
+	}
+
+	requiredTop := []string{
+		"role", "mission", "authority", "tools", "territory",
+		"subagents", "model", "budget", "escalation", "forbidden", "audit_metrics",
+	}
+	topKeys, err := checkRequiredMappingKeys(root, "", requiredTop, ErrInvalidCharter)
+	if err != nil {
+		return Charter{}, err
+	}
+
+	nestedRequired := map[string][]string{
+		"territory": {"read_globs", "write_globs", "forbidden_globs"},
+		"subagents": {"allowed", "max_depth", "down_tier_models"},
+		"model":     {"agy_slug", "effort"},
+		"budget":    {"max_usd_per_ticket", "knock_budget"},
+	}
+	for section, keys := range nestedRequired {
+		node := topKeys[section]
+		if node == nil || node.Kind != yaml.MappingNode {
+			return Charter{}, fmt.Errorf("%w: section %q must be a YAML mapping", ErrInvalidCharter, section)
+		}
+		if _, err := checkRequiredMappingKeys(node, section+".", keys, ErrInvalidCharter); err != nil {
+			return Charter{}, err
+		}
+	}
+
+	var c Charter
+	dec := yaml.NewDecoder(bytes.NewReader(data))
+	dec.KnownFields(true)
+	if err := dec.Decode(&c); err != nil {
+		return Charter{}, fmt.Errorf("%w: %v", ErrInvalidCharter, err)
+	}
+	if err := c.Validate(); err != nil {
+		return Charter{}, err
+	}
+	return c, nil
+}
+
+// LoadCharterFile reads and strictly validates a charter.yaml file from disk.
+// When the file basename is "charter.yaml", the parent directory name must match charter.Role.
+func LoadCharterFile(path string) (Charter, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return Charter{}, fmt.Errorf("%w: reading %s: %v", ErrInvalidCharter, path, err)
+	}
+	c, err := ParseCharter(data)
+	if err != nil {
+		return Charter{}, err
+	}
+	if filepath.Base(path) == "charter.yaml" {
+		dirName := filepath.Base(filepath.Dir(path))
+		if dirName != c.Role {
+			return Charter{}, fmt.Errorf("%w: charter directory %q does not match charter role %q", ErrInvalidCharter, dirName, c.Role)
+		}
+	}
+	return c, nil
+}
+
+// EffectiveTerritoryRole returns the explicit territory.role or derives one
+// from charter.Role for standard Cyber Office roles.
+func (c Charter) EffectiveTerritoryRole() (territory.Role, error) {
+	if c.Territory.Role != "" {
+		if !territory.IsValidRole(c.Territory.Role) {
+			return "", fmt.Errorf("%w: unknown territory.role %q", ErrInvalidCharter, c.Territory.Role)
+		}
+		return c.Territory.Role, nil
+	}
+	derived, ok := deriveTerritoryRole(c.Role)
+	if !ok || !territory.IsValidRole(derived) {
+		return "", fmt.Errorf("%w: territory.role is required for role %q", ErrInvalidCharter, c.Role)
+	}
+	return derived, nil
+}
+
+// Validate checks every schema, catalog, territory, budget, subagent, and
+// forbidden-rule invariant on c.
+func (c Charter) Validate() error {
+	if !kebabIDRe.MatchString(c.Role) {
+		return fmt.Errorf("%w: role %q must be lowercase kebab-case (1-64 chars)", ErrInvalidCharter, c.Role)
+	}
+	if err := validateSafeText("mission", c.Mission, false); err != nil {
+		return err
+	}
+	if err := validateNonEmptyTextList("authority", c.Authority); err != nil {
+		return err
+	}
+	if err := validateNonEmptyTextList("escalation", c.Escalation); err != nil {
+		return err
+	}
+	if err := validateNonEmptyTextList("audit_metrics", c.AuditMetrics); err != nil {
+		return err
+	}
+	if err := validateOptionalTextList("task_steps", c.TaskSteps); err != nil {
+		return err
+	}
+	if err := validateOptionalTextList("context_notes", c.ContextNotes); err != nil {
+		return err
+	}
+	if err := validateOptionalTextList("resources", c.Resources); err != nil {
+		return err
+	}
+
+	// Validate tools allowlist.
+	toolSet := make(map[string]bool, len(c.Tools))
+	for _, tool := range c.Tools {
+		if !IsValidTool(tool) {
+			return fmt.Errorf("%w: %q (valid Antigravity tools: %s)", ErrUnknownTool, tool, strings.Join(ValidTools(), ", "))
+		}
+		if toolSet[tool] {
+			return fmt.Errorf("%w: duplicate tool %q in tools allowlist", ErrInvalidCharter, tool)
+		}
+		toolSet[tool] = true
+	}
+
+	// Validate territory role, department, and globs.
+	if _, err := c.EffectiveTerritoryRole(); err != nil {
+		return err
+	}
+	if c.Territory.Department != "" && !kebabIDRe.MatchString(c.Territory.Department) {
+		return fmt.Errorf("%w: territory.department %q must be lowercase kebab-case", ErrInvalidCharter, c.Territory.Department)
+	}
+	if err := validateGlobList("territory.read_globs", c.Territory.ReadGlobs, false); err != nil {
+		return err
+	}
+	if err := validateGlobList("territory.write_globs", c.Territory.WriteGlobs, true); err != nil {
+		return err
+	}
+	if err := validateGlobList("territory.forbidden_globs", c.Territory.ForbiddenGlobs, false); err != nil {
+		return err
+	}
+
+	// Validate model and effort.
+	if err := validateModelSpec(c.Model); err != nil {
+		return err
+	}
+
+	// Validate subagents.
+	if err := validateSubagentSpec(c.Subagents, toolSet); err != nil {
+		return err
+	}
+
+	// Validate budget.
+	if math.IsNaN(c.Budget.MaxUSDPerTicket) || math.IsInf(c.Budget.MaxUSDPerTicket, 0) || c.Budget.MaxUSDPerTicket <= 0 {
+		return fmt.Errorf("%w: budget.max_usd_per_ticket must be finite and > 0 (got %v)", ErrInvalidCharter, c.Budget.MaxUSDPerTicket)
+	}
+	if c.Budget.KnockBudget < 0 {
+		return fmt.Errorf("%w: budget.knock_budget must be >= 0 (got %d)", ErrInvalidCharter, c.Budget.KnockBudget)
+	}
+
+	// Validate optional permissions_allow and ensure every rule is backed by an allowed tool.
+	allowSet := make(map[string]bool, len(c.PermissionsAllow))
+	for _, rawRule := range c.PermissionsAllow {
+		rule := strings.TrimSpace(rawRule)
+		if err := config.ValidatePermissionRule(rule); err != nil {
+			return fmt.Errorf("%w: permissions_allow: %v", ErrInvalidCharter, err)
+		}
+		if err := checkPermissionMatchesTools(rule, toolSet); err != nil {
+			return err
+		}
+		if allowSet[rule] {
+			return fmt.Errorf("%w: duplicate permissions_allow rule %q", ErrInvalidCharter, rule)
+		}
+		allowSet[rule] = true
+	}
+
+	// Validate forbidden rules (every rule must carry code enforcement).
+	if len(c.Forbidden) == 0 {
+		return fmt.Errorf("%w: forbidden must contain at least one enforced rule", ErrInvalidCharter)
+	}
+	seenIDs := make(map[string]bool, len(c.Forbidden))
+	for _, rule := range c.Forbidden {
+		if !kebabIDRe.MatchString(rule.ID) {
+			return fmt.Errorf("%w: forbidden rule id %q must be lowercase kebab-case", ErrInvalidCharter, rule.ID)
+		}
+		if seenIDs[rule.ID] {
+			return fmt.Errorf("%w: duplicate forbidden rule id %q", ErrInvalidCharter, rule.ID)
+		}
+		seenIDs[rule.ID] = true
+
+		if err := validateSafeText("forbidden["+rule.ID+"].description", rule.Description, false); err != nil {
+			return err
+		}
+		enforcedCount := len(rule.ForbiddenGlobs) + len(rule.DenyPermissions) + len(rule.ForbidTools) + len(rule.DenyActions)
+		if enforcedCount == 0 {
+			return fmt.Errorf("%w: forbidden rule %q has no code enforcement (set at least one of forbidden_globs, deny_permissions, forbid_tools, or deny_actions)", ErrInvalidCharter, rule.ID)
+		}
+		if err := validateGlobList("forbidden["+rule.ID+"].forbidden_globs", rule.ForbiddenGlobs, false); err != nil {
+			return err
+		}
+		for _, dp := range rule.DenyPermissions {
+			trimmed := strings.TrimSpace(dp)
+			if err := ValidateDenyPermissionRule(trimmed); err != nil {
+				return fmt.Errorf("%w: forbidden[%s].deny_permissions: %v", ErrInvalidCharter, rule.ID, err)
+			}
+			if allowSet[trimmed] {
+				return fmt.Errorf("%w: forbidden[%s] denies %q which is also in permissions_allow", ErrForbiddenConflict, rule.ID, trimmed)
+			}
+		}
+		for _, ft := range rule.ForbidTools {
+			if !IsValidTool(ft) {
+				return fmt.Errorf("%w: forbidden[%s].forbid_tools: %q", ErrUnknownTool, rule.ID, ft)
+			}
+			if toolSet[ft] {
+				return fmt.Errorf("%w: forbidden[%s] forbids tool %q which is in tools allowlist", ErrForbiddenConflict, rule.ID, ft)
+			}
+		}
+		for _, act := range rule.DenyActions {
+			if !actionIDRe.MatchString(act) {
+				return fmt.Errorf("%w: forbidden[%s].deny_actions %q must use domain.action syntax (e.g. pr.merge)", ErrInvalidCharter, rule.ID, act)
+			}
+		}
+	}
+	// Check write_globs and file permissions_allow against merged forbidden_globs.
+	mergedForbiddenGlobs := collectMergedForbiddenGlobs(c)
+	forbiddenGlobSet := make(map[string]bool, len(mergedForbiddenGlobs))
+	for _, fg := range mergedForbiddenGlobs {
+		forbiddenGlobSet[fg] = true
+	}
+	for _, wg := range c.Territory.WriteGlobs {
+		if forbiddenGlobSet[wg] {
+			return fmt.Errorf("%w: territory.write_globs entry %q is also forbidden", ErrForbiddenConflict, wg)
+		}
+	}
+	for _, rawRule := range c.PermissionsAllow {
+		rule := strings.TrimSpace(rawRule)
+		action, target, ok := splitPermissionRule(rule)
+		if !ok || (action != "read_file" && action != "write_file") {
+			continue
+		}
+		for _, fg := range mergedForbiddenGlobs {
+			if target == fg || territory.MatchGlob(fg, target) {
+				return fmt.Errorf("%w: permissions_allow %q targets forbidden glob %q", ErrForbiddenConflict, rule, fg)
+			}
+		}
+	}
+	return nil
+}
+
+func validateModelSpec(m ModelSpec) error {
+	info, ok := validAgyModels[m.AgySlug]
+	if !ok {
+		return fmt.Errorf("%w: %q", ErrUnknownModel, m.AgySlug)
+	}
+	if !IsValidEffort(m.Effort) {
+		return fmt.Errorf("%w: invalid model.effort %q (must be one of none, low, medium, high, xhigh, max)", ErrInvalidCharter, m.Effort)
+	}
+	if info.effortSuffix != "" && m.Effort != info.effortSuffix {
+		return fmt.Errorf("%w: model.agy_slug %q implies effort %q, got %q", ErrInvalidCharter, m.AgySlug, info.effortSuffix, m.Effort)
+	}
+	seenEsc := make(map[string]bool, len(m.EscalationModels))
+	for _, slug := range m.EscalationModels {
+		if !IsValidModel(slug) {
+			return fmt.Errorf("%w: escalation model %q", ErrUnknownModel, slug)
+		}
+		if seenEsc[slug] {
+			return fmt.Errorf("%w: duplicate model.escalation_models entry %q", ErrInvalidCharter, slug)
+		}
+		seenEsc[slug] = true
+	}
+	return nil
+}
+
+func validateSubagentSpec(s SubagentSpec, toolSet map[string]bool) error {
+	if s.MaxDepth < 0 {
+		return fmt.Errorf("%w: subagents.max_depth must be >= 0 (got %d)", ErrInvalidCharter, s.MaxDepth)
+	}
+	if !s.Allowed {
+		if s.MaxDepth != 0 {
+			return fmt.Errorf("%w: subagents.max_depth must be 0 when subagents.allowed is false (got %d)", ErrInvalidCharter, s.MaxDepth)
+		}
+		if len(s.DownTierModels) > 0 {
+			return fmt.Errorf("%w: subagents.down_tier_models must be empty when subagents.allowed is false", ErrInvalidCharter)
+		}
+		for tool := range subagentControlTools {
+			if toolSet[tool] {
+				return fmt.Errorf("%w: tool %q requires subagents.allowed=true", ErrInvalidCharter, tool)
+			}
+		}
+		return nil
+	}
+	if s.MaxDepth < 1 || s.MaxDepth > MaxSubagentDepth {
+		return fmt.Errorf("%w: subagents.max_depth must be in [1, %d] when subagents.allowed is true (got %d)", ErrInvalidCharter, MaxSubagentDepth, s.MaxDepth)
+	}
+	if len(s.DownTierModels) == 0 {
+		return fmt.Errorf("%w: subagents.down_tier_models must list at least one valid agy model when subagents.allowed is true", ErrInvalidCharter)
+	}
+	seen := make(map[string]bool, len(s.DownTierModels))
+	for _, slug := range s.DownTierModels {
+		if !IsValidModel(slug) {
+			return fmt.Errorf("%w: down_tier_model %q", ErrUnknownModel, slug)
+		}
+		if seen[slug] {
+			return fmt.Errorf("%w: duplicate subagents.down_tier_models entry %q", ErrInvalidCharter, slug)
+		}
+		seen[slug] = true
+	}
+	return nil
+}
+
+func validateGlobList(field string, globs []string, rejectBlanket bool) error {
+	seen := make(map[string]bool, len(globs))
+	for _, g := range globs {
+		if err := territory.ValidateGlob(g); err != nil {
+			return fmt.Errorf("%w: %s: %v", ErrInvalidCharter, field, err)
+		}
+		if rejectBlanket && isBlanketGlob(g) {
+			return fmt.Errorf("%w: %s cannot use blanket glob %q; scope write paths explicitly", ErrInvalidCharter, field, g)
+		}
+		if seen[g] {
+			return fmt.Errorf("%w: duplicate glob %q in %s", ErrInvalidCharter, g, field)
+		}
+		seen[g] = true
+	}
+	return nil
+}
+
+func isBlanketGlob(g string) bool {
+	for _, seg := range strings.Split(g, "/") {
+		if seg != "*" && seg != "**" {
+			return false
+		}
+	}
+	return true
+}
+
+// ValidateDenyPermissionRule checks that rule is a syntactically valid agy
+// permissions.deny entry in action(target) form. Unlike allow rules, deny rules
+// may use wildcards such as write_file(*) or command(*) because broader denials
+// are strictly more restrictive.
+func ValidateDenyPermissionRule(rule string) error {
+	if hasControlChar(rule) {
+		return fmt.Errorf("deny permission rule %q must not contain control characters or newlines", rule)
+	}
+	trimmed := strings.TrimSpace(rule)
+	if trimmed == "" {
+		return errors.New("deny permission rule must not be empty")
+	}
+	open := strings.IndexByte(trimmed, '(')
+	if open <= 0 || !strings.HasSuffix(trimmed, ")") {
+		return fmt.Errorf("deny permission rule %q must use action(target) syntax", trimmed)
+	}
+	action := trimmed[:open]
+	if !allowedDenyPermissionActions[action] {
+		return fmt.Errorf("deny permission rule %q has unsupported action %q", trimmed, action)
+	}
+	target := strings.TrimSpace(trimmed[open+1 : len(trimmed)-1])
+	if target == "" {
+		return fmt.Errorf("deny permission rule %q must have a non-empty target", trimmed)
+	}
+	if !hasBalancedParens(target) {
+		return fmt.Errorf("deny permission rule %q has unbalanced parentheses in target", trimmed)
+	}
+	return nil
+}
+
+func checkPermissionMatchesTools(rule string, toolSet map[string]bool) error {
+	open := strings.IndexByte(rule, '(')
+	if open <= 0 {
+		return fmt.Errorf("%w: invalid permission rule %q", ErrInvalidCharter, rule)
+	}
+	action := rule[:open]
+	switch action {
+	case "read_file":
+		if !toolSet["read_file"] {
+			return fmt.Errorf("%w: permissions_allow %q requires tool \"read_file\"", ErrInvalidCharter, rule)
+		}
+	case "write_file":
+		if !toolSet["write_file"] && !toolSet["edit_file"] {
+			return fmt.Errorf("%w: permissions_allow %q requires tool \"write_file\" or \"edit_file\"", ErrInvalidCharter, rule)
+		}
+	case "command", "unsandboxed":
+		if !toolSet["run_command"] {
+			return fmt.Errorf("%w: permissions_allow %q requires tool \"run_command\"", ErrInvalidCharter, rule)
+		}
+	case "read_url", "execute_url":
+		if !toolSet["search_web"] {
+			return fmt.Errorf("%w: permissions_allow %q requires tool \"search_web\"", ErrInvalidCharter, rule)
+		}
+	case "mcp":
+		if !toolSet["call_mcp_tool"] {
+			return fmt.Errorf("%w: permissions_allow %q requires tool \"call_mcp_tool\"", ErrInvalidCharter, rule)
+		}
+	}
+	return nil
+}
+
+func validateNonEmptyTextList(field string, items []string) error {
+	if len(items) == 0 {
+		return fmt.Errorf("%w: %s must contain at least one entry", ErrInvalidCharter, field)
+	}
+	return validateOptionalTextList(field, items)
+}
+
+func validateOptionalTextList(field string, items []string) error {
+	seen := make(map[string]bool, len(items))
+	for i, item := range items {
+		label := fmt.Sprintf("%s[%d]", field, i)
+		if err := validateSafeText(label, item, false); err != nil {
+			return err
+		}
+		trimmed := strings.TrimSpace(item)
+		if seen[trimmed] {
+			return fmt.Errorf("%w: duplicate entry %q in %s", ErrInvalidCharter, trimmed, field)
+		}
+		seen[trimmed] = true
+	}
+	return nil
+}
+
+func validateSafeText(field, value string, isPersonality bool) error {
+	sentinel := ErrInvalidCharter
+	if isPersonality {
+		sentinel = ErrInvalidPersonality
+	}
+	trimmed := strings.TrimSpace(value)
+	if trimmed == "" {
+		return fmt.Errorf("%w: %s must not be empty", sentinel, field)
+	}
+	for i := 0; i < len(value); i++ {
+		ch := value[i]
+		if (ch < 0x20 && ch != '\n' && ch != '\r' && ch != '\t') || ch == 0x7f {
+			return fmt.Errorf("%w: %s contains disallowed control character", sentinel, field)
+		}
+	}
+	normalized := strings.ReplaceAll(strings.ReplaceAll(value, "\r\n", "\n"), "\r", "\n")
+	for _, line := range strings.Split(normalized, "\n") {
+		if atxHeadingRe.MatchString(line) {
+			return fmt.Errorf("%w: %s must not contain Markdown ATX headings (%q)", sentinel, field, strings.TrimSpace(line))
+		}
+		if frontmatterRe.MatchString(line) {
+			return fmt.Errorf("%w: %s must not contain YAML frontmatter delimiter '---'", sentinel, field)
+		}
+		if codeFenceRe.MatchString(line) {
+			return fmt.Errorf("%w: %s must not contain Markdown code fence delimiters", sentinel, field)
+		}
+	}
+	return nil
+}
+
+func splitPermissionRule(rule string) (action, target string, ok bool) {
+	open := strings.IndexByte(rule, '(')
+	if open <= 0 || !strings.HasSuffix(rule, ")") {
+		return "", "", false
+	}
+	return rule[:open], strings.TrimSpace(rule[open+1 : len(rule)-1]), true
+}
+
+func hasControlChar(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if s[i] < 0x20 || s[i] == 0x7f {
+			return true
+		}
+	}
+	return false
+}
+
+func hasBalancedParens(s string) bool {
+	depth := 0
+	for i := 0; i < len(s); i++ {
+		switch s[i] {
+		case '(':
+			depth++
+		case ')':
+			depth--
+			if depth < 0 {
+				return false
+			}
+		}
+	}
+	return depth == 0
+}
+
+// parseStrictYAMLMapping parses exactly one YAML mapping document and checks
+// recursively for duplicate mapping keys.
+func parseStrictYAMLMapping(data []byte, sentinel error) (*yaml.Node, error) {
+	if len(bytes.TrimSpace(data)) == 0 {
+		return nil, fmt.Errorf("%w: empty YAML document", sentinel)
+	}
+	dec := yaml.NewDecoder(bytes.NewReader(data))
+	var doc yaml.Node
+	if err := dec.Decode(&doc); err != nil {
+		return nil, fmt.Errorf("%w: invalid YAML: %v", sentinel, err)
+	}
+	var extra yaml.Node
+	if err := dec.Decode(&extra); err != io.EOF {
+		return nil, fmt.Errorf("%w: multiple YAML documents are not allowed", sentinel)
+	}
+	if doc.Kind != yaml.DocumentNode || len(doc.Content) != 1 || doc.Content[0].Kind != yaml.MappingNode {
+		return nil, fmt.Errorf("%w: root YAML value must be a mapping", sentinel)
+	}
+	root := doc.Content[0]
+	if err := checkNoDuplicateYAMLKeys(root, sentinel); err != nil {
+		return nil, err
+	}
+	return root, nil
+}
+
+func checkNoDuplicateYAMLKeys(node *yaml.Node, sentinel error) error {
+	if node == nil {
+		return nil
+	}
+	switch node.Kind {
+	case yaml.MappingNode:
+		seen := make(map[string]bool, len(node.Content)/2)
+		for i := 0; i+1 < len(node.Content); i += 2 {
+			k := node.Content[i].Value
+			if seen[k] {
+				return fmt.Errorf("%w: duplicate YAML key %q", sentinel, k)
+			}
+			seen[k] = true
+			if err := checkNoDuplicateYAMLKeys(node.Content[i+1], sentinel); err != nil {
+				return err
+			}
+		}
+	case yaml.SequenceNode:
+		for _, item := range node.Content {
+			if err := checkNoDuplicateYAMLKeys(item, sentinel); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func checkRequiredMappingKeys(mapping *yaml.Node, prefix string, required []string, sentinel error) (map[string]*yaml.Node, error) {
+	present := make(map[string]*yaml.Node, len(mapping.Content)/2)
+	for i := 0; i+1 < len(mapping.Content); i += 2 {
+		present[mapping.Content[i].Value] = mapping.Content[i+1]
+	}
+	for _, key := range required {
+		val, ok := present[key]
+		if !ok || val == nil || val.Tag == "!!null" {
+			return nil, fmt.Errorf("%w: missing required field %q", sentinel, prefix+key)
+		}
+	}
+	return present, nil
+}
