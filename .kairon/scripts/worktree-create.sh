@@ -82,8 +82,13 @@ case "$WORKTREE_PATH" in
         ;;
 esac
 
-# Idempotency: if worktree already exists, print path and exit 0
+# Idempotency: if worktree already exists, either refuse (when opt-in guard
+# KAIRON_REFUSE_EXISTING_BRANCH=1 is set) or print path and exit 0
 if [ -d "$WORKTREE_PATH" ] && git worktree list --porcelain | grep -qxF "worktree ${FULL_WORKTREE_PATH}"; then
+    if [ "${KAIRON_REFUSE_EXISTING_BRANCH:-0}" = "1" ]; then
+        echo -e "${RED}Error: Worktree ${WORKTREE_PATH} already exists; refusing to overwrite.${NC}" >&2
+        exit 1
+    fi
     echo -e "${YELLOW}Worktree already exists at ${WORKTREE_PATH}${NC}" >&2
     echo "$FULL_WORKTREE_PATH"
     exit 0

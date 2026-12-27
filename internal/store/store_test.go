@@ -71,6 +71,7 @@ func TestOpenInitializesPragmasAndCoreTables(t *testing.T) {
 		"knocks",
 		"knock_ledgers",
 		"handoffs",
+		"handoff_merge_claims",
 		"qa_verdicts",
 		"ceo_overrides",
 		"audits",
@@ -1337,19 +1338,75 @@ func TestSubmitHandoffAtomic_RollbackAndIncompleteReconciliation(t *testing.T) {
 		t.Fatalf("SubmitHandoffAtomic(with ticket-level CEO override) err = %v, want ErrConflict", err)
 	}
 
-	// 5. CompleteHandoffMergeAtomic atomically merges and locks out subsequent verdicts/status changes.
-	ev, err := st.CompleteHandoffMergeAtomic(ctx, "CO-009", func(snap MergeSnapshot) (MergeDecision, error) {
+	// 5. Two-phase merge claim: Phase 1 locks out competing same-ticket/handoff writes,
+	//    Release frees the claim cleanly, expired claims reclaim cleanly, and Phase 2
+	//    atomically finalizes merged + events and locks out subsequent verdicts/status changes.
+	now := time.Date(2026, 12, 27, 10, 0, 0, 0, time.UTC)
+	st.now = func() time.Time { return now }
+
+	claim1, err := st.ClaimHandoffMerge(ctx, "CO-009", "claim-1", 4242, 2*time.Minute, func(snap MergeSnapshot) (MergeClaimDecision, error) {
 		if snap.Ticket.ID != "CO-009" || len(snap.Verdicts) != 1 {
 			t.Fatalf("unexpected MergeSnapshot: ticket=%q verdicts=%d", snap.Ticket.ID, len(snap.Verdicts))
 		}
-		return MergeDecision{
-			HandoffID:    "h-recovered",
-			Actor:        "merge-service",
-			MergePayload: map[string]string{"handoff_id": "h-recovered"},
-		}, nil
+		return MergeClaimDecision{HandoffID: "h-recovered", Actor: "merge-service"}, nil
 	})
+	if err != nil || claim1.ClaimID != "claim-1" || claim1.HandoffID != "h-recovered" {
+		t.Fatalf("ClaimHandoffMerge(claim-1) = (%+v, %v)", claim1, err)
+	}
+	// While claim-1 is active: competing claim, QA verdict, status change, and submit fail fast with ErrConflict.
+	if _, err := st.ClaimHandoffMerge(ctx, "CO-009", "claim-dup", 4243, 2*time.Minute, func(MergeSnapshot) (MergeClaimDecision, error) {
+		return MergeClaimDecision{HandoffID: "h-recovered", Actor: "merge-service"}, nil
+	}); !errors.Is(err, ErrConflict) {
+		t.Fatalf("competing ClaimHandoffMerge err = %v, want ErrConflict", err)
+	}
+	if _, err := st.RecordQAVerdict(ctx, QAVerdict{
+		ID: "v-during-claim", HandoffID: "h-recovered", TicketID: "CO-009", HeadSHA: "bbbb2222",
+		Verdict: "FAIL", ReviewerSeatID: "qa-verifier", Summary: "during claim",
+	}, "qa-verifier"); !errors.Is(err, ErrConflict) {
+		t.Fatalf("RecordQAVerdict during active claim err = %v, want ErrConflict", err)
+	}
+	if _, err := st.UpdateHandoffStatus(ctx, "h-recovered", "qa_failed", "qa-verifier"); !errors.Is(err, ErrConflict) {
+		t.Fatalf("UpdateHandoffStatus during active claim err = %v, want ErrConflict", err)
+	}
+	if _, _, err := st.SubmitHandoff(ctx, Handoff{
+		ID: "h-during-claim", TicketID: "CO-009", SeatID: "backend-lead",
+		BaseGitSHA: "aaaa1111", HeadSHA: "cccc3333",
+	}, "backend-lead"); !errors.Is(err, ErrConflict) {
+		t.Fatalf("SubmitHandoff during active claim err = %v, want ErrConflict", err)
+	}
+	// Unrelated ticket writes succeed unblocked while CO-009 is claimed.
+	if _, err := st.AppendEvent(ctx, "heartbeat.ping", "daemon", "d-1", "daemon", nil); err != nil {
+		t.Fatalf("unrelated AppendEvent during active claim failed: %v", err)
+	}
+
+	// Wrong claim_id cannot release or finalize claim-1.
+	if err := st.ReleaseHandoffMergeClaim(ctx, "CO-009", "h-recovered", "wrong-claim"); err != nil {
+		t.Fatalf("ReleaseHandoffMergeClaim(wrong-claim): %v", err)
+	}
+	if _, err := st.FinalizeHandoffMerge(ctx, "CO-009", "h-recovered", "wrong-claim", "merge-service", true, nil); !errors.Is(err, ErrConflict) {
+		t.Fatalf("FinalizeHandoffMerge(wrong-claim) err = %v, want ErrConflict", err)
+	}
+	// Advance clock past TTL: expired claim is reclaimed cleanly by claim-2.
+	now = now.Add(3 * time.Minute)
+	claim2, err := st.ClaimHandoffMerge(ctx, "CO-009", "claim-2", 4244, 2*time.Minute, func(MergeSnapshot) (MergeClaimDecision, error) {
+		return MergeClaimDecision{HandoffID: "h-recovered", Actor: "merge-service"}, nil
+	})
+	if err != nil || claim2.ClaimID != "claim-2" {
+		t.Fatalf("ClaimHandoffMerge(reclaim expired) = (%+v, %v)", claim2, err)
+	}
+	// Explicit release frees the claim immediately.
+	if err := st.ReleaseHandoffMergeClaim(ctx, "CO-009", "h-recovered", "claim-2"); err != nil {
+		t.Fatalf("ReleaseHandoffMergeClaim(claim-2): %v", err)
+	}
+	claim3, err := st.ClaimHandoffMerge(ctx, "CO-009", "claim-3", 4245, 2*time.Minute, func(MergeSnapshot) (MergeClaimDecision, error) {
+		return MergeClaimDecision{HandoffID: "h-recovered", Actor: "merge-service"}, nil
+	})
+	if err != nil || claim3.ClaimID != "claim-3" {
+		t.Fatalf("ClaimHandoffMerge(after release) = (%+v, %v)", claim3, err)
+	}
+	ev, err := st.FinalizeHandoffMerge(ctx, "CO-009", "h-recovered", "claim-3", "merge-service", true, map[string]string{"handoff_id": "h-recovered"})
 	if err != nil || ev.EventType != "merge.completed" {
-		t.Fatalf("CompleteHandoffMergeAtomic = (%+v, %v)", ev, err)
+		t.Fatalf("FinalizeHandoffMerge = (%+v, %v)", ev, err)
 	}
 	if _, err := st.RecordQAVerdict(ctx, QAVerdict{
 		ID:             "v-after-merge",
@@ -1364,5 +1421,37 @@ func TestSubmitHandoffAtomic_RollbackAndIncompleteReconciliation(t *testing.T) {
 	}
 	if _, err := st.UpdateHandoffStatus(ctx, "h-recovered", "qa_failed", "qa-verifier"); !errors.Is(err, ErrConflict) {
 		t.Fatalf("UpdateHandoffStatus(merged handoff) err = %v, want ErrConflict", err)
+	}
+
+	// 6. If a merge claim expires and a QA FAIL lands before Phase 2, FinalizeHandoffMerge
+	//    with requireNoQAFail=true refuses to mark the vetoed handoff merged.
+	if _, err := st.CreateTicket(ctx, Ticket{ID: "CO-011", Title: "Post-Expiry Veto", Department: "Governance & State", Status: "In Progress", OwnerSeatID: "backend-lead", BaseBranch: "main"}, "boss"); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := st.SubmitHandoff(ctx, Handoff{
+		ID: "h-exp-veto", TicketID: "CO-011", SeatID: "backend-lead", BaseGitSHA: "aaaa1111", HeadSHA: "77778888",
+	}, "backend-lead"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.RecordQAVerdict(ctx, QAVerdict{
+		ID: "v-pass-exp", HandoffID: "h-exp-veto", TicketID: "CO-011", HeadSHA: "77778888",
+		Verdict: "PASS", ReviewerSeatID: "qa-verifier", Summary: "pass",
+	}, "qa-verifier"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.ClaimHandoffMerge(ctx, "CO-011", "claim-exp", 9001, time.Minute, func(MergeSnapshot) (MergeClaimDecision, error) {
+		return MergeClaimDecision{HandoffID: "h-exp-veto", Actor: "merge-service"}, nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	now = now.Add(2 * time.Minute)
+	if _, err := st.RecordQAVerdict(ctx, QAVerdict{
+		ID: "v-fail-after-exp", HandoffID: "h-exp-veto", TicketID: "CO-011", HeadSHA: "77778888",
+		Verdict: "FAIL", ReviewerSeatID: "qa-verifier", Summary: "veto after lease expired",
+	}, "qa-verifier"); err != nil {
+		t.Fatalf("RecordQAVerdict(FAIL after claim expiry): %v", err)
+	}
+	if _, err := st.FinalizeHandoffMerge(ctx, "CO-011", "h-exp-veto", "claim-exp", "merge-service", true, nil); !errors.Is(err, ErrConflict) {
+		t.Fatalf("FinalizeHandoffMerge(post-expiry QA FAIL) err = %v, want ErrConflict", err)
 	}
 }

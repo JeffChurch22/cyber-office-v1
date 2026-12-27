@@ -16,10 +16,11 @@ import (
 )
 
 const (
-	qaWorktreesSubdir = ".qa"
-	qaLeaseFileName   = "co-qa-worktree.json"
-	qaLeaseKind       = "qa_worktree"
-	defaultQALeaseTTL = 30 * time.Minute
+	qaWorktreesSubdir    = ".qa"
+	qaLeaseFileName      = "co-qa-worktree.json"
+	qaLeaseKind          = "qa_worktree"
+	defaultQALeaseTTL    = 30 * time.Minute
+	defaultMergeClaimTTL = 2 * time.Minute
 )
 
 // Config configures a handoff Service against a Git repository and SQLite store.
@@ -34,6 +35,7 @@ type Config struct {
 	IDGenerator       func() string
 	Now               func() time.Time
 	QALeaseTTL        time.Duration
+	MergeClaimTTL     time.Duration
 	IsProcessAlive    func(pid int) bool
 }
 
@@ -170,6 +172,7 @@ type Service struct {
 	idGen             func() string
 	now               func() time.Time
 	qaLeaseTTL        time.Duration
+	mergeClaimTTL     time.Duration
 	isProcessAlive    func(pid int) bool
 }
 
@@ -251,6 +254,10 @@ func NewService(cfg Config) (*Service, error) {
 	if leaseTTL <= 0 {
 		leaseTTL = defaultQALeaseTTL
 	}
+	mergeClaimTTL := cfg.MergeClaimTTL
+	if mergeClaimTTL <= 0 {
+		mergeClaimTTL = defaultMergeClaimTTL
+	}
 	aliveFn := cfg.IsProcessAlive
 	if aliveFn == nil {
 		aliveFn = defaultProcessAlive
@@ -273,6 +280,7 @@ func NewService(cfg Config) (*Service, error) {
 		idGen:             idGen,
 		now:               nowFn,
 		qaLeaseTTL:        leaseTTL,
+		mergeClaimTTL:     mergeClaimTTL,
 		isProcessAlive:    aliveFn,
 	}, nil
 }
@@ -338,6 +346,9 @@ func (s *Service) CreateWorktree(ctx context.Context, ticketID, baseBranch, acto
 	}
 	stdout, stderr, err := s.runScript(ctx, "worktree-create.sh", extraEnv, ticketID)
 	if err != nil {
+		if ctx != nil && ctx.Err() != nil {
+			return WorktreeInfo{}, err
+		}
 		trimmedStderr := strings.TrimSpace(stderr)
 		if strings.Contains(trimmedStderr, "already exists") {
 			return WorktreeInfo{}, fmt.Errorf("%w: worktree-create.sh %q failed: %v (%s)", ErrWorktreeExists, ticketID, err, trimmedStderr)
@@ -759,10 +770,10 @@ func (s *Service) verifyManifestFileAtPath(manifestAbs string, h store.Handoff, 
 	if onDisk.BaseGitSHA != h.BaseGitSHA {
 		return Manifest{}, fmt.Errorf("%w: manifest base_git_sha %s does not match store %s", ErrHeadMismatch, onDisk.BaseGitSHA, h.BaseGitSHA)
 	}
-	if strings.TrimSpace(onDisk.HandoffID) != "" && onDisk.HandoffID != h.ID {
+	if strings.TrimSpace(h.ID) != "" && strings.TrimSpace(onDisk.HandoffID) != strings.TrimSpace(h.ID) {
 		return Manifest{}, fmt.Errorf("%w: manifest handoff_id %q does not match store %q", ErrHeadMismatch, onDisk.HandoffID, h.ID)
 	}
-	if strings.TrimSpace(onDisk.SeatID) != "" && onDisk.SeatID != h.SeatID {
+	if strings.TrimSpace(h.SeatID) != "" && strings.TrimSpace(onDisk.SeatID) != strings.TrimSpace(h.SeatID) {
 		return Manifest{}, fmt.Errorf("%w: manifest seat_id %q does not match store %q", ErrInvalidInput, onDisk.SeatID, h.SeatID)
 	}
 	if strings.TrimSpace(onDisk.SpecVersion) != strings.TrimSpace(h.SpecVersion) {
@@ -1087,42 +1098,49 @@ func (s *Service) MergeIfApproved(ctx context.Context, ticketID string, opts ...
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	var result MergeResult
-	ev, err := s.store.CompleteHandoffMergeAtomic(ctx, ticketID, func(snap store.MergeSnapshot) (store.MergeDecision, error) {
-		baseBranch := strings.TrimSpace(opt.baseBranch)
-		if baseBranch == "" {
-			baseBranch = strings.TrimSpace(snap.Ticket.BaseBranch)
+	var (
+		active         store.Handoff
+		baseBranch     string
+		approvalSource string
+		verdictID      string
+		overrideID     string
+		overrideReason string
+		actor          string
+	)
+
+	// Phase 1 (short BEGIN IMMEDIATE SQLite tx, zero subprocesses):
+	// Verify approval strictly for active.HeadSHA and insert a merge claim so
+	// concurrent same-handoff QA FAIL verdicts, same-ticket submissions, and
+	// competing merges fail fast with ErrConflict while unrelated SQLite writes
+	// proceed unblocked during Git execution.
+	claimID := defaultIDGenerator("mcl")
+	claim, err := s.store.ClaimHandoffMerge(ctx, ticketID, claimID, os.Getpid(), s.mergeClaimTTL, func(snap store.MergeSnapshot) (store.MergeClaimDecision, error) {
+		branch := strings.TrimSpace(opt.baseBranch)
+		if branch == "" {
+			branch = strings.TrimSpace(snap.Ticket.BaseBranch)
 		}
-		if baseBranch == "" {
-			baseBranch = s.defaultBaseBranch
+		if branch == "" {
+			branch = s.defaultBaseBranch
 		}
-		if err := validateBranchName(baseBranch); err != nil {
-			return store.MergeDecision{}, err
+		if err := validateBranchName(branch); err != nil {
+			return store.MergeClaimDecision{}, err
 		}
 
-		var active *store.Handoff
+		var found *store.Handoff
 		for i := len(snap.Handoffs) - 1; i >= 0; i-- {
 			if snap.Handoffs[i].Status != "superseded" {
 				h := snap.Handoffs[i]
-				active = &h
+				found = &h
 				break
 			}
 		}
-		if active == nil {
-			return store.MergeDecision{}, fmt.Errorf("%w: ticket %q", ErrNoActiveHandoff, ticketID)
+		if found == nil {
+			return store.MergeClaimDecision{}, fmt.Errorf("%w: ticket %q", ErrNoActiveHandoff, ticketID)
 		}
-		if active.Status == "merged" {
-			return store.MergeDecision{}, fmt.Errorf("%w: ticket %q handoff %q is already merged", ErrHandoffLocked, ticketID, active.ID)
-		}
-
-		// Verify on-disk handoff.yaml integrity (fail closed, no symlinks, all fields match SQLite).
-		if _, err := s.verifyHandoffManifest(*active, active.HeadSHA); err != nil {
-			return store.MergeDecision{}, fmt.Errorf("%w: %w", ErrMergeNotApproved, err)
+		if found.Status == "merged" {
+			return store.MergeClaimDecision{}, fmt.Errorf("%w: ticket %q handoff %q is already merged", ErrHandoffLocked, ticketID, found.ID)
 		}
 
-		// Evaluate QA verdicts and CEO overrides strictly for active.HeadSHA
-		// inside the BEGIN IMMEDIATE transaction so no concurrent QA FAIL or
-		// superseding submission can race past the merge gate.
 		var (
 			exactPassVerdict *store.QAVerdict
 			hasExactFail     bool
@@ -1132,7 +1150,7 @@ func (s *Service) MergeIfApproved(ctx context.Context, ticketID string, opts ...
 		)
 		for i := range snap.Verdicts {
 			v := snap.Verdicts[i]
-			if v.HeadSHA == active.HeadSHA && v.HandoffID == active.ID {
+			if v.HeadSHA == found.HeadSHA && v.HandoffID == found.ID {
 				switch v.Verdict {
 				case "FAIL":
 					hasExactFail = true
@@ -1149,7 +1167,7 @@ func (s *Service) MergeIfApproved(ctx context.Context, ticketID string, opts ...
 			if o.Actor != "ceo" || strings.TrimSpace(o.Reason) == "" {
 				continue
 			}
-			if o.HeadSHA == active.HeadSHA && (o.HandoffID == "" || o.HandoffID == active.ID) {
+			if o.HeadSHA == found.HeadSHA && (o.HandoffID == "" || o.HandoffID == found.ID) {
 				cp := o
 				exactOverride = &cp
 			} else {
@@ -1158,177 +1176,48 @@ func (s *Service) MergeIfApproved(ctx context.Context, ticketID string, opts ...
 		}
 
 		var (
-			approvalSource string
-			verdictID      string
-			overrideID     string
-			overrideReason string
+			src     string
+			vID     string
+			ovrID   string
+			ovrWhy  string
+			actName string
 		)
 		switch {
-		case active.Status != "qa_failed" && !hasExactFail && exactPassVerdict != nil:
-			approvalSource = "qa_pass"
-			verdictID = exactPassVerdict.ID
+		case found.Status != "qa_failed" && !hasExactFail && exactPassVerdict != nil:
+			src = "qa_pass"
+			vID = exactPassVerdict.ID
 		case exactOverride != nil:
-			approvalSource = "ceo_override"
-			overrideID = exactOverride.ID
-			overrideReason = exactOverride.Reason
-		case active.Status == "qa_failed" || hasExactFail:
-			return store.MergeDecision{}, fmt.Errorf("%w: %w: ticket %q at %s", ErrMergeNotApproved, ErrQAVetoed, ticketID, active.HeadSHA)
+			src = "ceo_override"
+			ovrID = exactOverride.ID
+			ovrWhy = exactOverride.Reason
+		case found.Status == "qa_failed" || hasExactFail:
+			return store.MergeClaimDecision{}, fmt.Errorf("%w: %w: ticket %q at %s", ErrMergeNotApproved, ErrQAVetoed, ticketID, found.HeadSHA)
 		case hasStalePass || hasStaleOverride:
-			return store.MergeDecision{}, fmt.Errorf("%w: %w: ticket %q has approval only for an older head_sha, not %s", ErrMergeNotApproved, ErrStaleApproval, ticketID, active.HeadSHA)
+			return store.MergeClaimDecision{}, fmt.Errorf("%w: %w: ticket %q has approval only for an older head_sha, not %s", ErrMergeNotApproved, ErrStaleApproval, ticketID, found.HeadSHA)
 		default:
-			return store.MergeDecision{}, fmt.Errorf("%w: ticket %q at %s has no QA PASS verdict or CEO override", ErrMergeNotApproved, ticketID, active.HeadSHA)
+			return store.MergeClaimDecision{}, fmt.Errorf("%w: ticket %q at %s has no QA PASS verdict or CEO override", ErrMergeNotApproved, ticketID, found.HeadSHA)
 		}
 
-		actor := strings.TrimSpace(opt.actor)
-		if actor == "" {
-			if approvalSource == "ceo_override" {
-				actor = "ceo"
+		actName = strings.TrimSpace(opt.actor)
+		if actName == "" {
+			if src == "ceo_override" {
+				actName = "ceo"
 			} else {
-				actor = "merge-service"
+				actName = "merge-service"
 			}
 		}
 
-		baseRef := "refs/heads/" + baseBranch
-		if _, baseRefErr, err := s.runGit(ctx, s.repoRoot, nil, "rev-parse", "--verify", "--quiet", baseRef+"^{commit}"); err != nil {
-			if ctx != nil && ctx.Err() != nil {
-				return store.MergeDecision{}, ctx.Err()
-			}
-			return store.MergeDecision{}, fmt.Errorf("%w: local base branch %q (%s) does not exist (%s)", ErrInvalidInput, baseBranch, baseRef, strings.TrimSpace(baseRefErr))
-		}
+		active = *found
+		baseBranch = branch
+		approvalSource = src
+		verdictID = vID
+		overrideID = ovrID
+		overrideReason = ovrWhy
+		actor = actName
 
-		// Post-merge crash recovery & already-integrated detection:
-		// First check for an existing merge commit on baseBranch whose second
-		// parent is exact active.HeadSHA; if none, check whether active.HeadSHA
-		// is already an ancestor of baseRef (fast-forward, another integration
-		// path, or head == base) so we record completion cleanly instead of
-		// running worktree-merge.sh into an "Already up to date." no-op.
-		mergeCommitSHA, err := s.findExistingMergeCommit(ctx, baseBranch, active.BaseGitSHA, active.HeadSHA)
-		if err != nil {
-			return store.MergeDecision{}, err
-		}
-		if mergeCommitSHA == "" {
-			alreadyIntegrated, ancErr := s.isAncestor(ctx, s.repoRoot, active.HeadSHA, baseRef)
-			if ancErr != nil {
-				return store.MergeDecision{}, ancErr
-			}
-			if alreadyIntegrated {
-				baseTipOut, baseTipErr, revErr := s.runGit(ctx, s.repoRoot, nil, "rev-parse", "--verify", "--quiet", baseRef+"^{commit}")
-				if revErr != nil {
-					return store.MergeDecision{}, fmt.Errorf("handoff: resolve integrated base tip on %q: %w (%s)", baseBranch, revErr, strings.TrimSpace(baseTipErr))
-				}
-				mergeCommitSHA = strings.TrimSpace(baseTipOut)
-			}
-		}
-
-		if mergeCommitSHA == "" {
-			// Verify the ticket branch exists and its exact tip matches active.HeadSHA.
-			branchName := ticketBranchName(ticketID)
-			branchOut, branchErr, err := s.runGit(ctx, s.repoRoot, nil, "rev-parse", "--verify", "--quiet", "refs/heads/"+branchName+"^{commit}")
-			if err != nil {
-				return store.MergeDecision{}, fmt.Errorf("%w: branch %q not found (%s)", ErrWorktreeNotFound, branchName, strings.TrimSpace(branchErr))
-			}
-			branchHead := strings.TrimSpace(branchOut)
-			if branchHead != active.HeadSHA {
-				return store.MergeDecision{}, fmt.Errorf("%w: %w: branch %q is at %s, handoff %q is at %s", ErrMergeNotApproved, ErrHeadMismatch, branchName, branchHead, active.ID, active.HeadSHA)
-			}
-
-			// Ensure repoRoot working tree is clean and checked out on local baseRef
-			// before calling worktree-merge.sh pinned to exact active.HeadSHA.
-			if err := s.checkRepoRootClean(ctx); err != nil {
-				return store.MergeDecision{}, err
-			}
-
-			curRefOut, _, curRefErr := s.runGit(ctx, s.repoRoot, nil, "symbolic-ref", "--quiet", "HEAD")
-			if curRefErr != nil || strings.TrimSpace(curRefOut) != baseRef {
-				if _, coErr, err := s.runGit(ctx, s.repoRoot, nil, "checkout", "--quiet", baseBranch); err != nil {
-					return store.MergeDecision{}, fmt.Errorf("handoff: checkout base branch %q: %w (%s)", baseBranch, err, strings.TrimSpace(coErr))
-				}
-			}
-
-			// Re-verify HEAD is attached to exact local refs/heads/<baseBranch> (never detached).
-			verifiedRefOut, verifiedRefErr, err := s.runGit(ctx, s.repoRoot, nil, "symbolic-ref", "--quiet", "HEAD")
-			if err != nil || strings.TrimSpace(verifiedRefOut) != baseRef {
-				if ctx != nil && ctx.Err() != nil {
-					return store.MergeDecision{}, ctx.Err()
-				}
-				return store.MergeDecision{}, fmt.Errorf("%w: repo HEAD is %q, expected %q (%s)", ErrInvalidInput, strings.TrimSpace(verifiedRefOut), baseRef, strings.TrimSpace(verifiedRefErr))
-			}
-
-			preMergeOut, preMergeErr, err := s.runGit(ctx, s.repoRoot, nil, "rev-parse", "--verify", "--quiet", baseRef+"^{commit}")
-			if err != nil {
-				return store.MergeDecision{}, fmt.Errorf("handoff: resolve pre-merge HEAD on %q: %w (%s)", baseBranch, err, strings.TrimSpace(preMergeErr))
-			}
-			preMergeHead := strings.TrimSpace(preMergeOut)
-
-			extraEnv := []string{
-				"KAIRON_WORKTREES_DIR=" + s.worktreesDirForScript(),
-				"KAIRON_MERGE_SHA=" + active.HeadSHA,
-			}
-			mergeOut, mergeErr, err := s.runScript(ctx, "worktree-merge.sh", extraEnv, ticketID)
-			if err != nil {
-				detail := strings.TrimSpace(mergeErr)
-				if detail == "" {
-					detail = strings.TrimSpace(mergeOut)
-				}
-				return store.MergeDecision{}, fmt.Errorf("%w: worktree-merge.sh %q failed: %v (%s)", ErrMergeConflict, ticketID, err, detail)
-			}
-
-			postRefOut, postRefErr, err := s.runGit(ctx, s.repoRoot, nil, "symbolic-ref", "--quiet", "HEAD")
-			if err != nil || strings.TrimSpace(postRefOut) != baseRef {
-				if ctx != nil && ctx.Err() != nil {
-					return store.MergeDecision{}, ctx.Err()
-				}
-				return store.MergeDecision{}, fmt.Errorf("%w: post-merge HEAD is %q, expected %q (%s)", ErrMergeConflict, strings.TrimSpace(postRefOut), baseRef, strings.TrimSpace(postRefErr))
-			}
-
-			mergeHeadOut, mergeHeadErr, err := s.runGit(ctx, s.repoRoot, nil, "rev-parse", "--verify", "--quiet", "HEAD^{commit}")
-			if err != nil {
-				return store.MergeDecision{}, fmt.Errorf("handoff: resolve merge commit SHA: %w (%s)", err, strings.TrimSpace(mergeHeadErr))
-			}
-			mergeCommitSHA = strings.TrimSpace(mergeHeadOut)
-
-			// Verify refs/heads/<baseBranch> itself moved to mergeCommitSHA.
-			baseAfterOut, baseAfterErr, err := s.runGit(ctx, s.repoRoot, nil, "rev-parse", "--verify", "--quiet", baseRef+"^{commit}")
-			if err != nil || strings.TrimSpace(baseAfterOut) != mergeCommitSHA {
-				return store.MergeDecision{}, fmt.Errorf("%w: %w: %s is at %q, expected merge commit %s (%s)", ErrMergeConflict, ErrHeadMismatch, baseRef, strings.TrimSpace(baseAfterOut), mergeCommitSHA, strings.TrimSpace(baseAfterErr))
-			}
-
-			// Verify the merge commit integrated exact active.HeadSHA as HEAD^2 on top of preMergeHead.
-			parent1Out, parent1Err, err := s.runGit(ctx, s.repoRoot, nil, "rev-parse", "--verify", "--quiet", mergeCommitSHA+"^1^{commit}")
-			if err != nil || strings.TrimSpace(parent1Out) != preMergeHead {
-				return store.MergeDecision{}, fmt.Errorf("%w: %w: merge commit %s first parent %q != pre-merge %s (%s)", ErrMergeConflict, ErrHeadMismatch, mergeCommitSHA, strings.TrimSpace(parent1Out), preMergeHead, strings.TrimSpace(parent1Err))
-			}
-			parent2Out, parent2Err, err := s.runGit(ctx, s.repoRoot, nil, "rev-parse", "--verify", "--quiet", mergeCommitSHA+"^2^{commit}")
-			if err != nil || strings.TrimSpace(parent2Out) != active.HeadSHA {
-				return store.MergeDecision{}, fmt.Errorf("%w: %w: merge commit %s second parent %q != approved %s (%s)", ErrMergeConflict, ErrHeadMismatch, mergeCommitSHA, strings.TrimSpace(parent2Out), active.HeadSHA, strings.TrimSpace(parent2Err))
-			}
-		}
-
-		result = MergeResult{
-			TicketID:       ticketID,
-			HandoffID:      active.ID,
-			BaseBranch:     baseBranch,
-			HeadSHA:        active.HeadSHA,
-			MergeCommitSHA: mergeCommitSHA,
-			ApprovalSource: approvalSource,
-			VerdictID:      verdictID,
-			OverrideID:     overrideID,
-			OverrideReason: overrideReason,
-		}
-		return store.MergeDecision{
-			HandoffID: active.ID,
-			Actor:     actor,
-			MergePayload: map[string]string{
-				"ticket_id":        ticketID,
-				"handoff_id":       active.ID,
-				"base_branch":      baseBranch,
-				"head_sha":         active.HeadSHA,
-				"merge_commit_sha": mergeCommitSHA,
-				"approval_source":  approvalSource,
-				"verdict_id":       verdictID,
-				"override_id":      overrideID,
-				"override_reason":  overrideReason,
-			},
+		return store.MergeClaimDecision{
+			HandoffID: found.ID,
+			Actor:     actName,
 		}, nil
 	})
 	if err != nil {
@@ -1338,8 +1227,268 @@ func (s *Service) MergeIfApproved(ctx context.Context, ticketID string, opts ...
 		return MergeResult{}, err
 	}
 
-	result.Event = ev
-	return result, nil
+	finalized := false
+	releaseClaim := func(opErr error) error {
+		if finalized {
+			return opErr
+		}
+		cleanCtx, cancel := cleanupContext(ctx)
+		defer cancel()
+		if relErr := s.store.ReleaseHandoffMergeClaim(cleanCtx, ticketID, claim.HandoffID, claim.ClaimID); relErr != nil {
+			return errors.Join(opErr, fmt.Errorf("handoff: release merge claim %q: %w", claim.ClaimID, relErr))
+		}
+		return opErr
+	}
+
+	// Execute manifest verification and Git operations outside any SQLite
+	// transaction so unrelated writers never block on Git I/O or hooks.
+	if _, err := s.verifyHandoffManifest(active, active.HeadSHA); err != nil {
+		return MergeResult{}, releaseClaim(fmt.Errorf("%w: %w", ErrMergeNotApproved, err))
+	}
+
+	baseRef := "refs/heads/" + baseBranch
+	if _, baseRefErr, err := s.runGit(ctx, s.repoRoot, nil, "rev-parse", "--verify", "--quiet", baseRef+"^{commit}"); err != nil {
+		if ctx != nil && ctx.Err() != nil {
+			return MergeResult{}, releaseClaim(ctx.Err())
+		}
+		return MergeResult{}, releaseClaim(fmt.Errorf("%w: local base branch %q (%s) does not exist (%s)", ErrInvalidInput, baseBranch, baseRef, strings.TrimSpace(baseRefErr)))
+	}
+
+	// Post-merge crash recovery & already-integrated detection:
+	// First check for an existing merge commit on baseBranch whose second
+	// parent is exact active.HeadSHA; if none, check whether active.HeadSHA
+	// is already an ancestor of baseRef (fast-forward, another integration
+	// path, or head == base).
+	mergeCommitSHA, err := s.findExistingMergeCommit(ctx, baseBranch, active.BaseGitSHA, active.HeadSHA)
+	if err != nil {
+		return MergeResult{}, releaseClaim(err)
+	}
+	if mergeCommitSHA != "" {
+		// Crash recovery after Git merge already landed: safely retire any
+		// clean unlocked worktree/branch still pointing at exact active.HeadSHA.
+		if retireErr := s.retireMergedBranchAndWorktree(ctx, ticketID, active.HeadSHA); retireErr != nil {
+			return MergeResult{}, releaseClaim(retireErr)
+		}
+	} else {
+		alreadyIntegrated, ancErr := s.isAncestor(ctx, s.repoRoot, active.HeadSHA, baseRef)
+		if ancErr != nil {
+			return MergeResult{}, releaseClaim(ancErr)
+		}
+		if alreadyIntegrated {
+			// Even when active.HeadSHA is already an ancestor of baseRef,
+			// verify refs/heads/spec/<ticket> (if still present) has not
+			// moved past active.HeadSHA to an unapproved commit.
+			branchName := ticketBranchName(ticketID)
+			branchRef := "refs/heads/" + branchName
+			if branchOut, _, revErr := s.runGit(ctx, s.repoRoot, nil, "rev-parse", "--verify", "--quiet", branchRef+"^{commit}"); revErr == nil {
+				branchHead := strings.TrimSpace(branchOut)
+				if branchHead != active.HeadSHA {
+					return MergeResult{}, releaseClaim(fmt.Errorf("%w: %w: branch %q is at %s, handoff %q is at %s", ErrMergeNotApproved, ErrHeadMismatch, branchName, branchHead, active.ID, active.HeadSHA))
+				}
+			} else if ctx != nil && ctx.Err() != nil {
+				return MergeResult{}, releaseClaim(ctx.Err())
+			}
+			mergeCommitSHA = active.HeadSHA
+			if retireErr := s.retireMergedBranchAndWorktree(ctx, ticketID, active.HeadSHA); retireErr != nil {
+				return MergeResult{}, releaseClaim(retireErr)
+			}
+		}
+	}
+
+	if mergeCommitSHA == "" {
+		// Verify the ticket branch exists and its exact tip matches active.HeadSHA.
+		branchName := ticketBranchName(ticketID)
+		branchOut, branchErr, err := s.runGit(ctx, s.repoRoot, nil, "rev-parse", "--verify", "--quiet", "refs/heads/"+branchName+"^{commit}")
+		if err != nil {
+			return MergeResult{}, releaseClaim(fmt.Errorf("%w: branch %q not found (%s)", ErrWorktreeNotFound, branchName, strings.TrimSpace(branchErr)))
+		}
+		branchHead := strings.TrimSpace(branchOut)
+		if branchHead != active.HeadSHA {
+			return MergeResult{}, releaseClaim(fmt.Errorf("%w: %w: branch %q is at %s, handoff %q is at %s", ErrMergeNotApproved, ErrHeadMismatch, branchName, branchHead, active.ID, active.HeadSHA))
+		}
+
+		// Ensure repoRoot working tree is clean and checked out on local baseRef
+		// before calling worktree-merge.sh pinned to exact active.HeadSHA.
+		if err := s.checkRepoRootClean(ctx); err != nil {
+			return MergeResult{}, releaseClaim(err)
+		}
+
+		curRefOut, _, curRefErr := s.runGit(ctx, s.repoRoot, nil, "symbolic-ref", "--quiet", "HEAD")
+		if curRefErr != nil || strings.TrimSpace(curRefOut) != baseRef {
+			if _, coErr, err := s.runGit(ctx, s.repoRoot, nil, "checkout", "--quiet", baseBranch); err != nil {
+				return MergeResult{}, releaseClaim(fmt.Errorf("handoff: checkout base branch %q: %w (%s)", baseBranch, err, strings.TrimSpace(coErr)))
+			}
+		}
+
+		// Re-verify HEAD is attached to exact local refs/heads/<baseBranch> (never detached).
+		verifiedRefOut, verifiedRefErr, err := s.runGit(ctx, s.repoRoot, nil, "symbolic-ref", "--quiet", "HEAD")
+		if err != nil || strings.TrimSpace(verifiedRefOut) != baseRef {
+			if ctx != nil && ctx.Err() != nil {
+				return MergeResult{}, releaseClaim(ctx.Err())
+			}
+			return MergeResult{}, releaseClaim(fmt.Errorf("%w: repo HEAD is %q, expected %q (%s)", ErrInvalidInput, strings.TrimSpace(verifiedRefOut), baseRef, strings.TrimSpace(verifiedRefErr)))
+		}
+
+		preMergeOut, preMergeErr, err := s.runGit(ctx, s.repoRoot, nil, "rev-parse", "--verify", "--quiet", baseRef+"^{commit}")
+		if err != nil {
+			return MergeResult{}, releaseClaim(fmt.Errorf("handoff: resolve pre-merge HEAD on %q: %w (%s)", baseBranch, err, strings.TrimSpace(preMergeErr)))
+		}
+		preMergeHead := strings.TrimSpace(preMergeOut)
+
+		extraEnv := []string{
+			"KAIRON_WORKTREES_DIR=" + s.worktreesDirForScript(),
+			"KAIRON_MERGE_SHA=" + active.HeadSHA,
+		}
+		mergeOut, mergeErr, err := s.runScript(ctx, "worktree-merge.sh", extraEnv, ticketID)
+		if err != nil {
+			if ctx != nil && ctx.Err() != nil {
+				return MergeResult{}, releaseClaim(err)
+			}
+			detail := strings.TrimSpace(mergeErr)
+			if detail == "" {
+				detail = strings.TrimSpace(mergeOut)
+			}
+			return MergeResult{}, releaseClaim(fmt.Errorf("%w: worktree-merge.sh %q failed: %v (%s)", ErrMergeConflict, ticketID, err, detail))
+		}
+
+		postRefOut, postRefErr, err := s.runGit(ctx, s.repoRoot, nil, "symbolic-ref", "--quiet", "HEAD")
+		if err != nil || strings.TrimSpace(postRefOut) != baseRef {
+			if ctx != nil && ctx.Err() != nil {
+				return MergeResult{}, releaseClaim(ctx.Err())
+			}
+			return MergeResult{}, releaseClaim(fmt.Errorf("%w: post-merge HEAD is %q, expected %q (%s)", ErrMergeConflict, strings.TrimSpace(postRefOut), baseRef, strings.TrimSpace(postRefErr)))
+		}
+
+		mergeHeadOut, mergeHeadErr, err := s.runGit(ctx, s.repoRoot, nil, "rev-parse", "--verify", "--quiet", "HEAD^{commit}")
+		if err != nil {
+			return MergeResult{}, releaseClaim(fmt.Errorf("handoff: resolve merge commit SHA: %w (%s)", err, strings.TrimSpace(mergeHeadErr)))
+		}
+		mergeCommitSHA = strings.TrimSpace(mergeHeadOut)
+
+		// Verify refs/heads/<baseBranch> itself moved to mergeCommitSHA.
+		baseAfterOut, baseAfterErr, err := s.runGit(ctx, s.repoRoot, nil, "rev-parse", "--verify", "--quiet", baseRef+"^{commit}")
+		if err != nil || strings.TrimSpace(baseAfterOut) != mergeCommitSHA {
+			return MergeResult{}, releaseClaim(fmt.Errorf("%w: %w: %s is at %q, expected merge commit %s (%s)", ErrMergeConflict, ErrHeadMismatch, baseRef, strings.TrimSpace(baseAfterOut), mergeCommitSHA, strings.TrimSpace(baseAfterErr)))
+		}
+
+		// Verify the merge commit integrated exact active.HeadSHA as HEAD^2 on top of preMergeHead.
+		parent1Out, parent1Err, err := s.runGit(ctx, s.repoRoot, nil, "rev-parse", "--verify", "--quiet", mergeCommitSHA+"^1^{commit}")
+		if err != nil || strings.TrimSpace(parent1Out) != preMergeHead {
+			return MergeResult{}, releaseClaim(fmt.Errorf("%w: %w: merge commit %s first parent %q != pre-merge %s (%s)", ErrMergeConflict, ErrHeadMismatch, mergeCommitSHA, strings.TrimSpace(parent1Out), preMergeHead, strings.TrimSpace(parent1Err)))
+		}
+		parent2Out, parent2Err, err := s.runGit(ctx, s.repoRoot, nil, "rev-parse", "--verify", "--quiet", mergeCommitSHA+"^2^{commit}")
+		if err != nil || strings.TrimSpace(parent2Out) != active.HeadSHA {
+			return MergeResult{}, releaseClaim(fmt.Errorf("%w: %w: merge commit %s second parent %q != approved %s (%s)", ErrMergeConflict, ErrHeadMismatch, mergeCommitSHA, strings.TrimSpace(parent2Out), active.HeadSHA, strings.TrimSpace(parent2Err)))
+		}
+	}
+
+	// Phase 2 (short BEGIN IMMEDIATE SQLite tx, zero subprocesses):
+	// Atomically delete the merge claim, mark handoff merged, and append
+	// handoff.status_changed + merge.completed events.
+	mergePayload := map[string]string{
+		"ticket_id":        ticketID,
+		"handoff_id":       active.ID,
+		"base_branch":      baseBranch,
+		"head_sha":         active.HeadSHA,
+		"merge_commit_sha": mergeCommitSHA,
+		"approval_source":  approvalSource,
+		"verdict_id":       verdictID,
+		"override_id":      overrideID,
+		"override_reason":  overrideReason,
+	}
+	ev, err := s.store.FinalizeHandoffMerge(ctx, ticketID, active.ID, claim.ClaimID, actor, approvalSource == "qa_pass", mergePayload)
+	if err != nil {
+		if errors.Is(err, store.ErrConflict) {
+			return MergeResult{}, releaseClaim(fmt.Errorf("%w: %v", ErrHandoffLocked, err))
+		}
+		return MergeResult{}, releaseClaim(err)
+	}
+	finalized = true
+
+	return MergeResult{
+		TicketID:       ticketID,
+		HandoffID:      active.ID,
+		BaseBranch:     baseBranch,
+		HeadSHA:        active.HeadSHA,
+		MergeCommitSHA: mergeCommitSHA,
+		ApprovalSource: approvalSource,
+		VerdictID:      verdictID,
+		OverrideID:     overrideID,
+		OverrideReason: overrideReason,
+		Event:          ev,
+	}, nil
+}
+
+// retireMergedBranchAndWorktree safely removes a clean, unlocked builder
+// worktree attached to refs/heads/spec/<ticketID> at expectedSHA, then runs
+// atomic compare-and-delete on refs/heads/spec/<ticketID> and prunes stale
+// worktree metadata. Dirty, locked, or concurrently advanced worktrees and
+// branches are preserved without failing the merge.
+func (s *Service) retireMergedBranchAndWorktree(ctx context.Context, ticketID, expectedSHA string) error {
+	branchRef := "refs/heads/" + ticketBranchName(ticketID)
+	branchOut, _, revErr := s.runGit(ctx, s.repoRoot, nil, "rev-parse", "--verify", "--quiet", branchRef+"^{commit}")
+	if revErr != nil {
+		if ctx != nil && ctx.Err() != nil {
+			return ctx.Err()
+		}
+		// Branch already deleted; still prune any stale worktree entries.
+		if _, stderr, pruneErr := s.runGit(ctx, s.repoRoot, nil, "worktree", "prune"); pruneErr != nil {
+			return fmt.Errorf("handoff: git worktree prune after retiring %q: %w (%s)", ticketID, pruneErr, strings.TrimSpace(stderr))
+		}
+		return nil
+	}
+	if strings.TrimSpace(branchOut) != expectedSHA {
+		return nil
+	}
+
+	registered, err := s.listRegisteredWorktrees(ctx)
+	if err != nil {
+		return err
+	}
+	targetCompare := canonicalComparePath(filepath.Join(s.worktreesDir, ticketID))
+	var matched *registeredWorktree
+	for i := range registered {
+		wt := registered[i]
+		if wt.Branch == branchRef || canonicalComparePath(wt.Path) == targetCompare {
+			cp := wt
+			matched = &cp
+			break
+		}
+	}
+
+	if matched != nil {
+		if matched.Locked || matched.Branch != branchRef {
+			return nil
+		}
+		if !s.isCleanWorktreeAtHead(ctx, matched.Path, expectedSHA) {
+			if ctx != nil && ctx.Err() != nil {
+				return ctx.Err()
+			}
+			return nil
+		}
+		// Remove the clean unlocked builder worktree FIRST while refs/heads/<branch>
+		// remains attached so any concurrent builder commit advances the branch and
+		// is preserved by the subsequent atomic compare-and-delete.
+		removed, rmErr := s.removeCleanWorktreePath(ctx, matched.Path)
+		if rmErr != nil {
+			return rmErr
+		}
+		if !removed {
+			return nil
+		}
+	}
+
+	// Atomic compare-and-delete: fails without losing commits if refs/heads/<branch>
+	// advanced concurrently past expectedSHA.
+	if _, _, delErr := s.runGit(ctx, s.repoRoot, nil, "update-ref", "-d", branchRef, expectedSHA); delErr != nil {
+		if ctx != nil && ctx.Err() != nil {
+			return ctx.Err()
+		}
+	}
+	if _, stderr, pruneErr := s.runGit(ctx, s.repoRoot, nil, "worktree", "prune"); pruneErr != nil {
+		return fmt.Errorf("handoff: git worktree prune after retiring %q: %w (%s)", ticketID, pruneErr, strings.TrimSpace(stderr))
+	}
+	return nil
 }
 
 // findExistingMergeCommit searches refs/heads/<baseBranch> for a merge commit

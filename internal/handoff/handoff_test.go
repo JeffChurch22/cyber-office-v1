@@ -2936,7 +2936,7 @@ func TestMergeIfApproved_AtomicAgainstConcurrentQAFailAndSupersede(t *testing.T)
 	startedFile := filepath.Join(tmpScripts, "merge-started")
 	wrapper := "#!/bin/bash\n" +
 		"touch \"" + startedFile + "\"\n" +
-		"sleep 0.25\n" +
+		"sleep 0.5\n" +
 		"exec \"" + filepath.Join(tmpScripts, "worktree-merge-real.sh") + "\" \"$@\"\n"
 	if err := os.WriteFile(filepath.Join(tmpScripts, "worktree-merge.sh"), []byte(wrapper), 0o755); err != nil {
 		t.Fatal(err)
@@ -2981,9 +2981,39 @@ func TestMergeIfApproved_AtomicAgainstConcurrentQAFailAndSupersede(t *testing.T)
 		t.Fatalf("RecordQAVerdict PASS: %v", err)
 	}
 
-	// Start MergeIfApproved; once the merge script has entered, concurrently try to
-	// record a QA FAIL verdict directly against SQLite (outside Service.mu).
-	failErrCh := make(chan error, 1)
+	// Start MergeIfApproved; once the merge script has entered, concurrently:
+	// 1. Write an unrelated event on a second SQLite handle with a tight deadline
+	//    (must succeed immediately — no global SQLite write lock held across Git).
+	// 2. Submit a handoff on an unrelated ticket CO-010 (must succeed immediately).
+	// 3. Attempt RecordQAVerdict(FAIL) for the same handoff (must fail fast with ErrConflict).
+	// 4. Attempt SubmitHandoff for the same ticket CO-009 (must fail fast with ErrConflict).
+	// 5. Attempt a second MergeIfApproved via another Service instance (must fail fast with ErrHandoffLocked).
+	f.seedTicket("CO-010", "main")
+	st2, err := store.Open(ctx, f.store.Path())
+	if err != nil {
+		t.Fatalf("open second store handle: %v", err)
+	}
+	t.Cleanup(func() { _ = st2.Close() })
+
+	svc2, err := NewService(Config{
+		RepoRoot:          f.local,
+		Store:             st2,
+		ScriptsDir:        f.scriptsDir,
+		DefaultBaseBranch: "main",
+		Env:               f.env,
+	})
+	if err != nil {
+		t.Fatalf("NewService(svc2): %v", err)
+	}
+
+	type concurrentResults struct {
+		unrelatedEventErr  error
+		unrelatedSubmitErr error
+		sameFailErr        error
+		sameSubmitErr      error
+		sameMergeErr       error
+	}
+	resCh := make(chan concurrentResults, 1)
 	go func() {
 		deadline := time.Now().Add(5 * time.Second)
 		for time.Now().Before(deadline) {
@@ -2992,7 +3022,16 @@ func TestMergeIfApproved_AtomicAgainstConcurrentQAFailAndSupersede(t *testing.T)
 			}
 			time.Sleep(10 * time.Millisecond)
 		}
-		_, recErr := f.store.RecordQAVerdict(ctx, store.QAVerdict{
+		fastCtx, cancel := context.WithTimeout(ctx, 200*time.Millisecond)
+		defer cancel()
+
+		var cr concurrentResults
+		_, cr.unrelatedEventErr = st2.AppendEvent(fastCtx, "heartbeat.ping", "daemon", "daemon-1", "daemon", map[string]string{"ok": "true"})
+		_, _, cr.unrelatedSubmitErr = st2.SubmitHandoff(fastCtx, store.Handoff{
+			ID: "h-other-ticket", TicketID: "CO-010", SeatID: "backend-lead",
+			BaseGitSHA: f.baseSHA, HeadSHA: sha, Status: "submitted",
+		}, "backend-lead")
+		_, cr.sameFailErr = st2.RecordQAVerdict(fastCtx, store.QAVerdict{
 			ID:             "v-fail-concurrent",
 			HandoffID:      sub.Handoff.ID,
 			TicketID:       "CO-009",
@@ -3001,17 +3040,34 @@ func TestMergeIfApproved_AtomicAgainstConcurrentQAFailAndSupersede(t *testing.T)
 			ReviewerSeatID: "qa-verifier",
 			Summary:        "concurrent veto during merge",
 		}, "qa-verifier")
-		failErrCh <- recErr
+		_, _, cr.sameSubmitErr = st2.SubmitHandoff(fastCtx, store.Handoff{
+			ID: "h-same-ticket-race", TicketID: "CO-009", SeatID: "backend-lead",
+			BaseGitSHA: wt.BaseGitSHA, HeadSHA: sha, Status: "submitted",
+		}, "backend-lead")
+		_, cr.sameMergeErr = svc2.MergeIfApproved(fastCtx, "CO-009")
+		resCh <- cr
 	}()
 
 	_, mergeErr := svc.MergeIfApproved(ctx, "CO-009")
-	failErr := <-failErrCh
+	cr := <-resCh
 
 	if mergeErr != nil {
 		t.Fatalf("MergeIfApproved unexpectedly failed: %v", mergeErr)
 	}
-	if !errors.Is(failErr, store.ErrConflict) {
-		t.Fatalf("concurrent RecordQAVerdict(FAIL) during active merge err = %v, want store.ErrConflict (non-atomic merge/veto race)", failErr)
+	if cr.unrelatedEventErr != nil {
+		t.Fatalf("unrelated AppendEvent during active merge blocked/failed: %v", cr.unrelatedEventErr)
+	}
+	if cr.unrelatedSubmitErr != nil {
+		t.Fatalf("unrelated ticket SubmitHandoff during active merge blocked/failed: %v", cr.unrelatedSubmitErr)
+	}
+	if !errors.Is(cr.sameFailErr, store.ErrConflict) {
+		t.Fatalf("concurrent RecordQAVerdict(FAIL) during active merge err = %v, want store.ErrConflict", cr.sameFailErr)
+	}
+	if !errors.Is(cr.sameSubmitErr, store.ErrConflict) {
+		t.Fatalf("concurrent SubmitHandoff(same ticket) during active merge err = %v, want store.ErrConflict", cr.sameSubmitErr)
+	}
+	if !errors.Is(cr.sameMergeErr, ErrHandoffLocked) {
+		t.Fatalf("concurrent MergeIfApproved(same ticket) during active merge err = %v, want ErrHandoffLocked", cr.sameMergeErr)
 	}
 
 	// Verify NO FAIL verdict exists alongside the merged handoff.
@@ -3026,18 +3082,48 @@ func TestMergeIfApproved_AtomicAgainstConcurrentQAFailAndSupersede(t *testing.T)
 	}
 
 	// Direct CompleteHandoffMerge must also refuse a superseded handoff row.
-	f.seedTicket("CO-010", "main")
-	if _, _, err := f.store.SubmitHandoff(ctx, store.Handoff{
-		ID: "h-sup-direct", TicketID: "CO-010", SeatID: "backend-lead",
-		BaseGitSHA: f.baseSHA, HeadSHA: sha, Status: "submitted",
-	}, "backend-lead"); err != nil {
+	if _, err := f.store.UpdateHandoffStatus(ctx, "h-other-ticket", "superseded", "backend-lead"); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := f.store.UpdateHandoffStatus(ctx, "h-sup-direct", "superseded", "backend-lead"); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := f.store.CompleteHandoffMerge(ctx, "h-sup-direct", "CO-010", "merge-service", nil); !errors.Is(err, store.ErrConflict) {
+	if _, err := f.store.CompleteHandoffMerge(ctx, "h-other-ticket", "CO-010", "merge-service", nil); !errors.Is(err, store.ErrConflict) {
 		t.Fatalf("CompleteHandoffMerge(superseded) err = %v, want store.ErrConflict", err)
+	}
+
+	// Verify canceled MergeIfApproved releases its merge claim via bounded non-canceled context
+	// so subsequent QA FAIL verdicts succeed immediately instead of staying wedged.
+	f.seedTicket("CO-011", "main")
+	wt011, err := svc.CreateWorktree(ctx, "CO-011", "main", "backend-lead")
+	if err != nil {
+		t.Fatalf("CreateWorktree(CO-011): %v", err)
+	}
+	sha011 := f.commitFile(wt011.Path, "cancel_claim.txt", "ok\n", "commit")
+	sub011, err := svc.Submit(ctx, SubmitRequest{
+		TicketID:            "CO-011",
+		SeatID:              "backend-lead",
+		BaseGitSHA:          wt011.BaseGitSHA,
+		SpecVersion:         "v1",
+		QACheckCmd:          "go test ./...",
+		StagedArtifactOrURL: "https://example.invalid/pr/312",
+	})
+	if err != nil {
+		t.Fatalf("Submit(CO-011): %v", err)
+	}
+	if _, err := f.store.RecordQAVerdict(ctx, store.QAVerdict{
+		ID: "v-pass-011", HandoffID: sub011.Handoff.ID, TicketID: "CO-011",
+		HeadSHA: sha011, Verdict: "PASS", ReviewerSeatID: "qa-verifier", Summary: "pass",
+	}, "qa-verifier"); err != nil {
+		t.Fatalf("RecordQAVerdict(CO-011): %v", err)
+	}
+	cancelCtx, cancelMerge := context.WithTimeout(ctx, 150*time.Millisecond)
+	defer cancelMerge()
+	if _, err := svc.MergeIfApproved(cancelCtx, "CO-011"); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("MergeIfApproved(canceled mid-merge) err = %v, want context.DeadlineExceeded", err)
+	}
+	if _, err := f.store.RecordQAVerdict(ctx, store.QAVerdict{
+		ID: "v-fail-after-cancel", HandoffID: sub011.Handoff.ID, TicketID: "CO-011",
+		HeadSHA: sha011, Verdict: "FAIL", ReviewerSeatID: "qa-verifier", Summary: "veto after canceled merge",
+	}, "qa-verifier"); err != nil {
+		t.Fatalf("RecordQAVerdict(FAIL after canceled merge) failed (merge claim leaked): %v", err)
 	}
 }
 
@@ -3088,6 +3174,16 @@ func TestMergeIfApproved_HandlesAlreadyIntegratedHead(t *testing.T) {
 		if err != nil || row.Status != "merged" {
 			t.Fatalf("handoff status after FF-absorbed merge = (%q, %v), want merged", row.Status, err)
 		}
+		if _, err := os.Stat(wt.Path); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("clean builder worktree %q leaked after FF-absorbed merge (statErr=%v)", wt.Path, err)
+		}
+		if _, _, err := f.run(f.local, "git", "rev-parse", "--verify", "--quiet", "refs/heads/spec/CO-009^{commit}"); err == nil {
+			t.Fatalf("refs/heads/spec/CO-009 leaked after FF-absorbed merge")
+		}
+		// Confirm CreateWorktree can recreate CO-009 cleanly after retirement.
+		if _, err := f.svc.CreateWorktree(ctx, "CO-009", "main", "backend-lead"); err != nil {
+			t.Fatalf("CreateWorktree(CO-009) after FF-absorbed retirement failed: %v", err)
+		}
 	})
 
 	t.Run("head equals base", func(t *testing.T) {
@@ -3135,6 +3231,164 @@ func TestMergeIfApproved_HandlesAlreadyIntegratedHead(t *testing.T) {
 		if err != nil || row.Status != "merged" {
 			t.Fatalf("handoff status after head==base merge = (%q, %v), want merged", row.Status, err)
 		}
+		if _, err := os.Stat(wt.Path); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("clean builder worktree %q leaked after head==base merge (statErr=%v)", wt.Path, err)
+		}
+		if _, _, err := f.run(f.local, "git", "rev-parse", "--verify", "--quiet", "refs/heads/spec/CO-009^{commit}"); err == nil {
+			t.Fatalf("refs/heads/spec/CO-009 leaked after head==base merge")
+		}
+	})
+
+	t.Run("rejects fast-forward past approved head with unapproved commit", func(t *testing.T) {
+		f := newHandoffFixture(t)
+		ctx := context.Background()
+
+		wt, err := f.svc.CreateWorktree(ctx, "CO-009", "main", "backend-lead")
+		if err != nil {
+			t.Fatalf("CreateWorktree: %v", err)
+		}
+		approvedSHA := f.commitFile(wt.Path, "approved.txt", "ok\n", "approved commit")
+		sub, err := f.svc.Submit(ctx, SubmitRequest{
+			TicketID:            "CO-009",
+			SeatID:              "backend-lead",
+			BaseGitSHA:          wt.BaseGitSHA,
+			SpecVersion:         "v1",
+			QACheckCmd:          "go test ./...",
+			StagedArtifactOrURL: "https://example.invalid/pr/309",
+		})
+		if err != nil {
+			t.Fatalf("Submit: %v", err)
+		}
+		if _, err := f.store.RecordQAVerdict(ctx, store.QAVerdict{
+			ID:             "v-pass-ff-unapproved",
+			HandoffID:      sub.Handoff.ID,
+			TicketID:       "CO-009",
+			HeadSHA:        approvedSHA,
+			Verdict:        "PASS",
+			ReviewerSeatID: "qa-verifier",
+			Summary:        "pass",
+		}, "qa-verifier"); err != nil {
+			t.Fatalf("RecordQAVerdict: %v", err)
+		}
+
+		// Builder adds an unapproved commit on spec/CO-009 and main fast-forwards to it.
+		unapprovedSHA := f.commitFile(wt.Path, "unapproved.txt", "unreviewed\n", "unapproved commit")
+		f.git(f.local, "merge", "--ff-only", unapprovedSHA)
+
+		_, err = f.svc.MergeIfApproved(ctx, "CO-009")
+		if !errors.Is(err, ErrMergeNotApproved) || !errors.Is(err, ErrHeadMismatch) {
+			t.Fatalf("MergeIfApproved(FF past approved head) err = %v, want ErrMergeNotApproved + ErrHeadMismatch", err)
+		}
+		row, getErr := f.store.GetHandoff(ctx, sub.Handoff.ID)
+		if getErr != nil || row.Status == "merged" {
+			t.Fatalf("handoff must not be marked merged when spec/<ticket> advanced to unapproved commit (status=%q err=%v)", row.Status, getErr)
+		}
+	})
+
+	t.Run("records active HeadSHA when unrelated commit follows FF on base", func(t *testing.T) {
+		f := newHandoffFixture(t)
+		ctx := context.Background()
+
+		wt, err := f.svc.CreateWorktree(ctx, "CO-009", "main", "backend-lead")
+		if err != nil {
+			t.Fatalf("CreateWorktree: %v", err)
+		}
+		approvedSHA := f.commitFile(wt.Path, "ff_exact.txt", "ok\n", "approved commit")
+		sub, err := f.svc.Submit(ctx, SubmitRequest{
+			TicketID:            "CO-009",
+			SeatID:              "backend-lead",
+			BaseGitSHA:          wt.BaseGitSHA,
+			SpecVersion:         "v1",
+			QACheckCmd:          "go test ./...",
+			StagedArtifactOrURL: "https://example.invalid/pr/310",
+		})
+		if err != nil {
+			t.Fatalf("Submit: %v", err)
+		}
+		if _, err := f.store.RecordQAVerdict(ctx, store.QAVerdict{
+			ID:             "v-pass-ff-unrelated",
+			HandoffID:      sub.Handoff.ID,
+			TicketID:       "CO-009",
+			HeadSHA:        approvedSHA,
+			Verdict:        "PASS",
+			ReviewerSeatID: "qa-verifier",
+			Summary:        "pass",
+		}, "qa-verifier"); err != nil {
+			t.Fatalf("RecordQAVerdict: %v", err)
+		}
+
+		f.git(f.local, "merge", "--ff-only", approvedSHA)
+		unrelatedMainSHA := f.commitFile(f.local, "unrelated_main.txt", "other\n", "unrelated commit on main")
+		if unrelatedMainSHA == approvedSHA {
+			t.Fatalf("expected distinct unrelated main commit")
+		}
+
+		res, err := f.svc.MergeIfApproved(ctx, "CO-009")
+		if err != nil {
+			t.Fatalf("MergeIfApproved(FF + unrelated main commit) failed: %v", err)
+		}
+		if res.MergeCommitSHA != approvedSHA {
+			t.Fatalf("MergeCommitSHA = %q, want exact approvedSHA %q (not unrelated main tip %q)", res.MergeCommitSHA, approvedSHA, unrelatedMainSHA)
+		}
+		if _, err := os.Stat(wt.Path); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("clean builder worktree %q leaked after retirement (statErr=%v)", wt.Path, err)
+		}
+		if _, _, err := f.run(f.local, "git", "rev-parse", "--verify", "--quiet", "refs/heads/spec/CO-009^{commit}"); err == nil {
+			t.Fatalf("refs/heads/spec/CO-009 leaked after retirement")
+		}
+	})
+
+	t.Run("preserves dirty or locked builder worktree on already-integrated path", func(t *testing.T) {
+		f := newHandoffFixture(t)
+		ctx := context.Background()
+
+		wt, err := f.svc.CreateWorktree(ctx, "CO-009", "main", "backend-lead")
+		if err != nil {
+			t.Fatalf("CreateWorktree: %v", err)
+		}
+		approvedSHA := f.commitFile(wt.Path, "ff_dirty.txt", "ok\n", "approved commit")
+		sub, err := f.svc.Submit(ctx, SubmitRequest{
+			TicketID:            "CO-009",
+			SeatID:              "backend-lead",
+			BaseGitSHA:          wt.BaseGitSHA,
+			SpecVersion:         "v1",
+			QACheckCmd:          "go test ./...",
+			StagedArtifactOrURL: "https://example.invalid/pr/311",
+		})
+		if err != nil {
+			t.Fatalf("Submit: %v", err)
+		}
+		if _, err := f.store.RecordQAVerdict(ctx, store.QAVerdict{
+			ID:             "v-pass-ff-dirty",
+			HandoffID:      sub.Handoff.ID,
+			TicketID:       "CO-009",
+			HeadSHA:        approvedSHA,
+			Verdict:        "PASS",
+			ReviewerSeatID: "qa-verifier",
+			Summary:        "pass",
+		}, "qa-verifier"); err != nil {
+			t.Fatalf("RecordQAVerdict: %v", err)
+		}
+
+		f.git(f.local, "merge", "--ff-only", approvedSHA)
+		wipFile := filepath.Join(wt.Path, "wip_untracked.txt")
+		if err := os.WriteFile(wipFile, []byte("keep me\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		res, err := f.svc.MergeIfApproved(ctx, "CO-009")
+		if err != nil {
+			t.Fatalf("MergeIfApproved(FF + dirty worktree) failed: %v", err)
+		}
+		if res.MergeCommitSHA != approvedSHA {
+			t.Fatalf("MergeCommitSHA = %q, want %q", res.MergeCommitSHA, approvedSHA)
+		}
+		if data, err := os.ReadFile(wipFile); err != nil || string(data) != "keep me\n" {
+			t.Fatalf("dirty builder worktree was deleted or modified: data=%q err=%v", string(data), err)
+		}
+		if got := f.git(f.local, "rev-parse", "refs/heads/spec/CO-009"); got != approvedSHA {
+			t.Fatalf("refs/heads/spec/CO-009 = %q, want preserved %q while worktree is dirty", got, approvedSHA)
+		}
 	})
 }
 
@@ -3181,6 +3435,8 @@ func TestManifestIntegrity_RejectsTamperedStoredMetadataFields(t *testing.T) {
 	}{
 		{"tampered qa_check_cmd", func(m *Manifest) { m.QACheckCmd = "true # bypassed" }},
 		{"tampered seat_id", func(m *Manifest) { m.SeatID = "other-seat" }},
+		{"stripped handoff_id", func(m *Manifest) { m.HandoffID = "" }},
+		{"stripped seat_id", func(m *Manifest) { m.SeatID = "" }},
 		{"tampered spec_version", func(m *Manifest) { m.SpecVersion = "v999" }},
 		{"tampered staged_artifact_or_url", func(m *Manifest) { m.StagedArtifactOrURL = "https://evil.invalid/pr/1" }},
 		{"tampered diff_stat", func(m *Manifest) { m.DiffStat = "0 files changed" }},
@@ -3298,6 +3554,100 @@ func TestCreateWorktree_ScriptRefusesExistingBranchWhenGuarded(t *testing.T) {
 		}
 		if got := f.git(f.local, "rev-parse", "refs/heads/spec/CO-009"); got != unmergedSHA {
 			t.Fatalf("concurrently created refs/heads/spec/CO-009 = %q, want preserved %q", got, unmergedSHA)
+		}
+	})
+
+	t.Run("direct script with KAIRON_REFUSE_EXISTING_BRANCH=1 refuses existing worktree", func(t *testing.T) {
+		f := newHandoffFixture(t)
+		ctx := context.Background()
+
+		wt := f.createManualWorktree("CO-009")
+		advancedSHA := f.commitFile(wt, "advanced.txt", "ahead\n", "advanced commit")
+
+		// Guarded call must refuse existing worktree with non-zero exit.
+		_, stderr, err := f.svc.runScript(ctx, "worktree-create.sh", []string{
+			"KAIRON_BASE_BRANCH=main",
+			"KAIRON_WORKTREES_DIR=" + f.svc.worktreesDirForScript(),
+			"KAIRON_REFUSE_EXISTING_BRANCH=1",
+		}, "CO-009")
+		if err == nil {
+			t.Fatalf("worktree-create.sh(existing worktree, KAIRON_REFUSE_EXISTING_BRANCH=1) succeeded; want non-zero exit")
+		}
+		if !strings.Contains(stderr, "already exists") {
+			t.Fatalf("stderr = %q, want message containing 'already exists'", stderr)
+		}
+		if got := f.git(wt, "rev-parse", "HEAD"); got != advancedSHA {
+			t.Fatalf("existing worktree HEAD = %q, want preserved %q", got, advancedSHA)
+		}
+
+		// Default unguarded call preserves Kairon's existing idempotency (exit 0).
+		stdout, _, err := f.svc.runScript(ctx, "worktree-create.sh", []string{
+			"KAIRON_BASE_BRANCH=main",
+			"KAIRON_WORKTREES_DIR=" + f.svc.worktreesDirForScript(),
+		}, "CO-009")
+		if err != nil {
+			t.Fatalf("worktree-create.sh(default idempotent) failed: %v", err)
+		}
+		if strings.TrimSpace(stdout) == "" {
+			t.Fatalf("worktree-create.sh(default idempotent) printed empty path")
+		}
+	})
+
+	t.Run("CreateWorktree refuses racing existing worktree without duplicate event", func(t *testing.T) {
+		if runtime.GOOS == "windows" {
+			t.Skip("POSIX bash wrapper harness runs on Linux/macOS")
+		}
+		f := newHandoffFixture(t)
+		ctx := context.Background()
+
+		tmpScripts := t.TempDir()
+		for _, name := range []string{"worktree-create.sh", "worktree-merge.sh"} {
+			raw, err := os.ReadFile(filepath.Join(f.scriptsDir, name))
+			if err != nil {
+				t.Fatal(err)
+			}
+			target := name
+			if name == "worktree-create.sh" {
+				target = "worktree-create-real.sh"
+			}
+			if err := os.WriteFile(filepath.Join(tmpScripts, target), raw, 0o755); err != nil {
+				t.Fatal(err)
+			}
+		}
+		// Simulate a second process creating the worktree + committing after
+		// Go's pre-check passes and right before worktree-create.sh executes.
+		wrapper := "#!/bin/bash\n" +
+			"git worktree add --quiet --no-track \".worktrees/$1\" -b \"spec/$1\" main\n" +
+			"printf 'raced\\n' > \".worktrees/$1/raced.txt\"\n" +
+			"git -C \".worktrees/$1\" add raced.txt\n" +
+			"git -C \".worktrees/$1\" commit --quiet -m 'raced commit'\n" +
+			"exec \"" + filepath.Join(tmpScripts, "worktree-create-real.sh") + "\" \"$@\"\n"
+		if err := os.WriteFile(filepath.Join(tmpScripts, "worktree-create.sh"), []byte(wrapper), 0o755); err != nil {
+			t.Fatal(err)
+		}
+
+		svc, err := NewService(Config{
+			RepoRoot:          f.local,
+			Store:             f.store,
+			ScriptsDir:        tmpScripts,
+			DefaultBaseBranch: "main",
+			Env:               f.env,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		if _, err := svc.CreateWorktree(ctx, "CO-009", "main", "backend-lead"); !errors.Is(err, ErrWorktreeExists) {
+			t.Fatalf("CreateWorktree(concurrent worktree race) err = %v, want ErrWorktreeExists", err)
+		}
+		events, err := f.store.EventsSinceSeq(ctx, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, ev := range events {
+			if ev.EventType == "worktree.created" && ev.EntityID == "CO-009" {
+				t.Fatalf("unexpected duplicate worktree.created event recorded on racing existing worktree: %+v", ev)
+			}
 		}
 	})
 }
