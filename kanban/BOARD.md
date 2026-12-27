@@ -161,7 +161,7 @@ End-to-end lifecycle proof, governance red-team suite, single-command launcher, 
 ## 5. Explicit v2 Non-Goals (Out of Scope for v1)
 
 - Personal Lounge / personal-life space (calendar, shows, web browsing, food-ordering service agents) — explicitly v2 per Dec 21 #13.
-- Game Room (board games, multiplayer chess with brother, game engine hosting) — explicitly excluded from first build per Dec 20.
+- Game Room (board games, multiplayer chess, game engine hosting) — explicitly excluded from first build per Dec 20.
 - Native Meta Quest VR build — v1 ships PC-first on WebXR-ready React Three Fiber so scenes reuse directly in v2.
 - Bespoke character personalities, avatars, and voice acting — explicitly deferred until role charters and containment are audited per Dec 21 #14.
 - Multi-tenant cloud SaaS or pooling personal Antigravity plan quotas across multiple humans — forbidden by Antigravity ToS; solo local use in v1.

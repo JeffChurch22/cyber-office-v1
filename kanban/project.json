@@ -11,7 +11,7 @@
   },
   "v2_non_goals": [
     "Personal Lounge / personal-life space (calendar, shows, web browsing, food-ordering service agents) \u2014 explicitly v2 per Dec 21 #13.",
-    "Game Room (board games, multiplayer chess with brother, game engine hosting) \u2014 explicitly excluded from first build per Dec 20.",
+    "Game Room (board games, multiplayer chess, game engine hosting) \u2014 explicitly excluded from first build per Dec 20.",
     "Native Meta Quest VR build \u2014 v1 ships PC-first on WebXR-ready React Three Fiber so scenes reuse directly in v2.",
     "Bespoke character personalities, avatars, and voice acting \u2014 explicitly deferred until role charters and containment are audited per Dec 21 #14.",
     "Multi-tenant cloud SaaS or pooling personal Antigravity plan quotas across multiple humans \u2014 forbidden by Antigravity ToS; solo local use in v1."

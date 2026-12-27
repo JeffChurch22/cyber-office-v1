@@ -920,8 +920,8 @@ func eventSeqs(events []Event) []int64 {
 }
 
 func TestBuildDSNWindowsDrivePath(t *testing.T) {
-	winPath := "C:/Users/jeff/dir with spaces #1/.office/office.db"
-	wantPrefix := "file:///C:/Users/jeff/dir%20with%20spaces%20%231/.office/office.db?"
+	winPath := "C:/Users/alice/dir with spaces #1/.office/office.db"
+	wantPrefix := "file:///C:/Users/alice/dir%20with%20spaces%20%231/.office/office.db?"
 
 	for _, readOnly := range []bool{false, true} {
 		dsn := buildDSN(winPath, false, readOnly)
