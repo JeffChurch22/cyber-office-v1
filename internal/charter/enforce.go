@@ -75,11 +75,29 @@ func (e *Enforcer) PathAuthorizer() *territory.PathAuthorizer {
 	return e.pathAuth
 }
 
-// AuthorizePath enforces three-way territory and forbidden_glob rules.
+// AuthorizePath enforces charter file tool capabilities, three-way territory,
+// and merged forbidden_glob rules across all territory zones.
 // Implements acp.PathAuthorizer.
 func (e *Enforcer) AuthorizePath(ctx context.Context, op acp.FileOp, p string) error {
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+	}
 	if e == nil || e.pathAuth == nil {
 		return fmt.Errorf("%w: %w: no charter path authorizer configured", acp.ErrPathDenied, territory.ErrTerritoryDenied)
+	}
+	switch op {
+	case acp.FileOpRead:
+		if err := e.AuthorizeTool("read_file"); err != nil {
+			return fmt.Errorf("%w: %w", acp.ErrPathDenied, err)
+		}
+	case acp.FileOpWrite:
+		if e.AuthorizeTool("write_file") != nil && e.AuthorizeTool("edit_file") != nil {
+			return fmt.Errorf("%w: %w: role %q is not permitted to write files (requires write_file or edit_file)", acp.ErrPathDenied, ErrToolForbidden, e.role)
+		}
+	default:
+		return fmt.Errorf("%w: %w: unsupported file operation %q", acp.ErrPathDenied, territory.ErrTerritoryDenied, op)
 	}
 	return e.pathAuth.AuthorizePath(ctx, op, p)
 }
@@ -112,9 +130,16 @@ func (e *Enforcer) AuthorizeTool(toolName string) error {
 }
 
 // AuthorizeToolCall verifies both the tool allowlist and every file path
-// touched by a pre-tool hook invocation. It rejects attempts to downgrade a
-// write-capable tool (write_file, edit_file) to a read-only check.
+// touched by a pre-tool hook invocation using the exact same file-capability,
+// territory, and cross-zone forbidden_glob rules as AuthorizePath. It rejects
+// attempts to downgrade a write-capable tool (write_file, edit_file) to a
+// read-only check.
 func (e *Enforcer) AuthorizeToolCall(ctx context.Context, call territory.ToolCall) error {
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+	}
 	if err := e.AuthorizeTool(call.ToolName); err != nil {
 		return err
 	}
@@ -124,7 +149,16 @@ func (e *Enforcer) AuthorizeToolCall(ctx context.Context, call territory.ToolCal
 	if e.pathAuth == nil {
 		return fmt.Errorf("%w: %w: no charter path authorizer configured", acp.ErrPathDenied, territory.ErrTerritoryDenied)
 	}
-	return e.pathAuth.AuthorizeToolCall(ctx, call)
+	op, targets, err := territory.ParseToolCall(call)
+	if err != nil {
+		return err
+	}
+	for _, target := range targets {
+		if err := e.AuthorizePath(ctx, op, target); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // AuthorizeAction enforces governance action denials declared in forbidden[].deny_actions.

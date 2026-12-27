@@ -155,8 +155,12 @@ func LoadCharterFile(path string) (Charter, error) {
 	if err != nil {
 		return Charter{}, err
 	}
-	if filepath.Base(path) == "charter.yaml" {
-		dirName := filepath.Base(filepath.Dir(path))
+	absPath, err := filepath.Abs(path)
+	if err != nil {
+		return Charter{}, fmt.Errorf("%w: resolving %s: %v", ErrInvalidCharter, path, err)
+	}
+	if strings.EqualFold(filepath.Base(absPath), "charter.yaml") {
+		dirName := filepath.Base(filepath.Dir(absPath))
 		if dirName != c.Role {
 			return Charter{}, fmt.Errorf("%w: charter directory %q does not match charter role %q", ErrInvalidCharter, dirName, c.Role)
 		}
@@ -379,7 +383,7 @@ func validateSubagentSpec(s SubagentSpec, toolSet map[string]bool) error {
 		if len(s.DownTierModels) > 0 {
 			return fmt.Errorf("%w: subagents.down_tier_models must be empty when subagents.allowed is false", ErrInvalidCharter)
 		}
-		for tool := range subagentControlTools {
+		for _, tool := range subagentControlTools {
 			if toolSet[tool] {
 				return fmt.Errorf("%w: tool %q requires subagents.allowed=true", ErrInvalidCharter, tool)
 			}
@@ -408,11 +412,35 @@ func validateSubagentSpec(s SubagentSpec, toolSet map[string]bool) error {
 func validateGlobList(field string, globs []string, rejectBlanket bool) error {
 	seen := make(map[string]bool, len(globs))
 	for _, g := range globs {
+		if hasControlChar(g) {
+			return fmt.Errorf("%w: %s glob %q must not contain control characters or newlines", ErrInvalidCharter, field, g)
+		}
+		if strings.TrimSpace(g) != g {
+			return fmt.Errorf("%w: %s glob %q must not have leading or trailing whitespace", ErrInvalidCharter, field, g)
+		}
+		if strings.ContainsAny(g, "()") {
+			return fmt.Errorf("%w: %s glob %q must not contain parentheses", ErrInvalidCharter, field, g)
+		}
 		if err := territory.ValidateGlob(g); err != nil {
 			return fmt.Errorf("%w: %s: %v", ErrInvalidCharter, field, err)
 		}
-		if rejectBlanket && isBlanketGlob(g) {
-			return fmt.Errorf("%w: %s cannot use blanket glob %q; scope write paths explicitly", ErrInvalidCharter, field, g)
+		if rejectBlanket {
+			if isBlanketGlob(g) {
+				return fmt.Errorf("%w: %s cannot use blanket glob %q; scope write paths explicitly", ErrInvalidCharter, field, g)
+			}
+			if err := config.ValidatePermissionRule(fmt.Sprintf("write_file(%s)", g)); err != nil {
+				return fmt.Errorf("%w: %s glob %q is not a valid scoped write rule: %v", ErrInvalidCharter, field, g, err)
+			}
+		} else if field == "territory.read_globs" && !isBlanketGlob(g) {
+			if err := config.ValidatePermissionRule(fmt.Sprintf("read_file(%s)", g)); err != nil {
+				return fmt.Errorf("%w: %s glob %q is not a valid scoped read rule: %v", ErrInvalidCharter, field, g, err)
+			}
+		} else if field != "territory.read_globs" {
+			for _, act := range []string{"read_file", "write_file"} {
+				if err := ValidateDenyPermissionRule(fmt.Sprintf("%s(%s)", act, g)); err != nil {
+					return fmt.Errorf("%w: %s glob %q produces invalid deny rule: %v", ErrInvalidCharter, field, g, err)
+				}
+			}
 		}
 		if seen[g] {
 			return fmt.Errorf("%w: duplicate glob %q in %s", ErrInvalidCharter, g, field)
@@ -423,12 +451,17 @@ func validateGlobList(field string, globs []string, rejectBlanket bool) error {
 }
 
 func isBlanketGlob(g string) bool {
-	for _, seg := range strings.Split(g, "/") {
-		if seg != "*" && seg != "**" {
+	hasWildcard := false
+	for _, r := range g {
+		switch r {
+		case '*', '?':
+			hasWildcard = true
+		case '/', '.', ' ', '	':
+		default:
 			return false
 		}
 	}
-	return true
+	return hasWildcard
 }
 
 // ValidateDenyPermissionRule checks that rule is a syntactically valid agy
@@ -454,6 +487,12 @@ func ValidateDenyPermissionRule(rule string) error {
 	target := strings.TrimSpace(trimmed[open+1 : len(trimmed)-1])
 	if target == "" {
 		return fmt.Errorf("deny permission rule %q must have a non-empty target", trimmed)
+	}
+	if action == "read_file" || action == "write_file" {
+		if strings.ContainsAny(target, "()") {
+			return fmt.Errorf("deny permission rule %q must not contain parentheses in file path target", trimmed)
+		}
+		return nil
 	}
 	if !hasBalancedParens(target) {
 		return fmt.Errorf("deny permission rule %q has unbalanced parentheses in target", trimmed)

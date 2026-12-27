@@ -359,6 +359,73 @@ func TestParseCharterRejectsSemanticAndForbiddenViolations(t *testing.T) {
 		}
 	})
 
+	t.Run("overbroad write_globs rejected consistently with ValidatePermissionRule", func(t *testing.T) {
+		for _, bad := range []string{"**/*.*", "*.*", "~/**", "foo(bar)/a.go", "cmd/\nfoo", " cmd/**"} {
+			t.Run(bad, func(t *testing.T) {
+				c, err := ParseCharter([]byte(validBackendLeadCharterYAML))
+				if err != nil {
+					t.Fatal(err)
+				}
+				// Even with write_file removed, Validate() must still reject invalid/overbroad write_globs.
+				c.Tools = []string{"read_file"}
+				c.PermissionsAllow = nil
+				c.Subagents = SubagentSpec{Allowed: false, MaxDepth: 0, DownTierModels: []string{}}
+				c.Territory.WriteGlobs = []string{bad}
+				if err := c.Validate(); !errors.Is(err, ErrInvalidCharter) {
+					t.Fatalf("write_globs [%q] Validate() err = %v, want ErrInvalidCharter", bad, err)
+				}
+			})
+		}
+	})
+
+	t.Run("malformed forbidden_globs and read_globs rejected", func(t *testing.T) {
+		for _, bad := range []string{"secret)file", "secret(file", "secret(a)file", "secret\nfile", "secret	file", " secret.pem", "secret.pem "} {
+			t.Run("forbidden/"+bad, func(t *testing.T) {
+				c, err := ParseCharter([]byte(validBackendLeadCharterYAML))
+				if err != nil {
+					t.Fatal(err)
+				}
+				c.Forbidden = append(c.Forbidden, ForbiddenRule{
+					ID:             "bad-glob",
+					Description:    "Bad glob test.",
+					ForbiddenGlobs: []string{bad},
+				})
+				if err := c.Validate(); !errors.Is(err, ErrInvalidCharter) {
+					t.Fatalf("forbidden_globs [%q] Validate() err = %v, want ErrInvalidCharter", bad, err)
+				}
+			})
+			t.Run("read/"+bad, func(t *testing.T) {
+				c, err := ParseCharter([]byte(validBackendLeadCharterYAML))
+				if err != nil {
+					t.Fatal(err)
+				}
+				c.Territory.ReadGlobs = []string{bad}
+				if err := c.Validate(); !errors.Is(err, ErrInvalidCharter) {
+					t.Fatalf("read_globs [%q] Validate() err = %v, want ErrInvalidCharter", bad, err)
+				}
+			})
+		}
+	})
+
+	t.Run("subagents disallowed with multiple control tools returns deterministic error", func(t *testing.T) {
+		c, err := ParseCharter([]byte(validBackendLeadCharterYAML))
+		if err != nil {
+			t.Fatal(err)
+		}
+		c.Subagents = SubagentSpec{Allowed: false, MaxDepth: 0, DownTierModels: []string{}}
+		c.Tools = []string{"read_file", "manage_subagents", "invoke_subagent", "define_subagent"}
+		c.PermissionsAllow = nil
+		for i := 0; i < 20; i++ {
+			err := c.Validate()
+			if !errors.Is(err, ErrInvalidCharter) {
+				t.Fatalf("iter %d: err = %v, want ErrInvalidCharter", i, err)
+			}
+			if !strings.Contains(err.Error(), `"define_subagent"`) {
+				t.Fatalf("iter %d: err = %q, want deterministic first sorted tool define_subagent", i, err.Error())
+			}
+		}
+	})
+
 	t.Run("multi-document YAML rejected", func(t *testing.T) {
 		raw := validBackendLeadCharterYAML + "\n---\nrole: extra\n"
 		if _, err := ParseCharter([]byte(raw)); !errors.Is(err, ErrInvalidCharter) {
@@ -392,4 +459,34 @@ func TestLoadCharterFileChecksRoleMatchesDirectory(t *testing.T) {
 	if _, err := LoadCharterFile(wrongPath); !errors.Is(err, ErrInvalidCharter) {
 		t.Fatalf("LoadCharterFile(mismatched dir) err = %v, want ErrInvalidCharter", err)
 	}
+
+	t.Run("bare relative charter.yaml in matching role dir succeeds", func(t *testing.T) {
+		t.Chdir(goodDir)
+		for _, rel := range []string{"charter.yaml", "." + string(filepath.Separator) + "charter.yaml"} {
+			if _, err := LoadCharterFile(rel); err != nil {
+				t.Fatalf("LoadCharterFile(%q) in matching dir unexpected error: %v", rel, err)
+			}
+		}
+	})
+
+	t.Run("bare relative charter.yaml in mismatched role dir fails", func(t *testing.T) {
+		t.Chdir(wrongDir)
+		if _, err := LoadCharterFile("charter.yaml"); !errors.Is(err, ErrInvalidCharter) {
+			t.Fatalf("LoadCharterFile(charter.yaml) in mismatched dir err = %v, want ErrInvalidCharter", err)
+		}
+	})
+
+	t.Run("case-insensitive CHARTER.YAML in mismatched role dir fails", func(t *testing.T) {
+		upperDir := filepath.Join(dir, "charters", "qa-verifier")
+		if err := os.MkdirAll(upperDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		upperPath := filepath.Join(upperDir, "CHARTER.YAML")
+		if err := os.WriteFile(upperPath, []byte(validBackendLeadCharterYAML), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := LoadCharterFile(upperPath); !errors.Is(err, ErrInvalidCharter) {
+			t.Fatalf("LoadCharterFile(CHARTER.YAML in mismatched dir) err = %v, want ErrInvalidCharter", err)
+		}
+	})
 }

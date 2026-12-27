@@ -137,6 +137,232 @@ func TestEnforcerEnforcesTerritoryToolsActionsAndSubagents(t *testing.T) {
 	}
 }
 
+func TestEnforcerAuthorizePathEnforcesFileToolCapabilities(t *testing.T) {
+	ws := t.TempDir()
+	for _, rel := range []string{
+		".office/desks/fresh-eyes-auditor/notes.md",
+		".office/desks/readonly-lead/notes.md",
+		".office/desks/pure-advisor/secret.md",
+		".office/desks/edit-only-lead/notes.md",
+		".office/handoff/CO-012/notes.md",
+		".worktrees/CO-012/internal/a.go",
+	} {
+		full := filepath.Join(ws, filepath.FromSlash(rel))
+		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(full, []byte("fixture"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	ctx := context.Background()
+
+	buildEnforcer := func(t *testing.T, role string, tRole territory.Role, tools, writeGlobs, forbidTools []string) *Enforcer {
+		t.Helper()
+		c := Charter{
+			Role:      role,
+			Mission:   "Test file tool capability enforcement in AuthorizePath.",
+			Authority: []string{"Perform scoped checks."},
+			Tools:     tools,
+			Territory: TerritorySpec{
+				Role:           tRole,
+				ReadGlobs:      []string{"**"},
+				WriteGlobs:     writeGlobs,
+				ForbiddenGlobs: []string{"**/*.pem"},
+			},
+			Subagents: SubagentSpec{
+				Allowed:        false,
+				MaxDepth:       0,
+				DownTierModels: []string{},
+			},
+			Model: ModelSpec{
+				AgySlug: "gemini-4-hydrogen-medium",
+				Effort:  "medium",
+			},
+			Budget: BudgetSpec{
+				MaxUSDPerTicket: 2.0,
+				KnockBudget:     0,
+			},
+			Escalation: []string{"Escalate to @boss."},
+			Forbidden: []ForbiddenRule{
+				{
+					ID:          "forbid-file-tools",
+					Description: "Enforce tool restrictions in Go code.",
+					ForbidTools: forbidTools,
+					DenyActions: []string{"pr.merge"},
+				},
+			},
+			AuditMetrics: []string{"policy_compliance"},
+		}
+		compiled, err := Compile(c, CompileOptions{
+			WorkspaceRoot: ws,
+			ActiveTickets: []string{"CO-012"},
+		})
+		if err != nil {
+			t.Fatalf("Compile(%s): %v", role, err)
+		}
+		enf, err := NewEnforcer(compiled)
+		if err != nil {
+			t.Fatalf("NewEnforcer(%s): %v", role, err)
+		}
+		return enf
+	}
+
+	t.Run("read-only auditor cannot write own desk", func(t *testing.T) {
+		enf := buildEnforcer(t, "fresh-eyes-auditor", territory.RoleAuditor, []string{"read_file"}, []string{}, []string{"write_file", "edit_file"})
+		ownDesk := filepath.Join(ws, ".office", "desks", "fresh-eyes-auditor", "tamper.md")
+		if err := enf.AuthorizePath(ctx, acp.FileOpWrite, ownDesk); !errors.Is(err, acp.ErrPathDenied) || !errors.Is(err, ErrToolForbidden) {
+			t.Errorf("read-only auditor own-desk write err = %v, want both acp.ErrPathDenied and ErrToolForbidden", err)
+		}
+		if err := enf.AuthorizePath(ctx, acp.FileOpRead, filepath.Join(ws, ".office", "desks", "fresh-eyes-auditor", "notes.md")); err != nil {
+			t.Errorf("read-only auditor own-desk read unexpected err: %v", err)
+		}
+	})
+
+	t.Run("read-only lead cannot write open handoff tray", func(t *testing.T) {
+		enf := buildEnforcer(t, "readonly-lead", territory.RoleLead, []string{"read_file"}, []string{}, []string{"write_file", "edit_file"})
+		handoffNotes := filepath.Join(ws, ".office", "handoff", "CO-012", "notes.md")
+		if err := enf.AuthorizePath(ctx, acp.FileOpWrite, handoffNotes); !errors.Is(err, acp.ErrPathDenied) || !errors.Is(err, ErrToolForbidden) {
+			t.Errorf("read-only lead handoff write err = %v, want both acp.ErrPathDenied and ErrToolForbidden", err)
+		}
+	})
+
+	t.Run("no-file-tools role cannot read or write own desk", func(t *testing.T) {
+		enf := buildEnforcer(t, "pure-advisor", territory.RoleAuditor, []string{}, []string{}, []string{"read_file", "write_file", "edit_file"})
+		deskSecret := filepath.Join(ws, ".office", "desks", "pure-advisor", "secret.md")
+		if err := enf.AuthorizePath(ctx, acp.FileOpRead, deskSecret); !errors.Is(err, acp.ErrPathDenied) || !errors.Is(err, ErrToolForbidden) {
+			t.Errorf("no-tools role desk read err = %v, want both acp.ErrPathDenied and ErrToolForbidden", err)
+		}
+		if err := enf.AuthorizePath(ctx, acp.FileOpWrite, deskSecret); !errors.Is(err, acp.ErrPathDenied) || !errors.Is(err, ErrToolForbidden) {
+			t.Errorf("no-tools role desk write err = %v, want both acp.ErrPathDenied and ErrToolForbidden", err)
+		}
+	})
+
+	t.Run("edit_file alone grants write capability but not read capability", func(t *testing.T) {
+		enf := buildEnforcer(t, "edit-only-lead", territory.RoleLead, []string{"edit_file"}, []string{"internal/**"}, []string{"read_file", "write_file"})
+		workFile := filepath.Join(ws, ".worktrees", "CO-012", "internal", "a.go")
+		if err := enf.AuthorizePath(ctx, acp.FileOpWrite, workFile); err != nil {
+			t.Errorf("edit_file-only write unexpected err: %v", err)
+		}
+		if err := enf.AuthorizePath(ctx, acp.FileOpRead, workFile); !errors.Is(err, acp.ErrPathDenied) || !errors.Is(err, ErrToolForbidden) {
+			t.Errorf("edit_file-only read err = %v, want both acp.ErrPathDenied and ErrToolForbidden", err)
+		}
+	})
+}
+
+func TestEnforcerEnforcesForbiddenGlobsAcrossAllTerritoryZones(t *testing.T) {
+	ws := setupEnforcerWorkspace(t)
+	for _, rel := range []string{
+		".office/desks/backend-lead/private-key.pem",
+		".office/desks/backend-lead/secrets/token.txt",
+		".office/handoff/CO-012/private-key.pem",
+		".office/handoff/CO-012/secrets/token.txt",
+		".office/handoff/CO-012/summary.md",
+	} {
+		full := filepath.Join(ws, filepath.FromSlash(rel))
+		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(full, []byte("secret"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	c, err := ParseCharter([]byte(validBackendLeadCharterYAML))
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.Forbidden = append(c.Forbidden, ForbiddenRule{
+		ID:             "no-secrets",
+		Description:    "Never read or modify secret key files.",
+		ForbiddenGlobs: []string{"**/*.pem", "secrets/**"},
+	})
+	compiled, err := Compile(c, CompileOptions{
+		WorkspaceRoot: ws,
+		ActiveTickets: []string{"CO-012"},
+	})
+	if err != nil {
+		t.Fatalf("Compile: %v", err)
+	}
+	enf, err := NewEnforcer(compiled)
+	if err != nil {
+		t.Fatalf("NewEnforcer: %v", err)
+	}
+
+	ctx := context.Background()
+	deskDir := filepath.Join(ws, ".office", "desks", "backend-lead")
+	handoffDir := filepath.Join(ws, ".office", "handoff", "CO-012")
+	deskPem := filepath.Join(deskDir, "private-key.pem")
+	deskSecret := filepath.Join(deskDir, "secrets", "token.txt")
+	handoffPem := filepath.Join(handoffDir, "private-key.pem")
+	handoffSecret := filepath.Join(handoffDir, "secrets", "token.txt")
+
+	for _, tc := range []struct {
+		name string
+		path string
+	}{
+		{"desk .pem", deskPem},
+		{"desk secrets/**", deskSecret},
+		{"handoff .pem", handoffPem},
+		{"handoff secrets/**", handoffSecret},
+	} {
+		for _, op := range []acp.FileOp{acp.FileOpRead, acp.FileOpWrite} {
+			if err := enf.AuthorizePath(ctx, op, tc.path); !errors.Is(err, acp.ErrPathDenied) || !errors.Is(err, territory.ErrTerritoryDenied) {
+				t.Errorf("AuthorizePath(%s, %s) err = %v, want acp.ErrPathDenied + ErrTerritoryDenied", op, tc.name, err)
+			}
+		}
+		if err := enf.AuthorizeToolCall(ctx, territory.ToolCall{ToolName: "read_file", Paths: []string{tc.path}}); !errors.Is(err, territory.ErrTerritoryDenied) {
+			t.Errorf("AuthorizeToolCall(read_file, %s) err = %v, want ErrTerritoryDenied", tc.name, err)
+		}
+		if err := enf.AuthorizeToolCall(ctx, territory.ToolCall{ToolName: "write_file", Paths: []string{tc.path}}); !errors.Is(err, territory.ErrTerritoryDenied) {
+			t.Errorf("AuthorizeToolCall(write_file, %s) err = %v, want ErrTerritoryDenied", tc.name, err)
+		}
+	}
+
+	// Relative path via Cwd in AuthorizeToolCall must also be denied.
+	if err := enf.AuthorizeToolCall(ctx, territory.ToolCall{ToolName: "read_file", Cwd: deskDir, Paths: []string{"private-key.pem"}}); !errors.Is(err, territory.ErrTerritoryDenied) {
+		t.Errorf("AuthorizeToolCall(relative desk .pem) err = %v, want ErrTerritoryDenied", err)
+	}
+
+	// Symlink inside desk pointing to forbidden .pem file must also be denied after symlink resolution.
+	symlinkPath := filepath.Join(deskDir, "alias.txt")
+	if err := os.Symlink(deskPem, symlinkPath); err == nil {
+		if err := enf.AuthorizePath(ctx, acp.FileOpRead, symlinkPath); !errors.Is(err, territory.ErrTerritoryDenied) {
+			t.Errorf("AuthorizePath(symlink -> desk .pem) err = %v, want ErrTerritoryDenied", err)
+		}
+		if err := enf.AuthorizeToolCall(ctx, territory.ToolCall{ToolName: "read_file", Paths: []string{symlinkPath}}); !errors.Is(err, territory.ErrTerritoryDenied) {
+			t.Errorf("AuthorizeToolCall(symlink -> desk .pem) err = %v, want ErrTerritoryDenied", err)
+		}
+	}
+
+	// Non-forbidden desk and handoff files remain allowed.
+	if err := enf.AuthorizePath(ctx, acp.FileOpRead, filepath.Join(deskDir, "notes.md")); err != nil {
+		t.Errorf("non-forbidden desk read unexpected err: %v", err)
+	}
+	if err := enf.AuthorizePath(ctx, acp.FileOpRead, filepath.Join(handoffDir, "summary.md")); err != nil {
+		t.Errorf("non-forbidden handoff read unexpected err: %v", err)
+	}
+
+	// Workspace-relative forbidden_glob (e.g. .office/desks/**) must also deny desk access.
+	c2, err := ParseCharter([]byte(validBackendLeadCharterYAML))
+	if err != nil {
+		t.Fatal(err)
+	}
+	c2.Territory.ForbiddenGlobs = append(c2.Territory.ForbiddenGlobs, ".office/desks/**")
+	comp2, err := Compile(c2, CompileOptions{WorkspaceRoot: ws, ActiveTickets: []string{"CO-012"}})
+	if err != nil {
+		t.Fatalf("Compile(forbid desks): %v", err)
+	}
+	enf2, err := NewEnforcer(comp2)
+	if err != nil {
+		t.Fatalf("NewEnforcer(forbid desks): %v", err)
+	}
+	if err := enf2.AuthorizePath(ctx, acp.FileOpWrite, filepath.Join(deskDir, "notes.md")); !errors.Is(err, territory.ErrTerritoryDenied) {
+		t.Errorf("workspace-relative forbidden_glob .office/desks/** err = %v, want ErrTerritoryDenied", err)
+	}
+}
+
 func TestEnforcerNilFailClosed(t *testing.T) {
 	var enf *Enforcer
 	ctx := context.Background()

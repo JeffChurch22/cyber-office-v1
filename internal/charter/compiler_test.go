@@ -242,6 +242,31 @@ func TestCompileIsDeterministicAcrossRepeatedRunsAndInputOrdering(t *testing.T) 
 	}
 }
 
+func TestBuildPermissionsSkipsDeskAllowWhenDesksForbiddenAndValidatesAllDenyRules(t *testing.T) {
+	c, err := ParseCharter([]byte(validBackendLeadCharterYAML))
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.Territory.ForbiddenGlobs = append(c.Territory.ForbiddenGlobs, ".office/desks/**")
+
+	doc, _, err := BuildPermissions(c)
+	if err != nil {
+		t.Fatalf("BuildPermissions: %v", err)
+	}
+	deskAllow := "write_file(.office/desks/backend-lead/**)"
+	if slices.Contains(doc.Permissions.Allow, deskAllow) {
+		t.Errorf("permissions.allow %v should not contain %q when .office/desks/** is forbidden", doc.Permissions.Allow, deskAllow)
+	}
+	if !slices.Contains(doc.Permissions.Deny, "write_file(.office/desks/**)") {
+		t.Errorf("permissions.deny %v missing write_file(.office/desks/**)", doc.Permissions.Deny)
+	}
+	for _, d := range doc.Permissions.Deny {
+		if err := ValidateDenyPermissionRule(d); err != nil {
+			t.Errorf("emitted deny rule %q failed ValidateDenyPermissionRule: %v", d, err)
+		}
+	}
+}
+
 func TestWriteCompiledWritesAgentAndPermissionsFiles(t *testing.T) {
 	c, err := ParseCharter([]byte(validBackendLeadCharterYAML))
 	if err != nil {

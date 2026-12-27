@@ -37,10 +37,10 @@ var validAntigravityTools = map[string]bool{
 	"generate_image": true,
 }
 
-var subagentControlTools = map[string]bool{
-	"invoke_subagent":  true,
-	"define_subagent":  true,
-	"manage_subagents": true,
+var subagentControlTools = []string{
+	"define_subagent",
+	"invoke_subagent",
+	"manage_subagents",
 }
 
 type agyModelInfo struct {

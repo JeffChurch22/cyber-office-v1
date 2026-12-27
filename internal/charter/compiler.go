@@ -180,6 +180,8 @@ func BuildPermissions(c Charter) (PermissionsDocument, []byte, error) {
 		return PermissionsDocument{}, nil, err
 	}
 
+	mergedForbidden := collectMergedForbiddenGlobs(c)
+
 	var allow []string
 	var deny []string
 
@@ -208,11 +210,14 @@ func BuildPermissions(c Charter) (PermissionsDocument, []byte, error) {
 			allow = append(allow, rule)
 		}
 		if tRole != territory.RoleContractor {
-			deskRule := fmt.Sprintf("write_file(.office/desks/%s/**)", c.Role)
-			if err := config.ValidatePermissionRule(deskRule); err != nil {
-				return PermissionsDocument{}, nil, fmt.Errorf("%w: generated desk rule %q: %v", ErrInvalidCharter, deskRule, err)
+			deskGlob := fmt.Sprintf(".office/desks/%s/**", c.Role)
+			if !isGlobCoveredByForbidden(deskGlob, mergedForbidden) {
+				deskRule := fmt.Sprintf("write_file(%s)", deskGlob)
+				if err := config.ValidatePermissionRule(deskRule); err != nil {
+					return PermissionsDocument{}, nil, fmt.Errorf("%w: generated desk rule %q: %v", ErrInvalidCharter, deskRule, err)
+				}
+				allow = append(allow, deskRule)
 			}
-			allow = append(allow, deskRule)
 		}
 	} else {
 		deny = append(deny, "write_file(*)")
@@ -232,12 +237,22 @@ func BuildPermissions(c Charter) (PermissionsDocument, []byte, error) {
 		allow = append(allow, strings.TrimSpace(raw))
 	}
 
-	for _, fg := range collectMergedForbiddenGlobs(c) {
-		deny = append(deny, fmt.Sprintf("read_file(%s)", fg), fmt.Sprintf("write_file(%s)", fg))
+	for _, fg := range mergedForbidden {
+		for _, act := range []string{"read_file", "write_file"} {
+			denyRule := fmt.Sprintf("%s(%s)", act, fg)
+			if err := ValidateDenyPermissionRule(denyRule); err != nil {
+				return PermissionsDocument{}, nil, fmt.Errorf("%w: generated deny rule %q: %v", ErrInvalidCharter, denyRule, err)
+			}
+			deny = append(deny, denyRule)
+		}
 	}
 	for _, rule := range c.Forbidden {
 		for _, dp := range rule.DenyPermissions {
-			deny = append(deny, strings.TrimSpace(dp))
+			trimmed := strings.TrimSpace(dp)
+			if err := ValidateDenyPermissionRule(trimmed); err != nil {
+				return PermissionsDocument{}, nil, fmt.Errorf("%w: forbidden[%s] deny rule %q: %v", ErrInvalidCharter, rule.ID, trimmed, err)
+			}
+			deny = append(deny, trimmed)
 		}
 	}
 
@@ -465,6 +480,15 @@ func renderAgentMarkdown(c Charter, personaNotes []string) (string, error) {
 		return "", fmt.Errorf("%w: %s", ErrRTCCViolation, strings.Join(problems, "; "))
 	}
 	return out, nil
+}
+
+func isGlobCoveredByForbidden(glob string, forbidden []string) bool {
+	for _, fg := range forbidden {
+		if fg == glob || territory.MatchGlob(fg, glob) {
+			return true
+		}
+	}
+	return false
 }
 
 func collectMergedForbiddenGlobs(c Charter) []string {
