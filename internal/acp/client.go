@@ -152,8 +152,8 @@ func (k *KiroClient) ReadTextFile(ctx context.Context, params acp.ReadTextFileRe
 	lstat := os.Lstat
 	openFile := os.OpenFile
 	target := resolved
-	if rootAuth, ok := k.pathAuthorizer.(*RootPathAuthorizer); ok {
-		root, rel, err := rootAuth.openRootFor(resolved)
+	if rootAuth, ok := k.pathAuthorizer.(RootConfiningAuthorizer); ok {
+		root, rel, err := rootAuth.OpenRootFor(resolved)
 		if err != nil {
 			return acp.ReadTextFileResponse{}, err
 		}
@@ -223,9 +223,9 @@ func (k *KiroClient) WriteTextFile(ctx context.Context, params acp.WriteTextFile
 
 	var root *os.Root
 	rel := resolved
-	if rootAuth, ok := k.pathAuthorizer.(*RootPathAuthorizer); ok {
+	if rootAuth, ok := k.pathAuthorizer.(RootConfiningAuthorizer); ok {
 		var openErr error
-		root, rel, openErr = rootAuth.openRootFor(resolved)
+		root, rel, openErr = rootAuth.OpenRootFor(resolved)
 		if openErr != nil {
 			return acp.WriteTextFileResponse{}, openErr
 		}
@@ -425,6 +425,16 @@ func (k *KiroClient) ReleaseTerminal(ctx context.Context, params acp.ReleaseTerm
 // WaitForTerminalExit handles terminal exit wait requests.
 func (k *KiroClient) WaitForTerminalExit(ctx context.Context, params acp.WaitForTerminalExitRequest) (acp.WaitForTerminalExitResponse, error) {
 	return acp.WaitForTerminalExitResponse{}, fmt.Errorf("terminal operations not supported in planning mode")
+}
+
+// NewKiroClient constructs a KiroClient with normalized PathAuthorizer and
+// PermissionHandler callbacks so external callers and tests can invoke
+// ReadTextFile and WriteTextFile directly.
+func NewKiroClient(pathAuth PathAuthorizer, permHandler PermissionHandler) *KiroClient {
+	return &KiroClient{
+		pathAuthorizer:    normalizePathAuthorizer(pathAuth),
+		permissionHandler: normalizePermissionHandler(permHandler),
+	}
 }
 
 // NewClient creates a new ACP client instance.
