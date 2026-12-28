@@ -44,7 +44,9 @@ type TerritoryBuildOptions struct {
 }
 
 // PermissionsDocument matches the agy --settings JSON schema used to enforce
-// scoped permissions.allow and permissions.deny rules.
+// scoped permissions.allow and permissions.deny rules. All emitted file globs
+// are anchored relative to the workspace root (territory globs under
+// .worktrees/<wt>/... and private desks under .office/desks/<seat>/...).
 type PermissionsDocument struct {
 	AgentMode               string           `json:"agentMode"`
 	ToolPermission          string           `json:"toolPermission"`
@@ -70,6 +72,7 @@ type CompiledCharter struct {
 	AllowedTools       []string
 	ForbiddenTools     []string
 	DeniedActions      []string
+	DeniedPermissions  []string
 	Model              ModelSpec
 	Budget             BudgetSpec
 	Subagents          SubagentSpec
@@ -101,7 +104,7 @@ func Compile(c Charter, opts CompileOptions) (*CompiledCharter, error) {
 		personaLines = opts.Personality.renderLines()
 	}
 
-	permDoc, permJSON, err := BuildPermissions(c)
+	permDoc, permJSON, err := buildPermissionsWithOptions(c, opts.SeatID, opts.AllowedWorktrees)
 	if err != nil {
 		return nil, err
 	}
@@ -139,6 +142,7 @@ func Compile(c Charter, opts CompileOptions) (*CompiledCharter, error) {
 		AllowedTools:       sortedUnique(c.Tools),
 		ForbiddenTools:     collectForbiddenTools(c),
 		DeniedActions:      collectDeniedActions(c),
+		DeniedPermissions:  collectDeniedPermissions(c),
 		Model:              cloneModelSpec(c.Model),
 		Budget:             c.Budget,
 		Subagents:          cloneSubagentSpec(c.Subagents),
@@ -163,11 +167,41 @@ func CompileFiles(charterPath, personalityPath string, opts CompileOptions) (*Co
 }
 
 // BuildPermissions deterministically compiles a Charter into an agy
-// permissions.json document. It accepts only Charter so personality overlays
-// can never affect emitted permissions.
+// permissions.json document using c.Role as the seat ID and "*" as the
+// worktree anchor. It accepts only Charter so personality overlays can never
+// affect emitted permissions.
 func BuildPermissions(c Charter) (PermissionsDocument, []byte, error) {
+	return buildPermissionsWithOptions(c, "", nil)
+}
+
+// BuildPermissionsForSeat deterministically compiles a Charter into an agy
+// permissions.json document keyed to seatID (defaulting to c.Role) and anchored
+// to allowedWorktrees (defaulting to "*" when empty).
+func BuildPermissionsForSeat(c Charter, seatID string, allowedWorktrees []string) (PermissionsDocument, []byte, error) {
+	return buildPermissionsWithOptions(c, seatID, allowedWorktrees)
+}
+
+func buildPermissionsWithOptions(c Charter, rawSeatID string, allowedWorktrees []string) (PermissionsDocument, []byte, error) {
 	if err := c.Validate(); err != nil {
 		return PermissionsDocument{}, nil, err
+	}
+
+	seatID := strings.TrimSpace(rawSeatID)
+	if seatID == "" {
+		seatID = c.Role
+	}
+	if !kebabIDRe.MatchString(seatID) {
+		return PermissionsDocument{}, nil, fmt.Errorf("%w: seat_id %q must be lowercase kebab-case", ErrInvalidCharter, seatID)
+	}
+
+	worktrees := sortedUnique(allowedWorktrees)
+	if len(worktrees) == 0 {
+		worktrees = []string{"*"}
+	}
+	for _, wt := range worktrees {
+		if wt != "*" && (wt == "." || wt == ".." || strings.ContainsAny(wt, "/\\\x00")) {
+			return PermissionsDocument{}, nil, fmt.Errorf("%w: invalid worktree anchor %q", ErrInvalidCharter, wt)
+		}
 	}
 
 	toolSet := make(map[string]bool, len(c.Tools))
@@ -187,15 +221,23 @@ func BuildPermissions(c Charter) (PermissionsDocument, []byte, error) {
 
 	if toolSet["read_file"] {
 		for _, g := range sortedUnique(c.Territory.ReadGlobs) {
-			target := g
-			if isBlanketGlob(g) {
-				target = "."
+			for _, anchored := range anchorTerritoryGlob(worktrees, g) {
+				rule := fmt.Sprintf("read_file(%s)", anchored)
+				if err := config.ValidatePermissionRule(rule); err != nil {
+					return PermissionsDocument{}, nil, fmt.Errorf("%w: generated read rule %q: %v", ErrInvalidCharter, rule, err)
+				}
+				allow = append(allow, rule)
 			}
-			rule := fmt.Sprintf("read_file(%s)", target)
-			if err := config.ValidatePermissionRule(rule); err != nil {
-				return PermissionsDocument{}, nil, fmt.Errorf("%w: generated read rule %q: %v", ErrInvalidCharter, rule, err)
+		}
+		if tRole != territory.RoleContractor {
+			deskGlob := fmt.Sprintf(".office/desks/%s/**", seatID)
+			if !isGlobCoveredByForbidden(deskGlob, mergedForbidden) {
+				deskRule := fmt.Sprintf("read_file(%s)", deskGlob)
+				if err := config.ValidatePermissionRule(deskRule); err != nil {
+					return PermissionsDocument{}, nil, fmt.Errorf("%w: generated desk read rule %q: %v", ErrInvalidCharter, deskRule, err)
+				}
+				allow = append(allow, deskRule)
 			}
-			allow = append(allow, rule)
 		}
 	} else {
 		deny = append(deny, "read_file(*)")
@@ -203,14 +245,16 @@ func BuildPermissions(c Charter) (PermissionsDocument, []byte, error) {
 
 	if toolSet["write_file"] || toolSet["edit_file"] {
 		for _, g := range sortedUnique(c.Territory.WriteGlobs) {
-			rule := fmt.Sprintf("write_file(%s)", g)
-			if err := config.ValidatePermissionRule(rule); err != nil {
-				return PermissionsDocument{}, nil, fmt.Errorf("%w: generated write rule %q: %v", ErrInvalidCharter, rule, err)
+			for _, anchored := range anchorTerritoryGlob(worktrees, g) {
+				rule := fmt.Sprintf("write_file(%s)", anchored)
+				if err := config.ValidatePermissionRule(rule); err != nil {
+					return PermissionsDocument{}, nil, fmt.Errorf("%w: generated write rule %q: %v", ErrInvalidCharter, rule, err)
+				}
+				allow = append(allow, rule)
 			}
-			allow = append(allow, rule)
 		}
 		if tRole != territory.RoleContractor {
-			deskGlob := fmt.Sprintf(".office/desks/%s/**", c.Role)
+			deskGlob := fmt.Sprintf(".office/desks/%s/**", seatID)
 			if !isGlobCoveredByForbidden(deskGlob, mergedForbidden) {
 				deskRule := fmt.Sprintf("write_file(%s)", deskGlob)
 				if err := config.ValidatePermissionRule(deskRule); err != nil {
@@ -234,16 +278,37 @@ func BuildPermissions(c Charter) (PermissionsDocument, []byte, error) {
 	}
 
 	for _, raw := range c.PermissionsAllow {
-		allow = append(allow, strings.TrimSpace(raw))
+		trimmed := strings.TrimSpace(raw)
+		if action, target, ok := splitPermissionRule(trimmed); ok && (action == "read_file" || action == "write_file") {
+			lower := strings.ToLower(target)
+			if strings.HasPrefix(lower, ".office/desks/") {
+				rest := strings.TrimPrefix(lower, ".office/desks/")
+				deskSeg := strings.SplitN(rest, "/", 2)[0]
+				if deskSeg != strings.ToLower(seatID) {
+					return PermissionsDocument{}, nil, fmt.Errorf("%w: permissions_allow %q targets peer desk %q (expected %q)", ErrInvalidCharter, trimmed, deskSeg, seatID)
+				}
+			}
+			for _, anchored := range anchorTerritoryGlob(worktrees, target) {
+				rule := fmt.Sprintf("%s(%s)", action, anchored)
+				if err := config.ValidatePermissionRule(rule); err != nil {
+					return PermissionsDocument{}, nil, fmt.Errorf("%w: anchored permissions_allow rule %q: %v", ErrInvalidCharter, rule, err)
+				}
+				allow = append(allow, rule)
+			}
+			continue
+		}
+		allow = append(allow, trimmed)
 	}
 
 	for _, fg := range mergedForbidden {
 		for _, act := range []string{"read_file", "write_file"} {
-			denyRule := fmt.Sprintf("%s(%s)", act, fg)
-			if err := ValidateDenyPermissionRule(denyRule); err != nil {
-				return PermissionsDocument{}, nil, fmt.Errorf("%w: generated deny rule %q: %v", ErrInvalidCharter, denyRule, err)
+			for _, anchored := range anchorForbiddenGlob(worktrees, fg) {
+				denyRule := fmt.Sprintf("%s(%s)", act, anchored)
+				if err := ValidateDenyPermissionRule(denyRule); err != nil {
+					return PermissionsDocument{}, nil, fmt.Errorf("%w: generated deny rule %q: %v", ErrInvalidCharter, denyRule, err)
+				}
+				deny = append(deny, denyRule)
 			}
-			deny = append(deny, denyRule)
 		}
 	}
 	for _, rule := range c.Forbidden {
@@ -272,6 +337,38 @@ func BuildPermissions(c Charter) (PermissionsDocument, []byte, error) {
 	}
 	raw = append(raw, '\n')
 	return doc, raw, nil
+}
+
+func isWorkspaceZoneAnchored(glob string) bool {
+	lower := strings.ToLower(glob)
+	return strings.HasPrefix(lower, ".office/") || strings.HasPrefix(lower, ".worktrees/")
+}
+
+func anchorTerritoryGlob(worktrees []string, glob string) []string {
+	if isWorkspaceZoneAnchored(glob) {
+		return []string{glob}
+	}
+	out := make([]string, 0, len(worktrees))
+	for _, wt := range worktrees {
+		if isBlanketGlob(glob) {
+			out = append(out, path.Join(".worktrees", wt, "**"))
+		} else {
+			out = append(out, path.Join(".worktrees", wt, glob))
+		}
+	}
+	return out
+}
+
+func anchorForbiddenGlob(worktrees []string, fg string) []string {
+	if isWorkspaceZoneAnchored(fg) {
+		return []string{fg}
+	}
+	out := make([]string, 0, 1+len(worktrees))
+	out = append(out, fg)
+	for _, wt := range worktrees {
+		out = append(out, path.Join(".worktrees", wt, fg))
+	}
+	return out
 }
 
 // BuildTerritoryPolicy deterministically compiles a Charter into an
@@ -483,12 +580,18 @@ func renderAgentMarkdown(c Charter, personaNotes []string) (string, error) {
 }
 
 func isGlobCoveredByForbidden(glob string, forbidden []string) bool {
-	for _, fg := range forbidden {
-		if fg == glob || territory.MatchGlob(fg, glob) {
-			return true
+	_, covered := findCoveringForbiddenGlob(glob, forbidden)
+	return covered
+}
+
+func collectDeniedPermissions(c Charter) []string {
+	var all []string
+	for _, rule := range c.Forbidden {
+		for _, dp := range rule.DenyPermissions {
+			all = append(all, strings.TrimSpace(dp))
 		}
 	}
-	return false
+	return sortedUnique(all)
 }
 
 func collectMergedForbiddenGlobs(c Charter) []string {

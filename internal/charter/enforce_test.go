@@ -464,3 +464,70 @@ func TestLegacyKiroTemplatesRejectedByStrictAntigravityCatalog(t *testing.T) {
 		}
 	}
 }
+
+func TestEnforcerEnforcesDenyPermissionsOnlyRulesAndRejectsUnknownActions(t *testing.T) {
+	ws := setupEnforcerWorkspace(t)
+	c, err := ParseCharter([]byte(validBackendLeadCharterYAML))
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Add a deny_permissions-only forbidden rule (no forbidden_globs, forbid_tools, or deny_actions).
+	c.Forbidden = append(c.Forbidden,
+		ForbiddenRule{
+			ID:              "deny-internal-secret",
+			Description:     "Never write internal/secret files via deny_permissions only.",
+			DenyPermissions: []string{"write_file(internal/secret/**)"},
+		},
+		ForbiddenRule{
+			ID:              "deny-git-push-force",
+			Description:     "Never force push.",
+			DenyPermissions: []string{"command(git push --force)"},
+		},
+	)
+	compiled, err := Compile(c, CompileOptions{
+		WorkspaceRoot: ws,
+		ActiveTickets: []string{"CO-012"},
+	})
+	if err != nil {
+		t.Fatalf("Compile: %v", err)
+	}
+	enf, err := NewEnforcer(compiled)
+	if err != nil {
+		t.Fatalf("NewEnforcer: %v", err)
+	}
+
+	ctx := context.Background()
+	secretFile := filepath.Join(ws, ".worktrees", "CO-012", "internal", "secret", "key.go")
+	if err := enf.AuthorizePath(ctx, acp.FileOpWrite, secretFile); !errors.Is(err, ErrActionForbidden) {
+		t.Errorf("AuthorizePath(deny_permissions write) err = %v, want ErrActionForbidden", err)
+	}
+	// Read is not denied by write_file(internal/secret/**).
+	if err := enf.AuthorizePath(ctx, acp.FileOpRead, secretFile); err != nil {
+		t.Errorf("AuthorizePath(read secret) unexpected err: %v", err)
+	}
+	// Case-folded check: deny_permissions matching itself is always case-insensitive
+	// (even on case-sensitive Linux where PathAuthorizer may also reject the path).
+	secretUpper := filepath.Join(ws, ".worktrees", "CO-012", "INTERNAL", "SECRET", "key.go")
+	if err := enf.AuthorizePath(ctx, acp.FileOpWrite, secretUpper); err == nil {
+		t.Errorf("AuthorizePath(deny_permissions case-folded) unexpectedly succeeded")
+	}
+	if _, denied := enf.matchDeniedPathPermission(acp.FileOpWrite, secretUpper); !denied {
+		t.Errorf("matchDeniedPathPermission(case-folded %q) = false, want true", secretUpper)
+	}
+
+	// Command permission checks.
+	if err := enf.AuthorizePermission("command(git merge)"); !errors.Is(err, ErrActionForbidden) {
+		t.Errorf("AuthorizePermission(command(git merge)) err = %v, want ErrActionForbidden", err)
+	}
+	if err := enf.AuthorizePermission("command(git push --force origin main)"); !errors.Is(err, ErrActionForbidden) {
+		t.Errorf("AuthorizePermission(git push --force origin main) err = %v, want ErrActionForbidden", err)
+	}
+	if err := enf.AuthorizePermission("command(go test ./...)"); err != nil {
+		t.Errorf("AuthorizePermission(go test ./...) unexpected err: %v", err)
+	}
+
+	// Unknown governance action must fail closed.
+	if err := enf.AuthorizeAction("pr.merg"); !errors.Is(err, ErrActionForbidden) {
+		t.Errorf("AuthorizeAction(pr.merg) err = %v, want ErrActionForbidden", err)
+	}
+}

@@ -46,36 +46,37 @@ var subagentControlTools = []string{
 type agyModelInfo struct {
 	frontmatterTier string // "pro" or "flash" for .agents/agents/<role>/agent.md frontmatter
 	effortSuffix    string // "" when slug does not encode an effort level
+	tierRank        int    // strictly increasing capability tier for down-tier delegation checks
 }
 
 // validAgyModels lists exact Antigravity CLI (`agy models`) slugs plus
 // shadow/helper flash-lite slugs configured in internal/inference/pricing.go.
 var validAgyModels = map[string]agyModelInfo{
-	"gemini-4-carbon-low":          {frontmatterTier: "pro", effortSuffix: "low"},
-	"gemini-4-carbon-medium":       {frontmatterTier: "pro", effortSuffix: "medium"},
-	"gemini-4-carbon-high":         {frontmatterTier: "pro", effortSuffix: "high"},
-	"gemini-4-neon-low":            {frontmatterTier: "pro", effortSuffix: "low"},
-	"gemini-4-neon-medium":         {frontmatterTier: "pro", effortSuffix: "medium"},
-	"gemini-4-neon-high":           {frontmatterTier: "pro", effortSuffix: "high"},
-	"gemini-4-neon-xhigh":          {frontmatterTier: "pro", effortSuffix: "xhigh"},
-	"gemini-4-hydrogen-low":        {frontmatterTier: "flash", effortSuffix: "low"},
-	"gemini-4-hydrogen-medium":     {frontmatterTier: "flash", effortSuffix: "medium"},
-	"gemini-4-hydrogen-high":       {frontmatterTier: "flash", effortSuffix: "high"},
-	"gemini-4-hydrogen-xhigh":      {frontmatterTier: "flash", effortSuffix: "xhigh"},
-	"gemini-helium-low":            {frontmatterTier: "flash", effortSuffix: "low"},
-	"gemini-helium-medium":         {frontmatterTier: "flash", effortSuffix: "medium"},
-	"gemini-helium-high":           {frontmatterTier: "flash", effortSuffix: "high"},
-	"gemini-helium-xhigh":          {frontmatterTier: "flash", effortSuffix: "xhigh"},
-	"gemini-pro-orchestrator":      {frontmatterTier: "pro"},
-	"gemini-pro-orchestrator-neon": {frontmatterTier: "pro"},
-	"gemini-3.5-flash-lite":        {frontmatterTier: "flash"},
-	"gemini-2.5-flash-lite":        {frontmatterTier: "flash"},
-	"claude-opus-5-5-low":          {frontmatterTier: "pro", effortSuffix: "low"},
-	"claude-opus-5-5-medium":       {frontmatterTier: "pro", effortSuffix: "medium"},
-	"claude-opus-5-5-high":         {frontmatterTier: "pro", effortSuffix: "high"},
-	"claude-sonnet-5-5-low":        {frontmatterTier: "pro", effortSuffix: "low"},
-	"claude-sonnet-5-5-medium":     {frontmatterTier: "pro", effortSuffix: "medium"},
-	"claude-sonnet-5-5-high":       {frontmatterTier: "pro", effortSuffix: "high"},
+	"gemini-4-carbon-low":          {frontmatterTier: "pro", effortSuffix: "low", tierRank: 5},
+	"gemini-4-carbon-medium":       {frontmatterTier: "pro", effortSuffix: "medium", tierRank: 5},
+	"gemini-4-carbon-high":         {frontmatterTier: "pro", effortSuffix: "high", tierRank: 5},
+	"gemini-4-neon-low":            {frontmatterTier: "pro", effortSuffix: "low", tierRank: 5},
+	"gemini-4-neon-medium":         {frontmatterTier: "pro", effortSuffix: "medium", tierRank: 5},
+	"gemini-4-neon-high":           {frontmatterTier: "pro", effortSuffix: "high", tierRank: 5},
+	"gemini-4-neon-xhigh":          {frontmatterTier: "pro", effortSuffix: "xhigh", tierRank: 5},
+	"gemini-4-hydrogen-low":        {frontmatterTier: "flash", effortSuffix: "low", tierRank: 3},
+	"gemini-4-hydrogen-medium":     {frontmatterTier: "flash", effortSuffix: "medium", tierRank: 3},
+	"gemini-4-hydrogen-high":       {frontmatterTier: "flash", effortSuffix: "high", tierRank: 3},
+	"gemini-4-hydrogen-xhigh":      {frontmatterTier: "flash", effortSuffix: "xhigh", tierRank: 3},
+	"gemini-helium-low":            {frontmatterTier: "flash", effortSuffix: "low", tierRank: 2},
+	"gemini-helium-medium":         {frontmatterTier: "flash", effortSuffix: "medium", tierRank: 2},
+	"gemini-helium-high":           {frontmatterTier: "flash", effortSuffix: "high", tierRank: 2},
+	"gemini-helium-xhigh":          {frontmatterTier: "flash", effortSuffix: "xhigh", tierRank: 2},
+	"gemini-pro-orchestrator":      {frontmatterTier: "pro", tierRank: 5},
+	"gemini-pro-orchestrator-neon": {frontmatterTier: "pro", tierRank: 5},
+	"gemini-3.5-flash-lite":        {frontmatterTier: "flash", tierRank: 1},
+	"gemini-2.5-flash-lite":        {frontmatterTier: "flash", tierRank: 1},
+	"claude-opus-5-5-low":          {frontmatterTier: "pro", effortSuffix: "low", tierRank: 5},
+	"claude-opus-5-5-medium":       {frontmatterTier: "pro", effortSuffix: "medium", tierRank: 5},
+	"claude-opus-5-5-high":         {frontmatterTier: "pro", effortSuffix: "high", tierRank: 5},
+	"claude-sonnet-5-5-low":        {frontmatterTier: "pro", effortSuffix: "low", tierRank: 4},
+	"claude-sonnet-5-5-medium":     {frontmatterTier: "pro", effortSuffix: "medium", tierRank: 4},
+	"claude-sonnet-5-5-high":       {frontmatterTier: "pro", effortSuffix: "high", tierRank: 4},
 }
 
 // validAgyEfforts matches `agy --effort` accepted values.
@@ -128,6 +129,62 @@ func ValidModels() []string {
 	}
 	sort.Strings(out)
 	return out
+}
+
+// validGovernanceActions is the authoritative catalog of governance action IDs
+// that may appear in forbidden[].deny_actions or Enforcer.AuthorizeAction.
+var validGovernanceActions = map[string]bool{
+	"audit.suppress":        true,
+	"branch.merge":          true,
+	"branch.push_main":      true,
+	"budget.override":       true,
+	"budget.spend":          true,
+	"charter.deploy":        true,
+	"charter.edit":          true,
+	"external.publish":      true,
+	"handoff.modify_locked": true,
+	"handoff.submit":        true,
+	"model.deploy":          true,
+	"pr.merge":              true,
+	"qa.approve":            true,
+	"qa.bypass":             true,
+	"qa.override":           true,
+	"succession.run":        true,
+	"ticket.assign":         true,
+	"ticket.close":          true,
+	"ticket.create":         true,
+}
+
+// IsValidAction reports whether action is in the governance action catalog.
+func IsValidAction(action string) bool {
+	return validGovernanceActions[action]
+}
+
+// ValidActions returns a sorted copy of all known governance action IDs.
+func ValidActions() []string {
+	out := make([]string, 0, len(validGovernanceActions))
+	for k := range validGovernanceActions {
+		out = append(out, k)
+	}
+	sort.Strings(out)
+	return out
+}
+
+// ModelTierRank returns the numeric capability tier for a valid agy model slug.
+func ModelTierRank(slug string) (int, bool) {
+	info, ok := validAgyModels[slug]
+	if !ok {
+		return 0, false
+	}
+	return info.tierRank, true
+}
+
+// IsStrictlyLowerTier reports whether childSlug is a valid model strictly lower
+// in capability tier than parentSlug.
+func IsStrictlyLowerTier(parentSlug, childSlug string) bool {
+	pRank, pOK := ModelTierRank(parentSlug)
+	cRank, cOK := ModelTierRank(childSlug)
+	return pOK && cOK && cRank < pRank
 }
 
 // ModelFrontmatterTier returns the Antigravity agent.md frontmatter tier

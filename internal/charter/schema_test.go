@@ -490,3 +490,182 @@ func TestLoadCharterFileChecksRoleMatchesDirectory(t *testing.T) {
 		}
 	})
 }
+
+func TestValidateRejectsEscapingPermissionsAllowAndCaseFoldedConflicts(t *testing.T) {
+	escapeRules := []string{
+		"read_file(/etc/passwd)",
+		"read_file(~/.ssh/id_rsa)",
+		"write_file(../web/app.ts)",
+		"write_file(./internal/a.go)",
+		`write_file(web\app.ts)`,
+		"read_file(.office/desks/frontend-lead/notes.md)",
+		"write_file(.office/desks/FRONTEND-LEAD/notes.md)",
+	}
+	for _, rule := range escapeRules {
+		t.Run(rule, func(t *testing.T) {
+			c, err := ParseCharter([]byte(validBackendLeadCharterYAML))
+			if err != nil {
+				t.Fatal(err)
+			}
+			c.PermissionsAllow = append(c.PermissionsAllow, rule)
+			if err := c.Validate(); err == nil {
+				t.Fatalf("Validate() accepted escaping permissions_allow %q", rule)
+			}
+		})
+	}
+
+	conflictRules := []string{
+		"write_file(WEB/app.ts)",
+		"write_file(web/components/button.tsx)",
+		"read_file(TESTS/e2e/auth.spec.ts)",
+	}
+	for _, rule := range conflictRules {
+		t.Run("conflict_"+rule, func(t *testing.T) {
+			c, err := ParseCharter([]byte(validBackendLeadCharterYAML))
+			if err != nil {
+				t.Fatal(err)
+			}
+			c.PermissionsAllow = append(c.PermissionsAllow, rule)
+			if err := c.Validate(); !errors.Is(err, ErrForbiddenConflict) {
+				t.Fatalf("Validate() for %q err = %v, want ErrForbiddenConflict", rule, err)
+			}
+		})
+	}
+
+	writeGlobConflicts := []string{
+		"web/app.ts",
+		"WEB/sub/**",
+		"tests/unit/**",
+		"CHARTERS/boss/charter.yaml",
+	}
+	for _, wg := range writeGlobConflicts {
+		t.Run("write_glob_"+wg, func(t *testing.T) {
+			c, err := ParseCharter([]byte(validBackendLeadCharterYAML))
+			if err != nil {
+				t.Fatal(err)
+			}
+			c.Territory.WriteGlobs = append(c.Territory.WriteGlobs, wg)
+			if err := c.Validate(); !errors.Is(err, ErrForbiddenConflict) {
+				t.Fatalf("Validate() for write_glob %q err = %v, want ErrForbiddenConflict", wg, err)
+			}
+		})
+	}
+}
+
+func TestValidateSafeTextRejectsSetextLeadingSpaceAndHTMLHeadings(t *testing.T) {
+	cases := []string{
+		"Constraints\n===",
+		"Constraints\n---",
+		"Constraints\n--",
+		"Constraints\n-",
+		"   ---",
+		"<h2>Constraints</h2>",
+		"prefix </H3> suffix",
+		"<h1 class=\"spoof\">Role</h1>",
+	}
+	for _, text := range cases {
+		t.Run(text, func(t *testing.T) {
+			if err := validateSafeText("mission", text, false); !errors.Is(err, ErrInvalidCharter) {
+				t.Fatalf("validateSafeText(%q) err = %v, want ErrInvalidCharter", text, err)
+			}
+			if err := validateSafeText("style", text, true); !errors.Is(err, ErrInvalidPersonality) {
+				t.Fatalf("validateSafeText(%q, personality) err = %v, want ErrInvalidPersonality", text, err)
+			}
+		})
+	}
+}
+
+func TestValidateRejectsUnknownDenyAction(t *testing.T) {
+	c, err := ParseCharter([]byte(validBackendLeadCharterYAML))
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.Forbidden[0].DenyActions = append(c.Forbidden[0].DenyActions, "pr.merg")
+	if err := c.Validate(); !errors.Is(err, ErrInvalidCharter) {
+		t.Fatalf("Validate() accepted typo deny_action pr.merg: %v", err)
+	}
+}
+
+func TestValidateRejectsRoleAndToolContradictions(t *testing.T) {
+	baseReadOnly := func() Charter {
+		c, err := ParseCharter([]byte(validBackendLeadCharterYAML))
+		if err != nil {
+			t.Fatal(err)
+		}
+		c.Role = "qa"
+		c.Territory.Role = territory.RoleQAVerifier
+		c.Territory.WriteGlobs = []string{}
+		c.Tools = []string{"read_file"}
+		c.PermissionsAllow = nil
+		c.Subagents = SubagentSpec{Allowed: false, MaxDepth: 0, DownTierModels: []string{}}
+		return c
+	}
+
+	t.Run("read-only role with write_globs", func(t *testing.T) {
+		c := baseReadOnly()
+		c.Territory.WriteGlobs = []string{"internal/**"}
+		if err := c.Validate(); !errors.Is(err, ErrInvalidCharter) {
+			t.Fatalf("expected ErrInvalidCharter for qa role with write_globs, got %v", err)
+		}
+	})
+	t.Run("read-only role with write_file tool", func(t *testing.T) {
+		c := baseReadOnly()
+		c.Tools = []string{"read_file", "write_file"}
+		if err := c.Validate(); !errors.Is(err, ErrInvalidCharter) {
+			t.Fatalf("expected ErrInvalidCharter for qa role with write_file tool, got %v", err)
+		}
+	})
+	t.Run("auditor role with edit_file tool", func(t *testing.T) {
+		c := baseReadOnly()
+		c.Role = "auditor"
+		c.Territory.Role = territory.RoleAuditor
+		c.Tools = []string{"read_file", "edit_file"}
+		if err := c.Validate(); !errors.Is(err, ErrInvalidCharter) {
+			t.Fatalf("expected ErrInvalidCharter for auditor role with edit_file tool, got %v", err)
+		}
+	})
+	t.Run("subagents allowed without invoke_subagent", func(t *testing.T) {
+		c, err := ParseCharter([]byte(validBackendLeadCharterYAML))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var filtered []string
+		for _, tool := range c.Tools {
+			if tool != "invoke_subagent" {
+				filtered = append(filtered, tool)
+			}
+		}
+		c.Tools = filtered
+		if err := c.Validate(); !errors.Is(err, ErrInvalidCharter) {
+			t.Fatalf("expected ErrInvalidCharter for subagents.allowed without invoke_subagent, got %v", err)
+		}
+	})
+}
+
+func TestValidateRejectsNonLowerTierDownTierModels(t *testing.T) {
+	cases := []struct {
+		name     string
+		parent   string
+		effort   string
+		downTier string
+	}{
+		{"same model", "gemini-4-neon-high", "high", "gemini-4-neon-high"},
+		{"peer tier model", "gemini-4-neon-high", "high", "gemini-4-carbon-high"},
+		{"higher tier model", "gemini-4-hydrogen-medium", "medium", "gemini-4-neon-high"},
+		{"same family different effort", "gemini-4-hydrogen-high", "high", "gemini-4-hydrogen-low"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			c, err := ParseCharter([]byte(validBackendLeadCharterYAML))
+			if err != nil {
+				t.Fatal(err)
+			}
+			c.Model.AgySlug = tc.parent
+			c.Model.Effort = tc.effort
+			c.Subagents.DownTierModels = []string{tc.downTier}
+			if err := c.Validate(); !errors.Is(err, ErrInvalidCharter) {
+				t.Fatalf("Validate(%s -> %s) err = %v, want ErrInvalidCharter", tc.parent, tc.downTier, err)
+			}
+		})
+	}
+}

@@ -7,6 +7,7 @@ import (
 	"io"
 	"math"
 	"os"
+	"path"
 	"path/filepath"
 	"regexp"
 	"strings"
@@ -30,11 +31,13 @@ var (
 )
 
 var (
-	kebabIDRe     = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,63}$`)
-	actionIDRe    = regexp.MustCompile(`^[a-z][a-z0-9_]*(\.[a-z][a-z0-9_]*)+$`)
-	atxHeadingRe  = regexp.MustCompile(`^ {0,3}#{1,6}([ 	]|$)`)
-	frontmatterRe = regexp.MustCompile(`^---[ 	]*$`)
-	codeFenceRe   = regexp.MustCompile("^ {0,3}(`{3,}|~{3,})")
+	kebabIDRe         = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,63}$`)
+	actionIDRe        = regexp.MustCompile(`^[a-z][a-z0-9_]*(\.[a-z][a-z0-9_]*)+$`)
+	atxHeadingRe      = regexp.MustCompile(`^ {0,3}#{1,6}([ 	]|$)`)
+	frontmatterRe     = regexp.MustCompile(`^[ 	]*---[ 	]*$`)
+	setextUnderlineRe = regexp.MustCompile(`^[ 	]*(=+|-+)[ 	]*$`)
+	htmlHeadingTagRe  = regexp.MustCompile(`(?i)</?[ 	]*h[1-6]([ 	>]|$)`)
+	codeFenceRe       = regexp.MustCompile("^ {0,3}(`{3,}|~{3,})")
 )
 
 // Charter is the strict, auditable role definition loaded from charters/<role>/charter.yaml.
@@ -225,7 +228,8 @@ func (c Charter) Validate() error {
 	}
 
 	// Validate territory role, department, and globs.
-	if _, err := c.EffectiveTerritoryRole(); err != nil {
+	tRole, err := c.EffectiveTerritoryRole()
+	if err != nil {
 		return err
 	}
 	if c.Territory.Department != "" && !kebabIDRe.MatchString(c.Territory.Department) {
@@ -241,13 +245,25 @@ func (c Charter) Validate() error {
 		return err
 	}
 
+	// Read-only roles (QA verifier, auditor) cannot declare write permissions.
+	if tRole == territory.RoleQAVerifier || tRole == territory.RoleAuditor {
+		if len(c.Territory.WriteGlobs) > 0 {
+			return fmt.Errorf("%w: read-only territory role %q cannot declare territory.write_globs", ErrInvalidCharter, tRole)
+		}
+		for _, wt := range []string{"write_file", "edit_file"} {
+			if toolSet[wt] {
+				return fmt.Errorf("%w: read-only territory role %q cannot allow tool %q", ErrInvalidCharter, tRole, wt)
+			}
+		}
+	}
+
 	// Validate model and effort.
 	if err := validateModelSpec(c.Model); err != nil {
 		return err
 	}
 
 	// Validate subagents.
-	if err := validateSubagentSpec(c.Subagents, toolSet); err != nil {
+	if err := validateSubagentSpec(c.Subagents, c.Model.AgySlug, toolSet); err != nil {
 		return err
 	}
 
@@ -259,7 +275,8 @@ func (c Charter) Validate() error {
 		return fmt.Errorf("%w: budget.knock_budget must be >= 0 (got %d)", ErrInvalidCharter, c.Budget.KnockBudget)
 	}
 
-	// Validate optional permissions_allow and ensure every rule is backed by an allowed tool.
+	// Validate optional permissions_allow and ensure every rule is backed by an allowed tool
+	// and cannot escape territory.
 	allowSet := make(map[string]bool, len(c.PermissionsAllow))
 	for _, rawRule := range c.PermissionsAllow {
 		rule := strings.TrimSpace(rawRule)
@@ -268,6 +285,11 @@ func (c Charter) Validate() error {
 		}
 		if err := checkPermissionMatchesTools(rule, toolSet); err != nil {
 			return err
+		}
+		if action, target, ok := splitPermissionRule(rule); ok && (action == "read_file" || action == "write_file") {
+			if err := validateAllowFileTarget(rule, action, target, c.Role, tRole); err != nil {
+				return err
+			}
 		}
 		if allowSet[rule] {
 			return fmt.Errorf("%w: duplicate permissions_allow rule %q", ErrInvalidCharter, rule)
@@ -320,17 +342,17 @@ func (c Charter) Validate() error {
 			if !actionIDRe.MatchString(act) {
 				return fmt.Errorf("%w: forbidden[%s].deny_actions %q must use domain.action syntax (e.g. pr.merge)", ErrInvalidCharter, rule.ID, act)
 			}
+			if !IsValidAction(act) {
+				return fmt.Errorf("%w: forbidden[%s].deny_actions %q is not in the known action catalog (valid: %s)", ErrInvalidCharter, rule.ID, act, strings.Join(ValidActions(), ", "))
+			}
 		}
 	}
-	// Check write_globs and file permissions_allow against merged forbidden_globs.
+	// Check write_globs and file permissions_allow against merged forbidden_globs
+	// using normalized, case-insensitive glob coverage matching.
 	mergedForbiddenGlobs := collectMergedForbiddenGlobs(c)
-	forbiddenGlobSet := make(map[string]bool, len(mergedForbiddenGlobs))
-	for _, fg := range mergedForbiddenGlobs {
-		forbiddenGlobSet[fg] = true
-	}
 	for _, wg := range c.Territory.WriteGlobs {
-		if forbiddenGlobSet[wg] {
-			return fmt.Errorf("%w: territory.write_globs entry %q is also forbidden", ErrForbiddenConflict, wg)
+		if fg, covered := findCoveringForbiddenGlob(wg, mergedForbiddenGlobs); covered {
+			return fmt.Errorf("%w: territory.write_globs entry %q is covered by forbidden glob %q", ErrForbiddenConflict, wg, fg)
 		}
 	}
 	for _, rawRule := range c.PermissionsAllow {
@@ -339,10 +361,8 @@ func (c Charter) Validate() error {
 		if !ok || (action != "read_file" && action != "write_file") {
 			continue
 		}
-		for _, fg := range mergedForbiddenGlobs {
-			if target == fg || territory.MatchGlob(fg, target) {
-				return fmt.Errorf("%w: permissions_allow %q targets forbidden glob %q", ErrForbiddenConflict, rule, fg)
-			}
+		if fg, covered := findCoveringForbiddenGlob(target, mergedForbiddenGlobs); covered {
+			return fmt.Errorf("%w: permissions_allow %q targets forbidden glob %q", ErrForbiddenConflict, rule, fg)
 		}
 	}
 	return nil
@@ -372,7 +392,7 @@ func validateModelSpec(m ModelSpec) error {
 	return nil
 }
 
-func validateSubagentSpec(s SubagentSpec, toolSet map[string]bool) error {
+func validateSubagentSpec(s SubagentSpec, modelSlug string, toolSet map[string]bool) error {
 	if s.MaxDepth < 0 {
 		return fmt.Errorf("%w: subagents.max_depth must be >= 0 (got %d)", ErrInvalidCharter, s.MaxDepth)
 	}
@@ -390,6 +410,9 @@ func validateSubagentSpec(s SubagentSpec, toolSet map[string]bool) error {
 		}
 		return nil
 	}
+	if !toolSet["invoke_subagent"] {
+		return fmt.Errorf("%w: subagents.allowed=true requires tool \"invoke_subagent\"", ErrInvalidCharter)
+	}
 	if s.MaxDepth < 1 || s.MaxDepth > MaxSubagentDepth {
 		return fmt.Errorf("%w: subagents.max_depth must be in [1, %d] when subagents.allowed is true (got %d)", ErrInvalidCharter, MaxSubagentDepth, s.MaxDepth)
 	}
@@ -400,6 +423,9 @@ func validateSubagentSpec(s SubagentSpec, toolSet map[string]bool) error {
 	for _, slug := range s.DownTierModels {
 		if !IsValidModel(slug) {
 			return fmt.Errorf("%w: down_tier_model %q", ErrUnknownModel, slug)
+		}
+		if !IsStrictlyLowerTier(modelSlug, slug) {
+			return fmt.Errorf("%w: subagents.down_tier_models entry %q must be strictly lower tier than model.agy_slug %q", ErrInvalidCharter, slug, modelSlug)
 		}
 		if seen[slug] {
 			return fmt.Errorf("%w: duplicate subagents.down_tier_models entry %q", ErrInvalidCharter, slug)
@@ -577,11 +603,113 @@ func validateSafeText(field, value string, isPersonality bool) error {
 		if frontmatterRe.MatchString(line) {
 			return fmt.Errorf("%w: %s must not contain YAML frontmatter delimiter '---'", sentinel, field)
 		}
+		if setextUnderlineRe.MatchString(line) {
+			return fmt.Errorf("%w: %s must not contain Markdown setext heading underline (%q)", sentinel, field, strings.TrimSpace(line))
+		}
+		if htmlHeadingTagRe.MatchString(line) {
+			return fmt.Errorf("%w: %s must not contain HTML heading tags (%q)", sentinel, field, strings.TrimSpace(line))
+		}
 		if codeFenceRe.MatchString(line) {
 			return fmt.Errorf("%w: %s must not contain Markdown code fence delimiters", sentinel, field)
 		}
 	}
 	return nil
+}
+
+func validateAllowFileTarget(rule, action, target, seatID string, tRole territory.Role) error {
+	if action == "write_file" && (tRole == territory.RoleQAVerifier || tRole == territory.RoleAuditor) {
+		return fmt.Errorf("%w: read-only territory role %q cannot declare %q in permissions_allow", ErrInvalidCharter, tRole, rule)
+	}
+	if strings.HasPrefix(target, "~") {
+		return fmt.Errorf("%w: permissions_allow %q cannot use home-directory prefix '~'", ErrInvalidCharter, rule)
+	}
+	if err := territory.ValidateGlob(target); err != nil {
+		return fmt.Errorf("%w: permissions_allow %q has unsafe file target: %v", ErrInvalidCharter, rule, err)
+	}
+	if action == "write_file" && isBlanketGlob(target) {
+		return fmt.Errorf("%w: permissions_allow %q cannot use blanket write glob", ErrInvalidCharter, rule)
+	}
+	// Block peer-desk references in permissions_allow (case-insensitive check).
+	lower := strings.ToLower(target)
+	if strings.HasPrefix(lower, ".office/desks/") {
+		rest := strings.TrimPrefix(lower, ".office/desks/")
+		deskSeg := strings.SplitN(rest, "/", 2)[0]
+		if tRole == territory.RoleContractor {
+			return fmt.Errorf("%w: contractor role cannot access desk via permissions_allow %q", ErrInvalidCharter, rule)
+		}
+		if deskSeg != strings.ToLower(seatID) {
+			return fmt.Errorf("%w: permissions_allow %q targets peer desk %q (expected %q)", ErrInvalidCharter, rule, deskSeg, seatID)
+		}
+	}
+	return nil
+}
+
+func findCoveringForbiddenGlob(candidate string, forbidden []string) (string, bool) {
+	normCand := strings.ReplaceAll(strings.TrimSpace(candidate), "\\", "/")
+	for _, fg := range forbidden {
+		normFG := strings.ReplaceAll(strings.TrimSpace(fg), "\\", "/")
+		if strings.EqualFold(normFG, normCand) || matchGlobCaseInsensitive(normFG, normCand) {
+			return fg, true
+		}
+	}
+	return "", false
+}
+
+// matchGlobCaseInsensitive matches slash-separated relative globs identically to
+// territory.MatchGlob, always folding ASCII/Unicode case so macOS and Windows
+// case-insensitive filesystems cannot be bypassed at charter validation time.
+func matchGlobCaseInsensitive(pattern, target string) bool {
+	if pattern == "" || target == "" {
+		return false
+	}
+	pattern = strings.ToLower(pattern)
+	target = strings.ToLower(target)
+
+	rawPat := strings.Split(pattern, "/")
+	pat := make([]string, 0, len(rawPat))
+	for _, seg := range rawPat {
+		if seg == "**" && len(pat) > 0 && pat[len(pat)-1] == "**" {
+			continue
+		}
+		pat = append(pat, seg)
+	}
+	tgt := strings.Split(target, "/")
+
+	m := len(pat)
+	n := len(tgt)
+	prev := make([]bool, n+1)
+	curr := make([]bool, n+1)
+	prev[0] = true
+
+	for i := 1; i <= m; i++ {
+		pSeg := pat[i-1]
+		isTrailingDoubleStar := pSeg == "**" && i == m
+
+		curr[0] = false
+		if pSeg == "**" && !isTrailingDoubleStar {
+			curr[0] = prev[0]
+		}
+
+		for j := 1; j <= n; j++ {
+			if pSeg == "**" {
+				if isTrailingDoubleStar {
+					curr[j] = prev[j-1] || curr[j-1]
+				} else {
+					curr[j] = prev[j] || curr[j-1]
+				}
+				continue
+			}
+			matched, err := path.Match(pSeg, tgt[j-1])
+			curr[j] = err == nil && matched && prev[j-1]
+		}
+
+		prev, curr = curr, prev
+		for j := range curr {
+			curr[j] = false
+		}
+	}
+
+	return prev[n]
 }
 
 func splitPermissionRule(rule string) (action, target string, ok bool) {

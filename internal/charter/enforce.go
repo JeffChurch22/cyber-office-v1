@@ -4,28 +4,38 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"path/filepath"
 	"strings"
 
 	"github.com/jbrinkman/kairon/internal/acp"
 	"github.com/jbrinkman/kairon/internal/territory"
 )
 
+type parsedDenyRule struct {
+	raw    string
+	action string
+	target string
+}
+
 // Enforcer enforces a compiled role charter in Go code:
 //   - File read/write paths via internal/territory.PathAuthorizer (including
 //     every forbidden_glob from both territory and forbidden rules)
+//   - Denied permission rules from forbidden[].deny_permissions
 //   - Tool allowlist and forbidden tools
 //   - Governance action denials (e.g. pr.merge, ticket.close, qa.override)
 //   - Subagent delegation depth and allowed down-tier model slugs
 //
 // All fields are immutable after construction so concurrent calls are race-free.
 type Enforcer struct {
-	role           string
-	pathAuth       *territory.PathAuthorizer
-	allowedTools   map[string]bool
-	forbiddenTools map[string]bool
-	deniedActions  map[string]bool
-	subagents      SubagentSpec
-	downTierModels map[string]bool
+	role              string
+	workspaceRoot     string
+	pathAuth          *territory.PathAuthorizer
+	allowedTools      map[string]bool
+	forbiddenTools    map[string]bool
+	deniedActions     map[string]bool
+	deniedPermissions []parsedDenyRule
+	subagents         SubagentSpec
+	downTierModels    map[string]bool
 }
 
 // NewEnforcer builds an immutable runtime Enforcer from a CompiledCharter.
@@ -55,15 +65,37 @@ func NewEnforcer(compiled *CompiledCharter) (*Enforcer, error) {
 	for _, m := range compiled.Subagents.DownTierModels {
 		downTier[m] = true
 	}
+	var deniedPerms []parsedDenyRule
+	for _, raw := range compiled.DeniedPermissions {
+		trimmed := strings.TrimSpace(raw)
+		if err := ValidateDenyPermissionRule(trimmed); err != nil {
+			return nil, fmt.Errorf("%w: invalid denied permission rule %q: %v", ErrInvalidCharter, raw, err)
+		}
+		action, target, ok := splitPermissionRule(trimmed)
+		if !ok {
+			return nil, fmt.Errorf("%w: invalid denied permission rule %q", ErrInvalidCharter, raw)
+		}
+		deniedPerms = append(deniedPerms, parsedDenyRule{
+			raw:    trimmed,
+			action: action,
+			target: target,
+		})
+	}
+	wsRoot := compiled.TerritoryPolicy.WorkspaceRoot
+	if abs, absErr := filepath.Abs(wsRoot); absErr == nil {
+		wsRoot = abs
+	}
 
 	return &Enforcer{
-		role:           compiled.Role,
-		pathAuth:       pa,
-		allowedTools:   allowedTools,
-		forbiddenTools: forbiddenTools,
-		deniedActions:  deniedActions,
-		subagents:      cloneSubagentSpec(compiled.Subagents),
-		downTierModels: downTier,
+		role:              compiled.Role,
+		workspaceRoot:     wsRoot,
+		pathAuth:          pa,
+		allowedTools:      allowedTools,
+		forbiddenTools:    forbiddenTools,
+		deniedActions:     deniedActions,
+		deniedPermissions: deniedPerms,
+		subagents:         cloneSubagentSpec(compiled.Subagents),
+		downTierModels:    downTier,
 	}, nil
 }
 
@@ -99,7 +131,13 @@ func (e *Enforcer) AuthorizePath(ctx context.Context, op acp.FileOp, p string) e
 	default:
 		return fmt.Errorf("%w: %w: unsupported file operation %q", acp.ErrPathDenied, territory.ErrTerritoryDenied, op)
 	}
-	return e.pathAuth.AuthorizePath(ctx, op, p)
+	if err := e.pathAuth.AuthorizePath(ctx, op, p); err != nil {
+		return err
+	}
+	if rule, denied := e.matchDeniedPathPermission(op, p); denied {
+		return fmt.Errorf("%w: %w: path %q denied by %s", acp.ErrPathDenied, ErrActionForbidden, p, rule)
+	}
+	return nil
 }
 
 // OpenRootFor opens an os.Root confined to the deepest territory zone folder.
@@ -125,6 +163,9 @@ func (e *Enforcer) AuthorizeTool(toolName string) error {
 	}
 	if !e.allowedTools[toolName] {
 		return fmt.Errorf("%w: tool %q is not in allowlist for role %q", ErrToolForbidden, toolName, e.role)
+	}
+	if rule, denied := e.matchDeniedToolPermission(toolName); denied {
+		return fmt.Errorf("%w: tool %q is denied by permission rule %q for role %q", ErrToolForbidden, toolName, rule, e.role)
 	}
 	return nil
 }
@@ -162,6 +203,7 @@ func (e *Enforcer) AuthorizeToolCall(ctx context.Context, call territory.ToolCal
 }
 
 // AuthorizeAction enforces governance action denials declared in forbidden[].deny_actions.
+// Unknown action IDs fail closed with ErrActionForbidden.
 func (e *Enforcer) AuthorizeAction(action string) error {
 	if e == nil {
 		return fmt.Errorf("%w: no charter enforcer configured", ErrActionForbidden)
@@ -169,10 +211,124 @@ func (e *Enforcer) AuthorizeAction(action string) error {
 	if !actionIDRe.MatchString(action) {
 		return fmt.Errorf("%w: invalid action identifier %q", ErrActionForbidden, action)
 	}
+	if !IsValidAction(action) {
+		return fmt.Errorf("%w: unknown governance action %q", ErrActionForbidden, action)
+	}
 	if e.deniedActions[action] {
 		return fmt.Errorf("%w: action %q is denied for role %q", ErrActionForbidden, action, e.role)
 	}
 	return nil
+}
+
+// AuthorizePermission checks a runtime action(target) permission request (such
+// as "command(git merge)" or "read_url(https://example.com)") against
+// forbidden[].deny_permissions.
+func (e *Enforcer) AuthorizePermission(rule string) error {
+	if e == nil {
+		return fmt.Errorf("%w: no charter enforcer configured", ErrActionForbidden)
+	}
+	trimmed := strings.TrimSpace(rule)
+	action, target, ok := splitPermissionRule(trimmed)
+	if !ok || !allowedDenyPermissionActions[action] || target == "" {
+		return fmt.Errorf("%w: invalid permission request %q", ErrActionForbidden, rule)
+	}
+	for _, dr := range e.deniedPermissions {
+		if dr.action != action {
+			continue
+		}
+		if matchDenyPermissionTarget(dr.action, dr.target, target) {
+			return fmt.Errorf("%w: permission %q is denied by rule %q for role %q", ErrActionForbidden, trimmed, dr.raw, e.role)
+		}
+	}
+	return nil
+}
+
+func (e *Enforcer) matchDeniedToolPermission(toolName string) (string, bool) {
+	for _, dr := range e.deniedPermissions {
+		if dr.target != "*" {
+			continue
+		}
+		switch dr.action {
+		case "read_file":
+			if toolName == "read_file" {
+				return dr.raw, true
+			}
+		case "write_file":
+			if toolName == "write_file" || toolName == "edit_file" {
+				return dr.raw, true
+			}
+		case "command", "unsandboxed":
+			if toolName == "run_command" {
+				return dr.raw, true
+			}
+		case "read_url", "execute_url":
+			if toolName == "search_web" {
+				return dr.raw, true
+			}
+		case "mcp":
+			if toolName == "call_mcp_tool" {
+				return dr.raw, true
+			}
+		}
+	}
+	return "", false
+}
+
+func (e *Enforcer) matchDeniedPathPermission(op acp.FileOp, p string) (string, bool) {
+	if len(e.deniedPermissions) == 0 {
+		return "", false
+	}
+	wantAction := "read_file"
+	if op == acp.FileOpWrite {
+		wantAction = "write_file"
+	}
+	candidates := e.relativePathCandidates(p)
+	for _, dr := range e.deniedPermissions {
+		if dr.action != wantAction {
+			continue
+		}
+		if dr.target == "*" {
+			return dr.raw, true
+		}
+		normTarget := strings.ReplaceAll(dr.target, "\\", "/")
+		for _, cand := range candidates {
+			if strings.EqualFold(normTarget, cand) || matchGlobCaseInsensitive(normTarget, cand) {
+				return dr.raw, true
+			}
+		}
+	}
+	return "", false
+}
+
+func (e *Enforcer) relativePathCandidates(p string) []string {
+	cleaned := filepath.Clean(p)
+	var out []string
+	if e.workspaceRoot != "" {
+		if rel, err := filepath.Rel(e.workspaceRoot, cleaned); err == nil && rel != "." && !strings.HasPrefix(rel, "..") {
+			slash := filepath.ToSlash(rel)
+			out = append(out, slash)
+			parts := strings.SplitN(slash, "/", 3)
+			if len(parts) == 3 && parts[0] == ".worktrees" {
+				out = append(out, parts[2])
+			}
+		}
+	}
+	if len(out) == 0 {
+		out = append(out, filepath.ToSlash(cleaned))
+	}
+	return out
+}
+
+func matchDenyPermissionTarget(action, denyTarget, reqTarget string) bool {
+	if denyTarget == "*" {
+		return true
+	}
+	if action == "read_file" || action == "write_file" {
+		normDeny := strings.ReplaceAll(denyTarget, "\\", "/")
+		normReq := strings.ReplaceAll(reqTarget, "\\", "/")
+		return strings.EqualFold(normDeny, normReq) || matchGlobCaseInsensitive(normDeny, normReq)
+	}
+	return strings.EqualFold(denyTarget, reqTarget) || strings.HasPrefix(strings.ToLower(reqTarget), strings.ToLower(denyTarget)+" ")
 }
 
 // AuthorizeSubagent enforces subagents.allowed, subagents.max_depth, and

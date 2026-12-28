@@ -98,11 +98,13 @@ func TestCompileCharterOutputsAgentPermissionsAndTerritory(t *testing.T) {
 		}
 	}
 	for _, wantAllow := range []string{
-		"read_file(.)",
-		"write_file(cmd/**)",
-		"write_file(internal/**)",
-		"write_file(go.mod)",
-		"write_file(go.sum)",
+		"read_file(.office/desks/backend-lead/**)",
+		"read_file(.worktrees/*/**)",
+		"write_file(.office/desks/backend-lead/**)",
+		"write_file(.worktrees/*/cmd/**)",
+		"write_file(.worktrees/*/internal/**)",
+		"write_file(.worktrees/*/go.mod)",
+		"write_file(.worktrees/*/go.sum)",
 		"command(go test)",
 		"command(go vet)",
 		"command(git status)",
@@ -115,19 +117,33 @@ func TestCompileCharterOutputsAgentPermissionsAndTerritory(t *testing.T) {
 		"command(git merge)",
 		"command(gh pr merge)",
 		"read_file(web/**)",
+		"read_file(.worktrees/*/web/**)",
 		"write_file(web/**)",
+		"write_file(.worktrees/*/web/**)",
 		"read_file(tests/**)",
+		"read_file(.worktrees/*/tests/**)",
 		"write_file(tests/**)",
+		"write_file(.worktrees/*/tests/**)",
 		"read_file(charters/**)",
+		"read_file(.worktrees/*/charters/**)",
 		"write_file(charters/**)",
+		"write_file(.worktrees/*/charters/**)",
 		"read_file(**/*.pem)",
+		"read_file(.worktrees/*/**/*.pem)",
 		"write_file(**/*.pem)",
+		"write_file(.worktrees/*/**/*.pem)",
 		"read_url(*)",
 		"execute_url(*)",
 		"mcp(*)",
 	} {
 		if !slices.Contains(permDoc.Permissions.Deny, wantDeny) {
 			t.Errorf("permissions.deny %v missing %q", permDoc.Permissions.Deny, wantDeny)
+		}
+	}
+	// Verify CompiledCharter exposes denied_permissions (EXT-CO012-003).
+	for _, wantDP := range []string{"command(git merge)", "command(gh pr merge)"} {
+		if !slices.Contains(compiled.DeniedPermissions, wantDP) {
+			t.Errorf("compiled.DeniedPermissions %v missing %q", compiled.DeniedPermissions, wantDP)
 		}
 	}
 
@@ -337,4 +353,56 @@ func splitFrontmatter(t *testing.T, md string) (parsedFrontmatter, string) {
 		t.Fatalf("unmarshal agent.md frontmatter: %v\n%s", err, fmText)
 	}
 	return fm, body
+}
+
+func TestBuildPermissionsAnchorsWorktreesAndKeysDeskToSeatID(t *testing.T) {
+	c, err := ParseCharter([]byte(validBackendLeadCharterYAML))
+	if err != nil {
+		t.Fatalf("ParseCharter: %v", err)
+	}
+	compiled, err := Compile(c, CompileOptions{
+		WorkspaceRoot:    t.TempDir(),
+		SeatID:           "backend-lead-2",
+		ActiveTickets:    []string{"CO-012"},
+		AllowedWorktrees: []string{"t_0ec09f11"},
+	})
+	if err != nil {
+		t.Fatalf("Compile: %v", err)
+	}
+	allow := compiled.Permissions.Permissions.Allow
+	for _, want := range []string{
+		"read_file(.office/desks/backend-lead-2/**)",
+		"write_file(.office/desks/backend-lead-2/**)",
+		"read_file(.worktrees/t_0ec09f11/**)",
+		"write_file(.worktrees/t_0ec09f11/internal/**)",
+		"write_file(.worktrees/t_0ec09f11/cmd/**)",
+	} {
+		if !slices.Contains(allow, want) {
+			t.Errorf("permissions.allow %v missing %q", allow, want)
+		}
+	}
+	for _, forbidden := range []string{
+		"write_file(.office/desks/backend-lead/**)",
+		"read_file(.office/desks/backend-lead/**)",
+		"write_file(internal/**)",
+	} {
+		if slices.Contains(allow, forbidden) {
+			t.Errorf("permissions.allow %v should not contain %q", allow, forbidden)
+		}
+	}
+	deny := compiled.Permissions.Permissions.Deny
+	if !slices.Contains(deny, "write_file(.worktrees/t_0ec09f11/web/**)") {
+		t.Errorf("permissions.deny %v missing worktree-anchored web/** deny", deny)
+	}
+}
+
+func TestBuildPermissionsRejectsPeerDeskAllowForDifferentSeatID(t *testing.T) {
+	c, err := ParseCharter([]byte(validBackendLeadCharterYAML))
+	if err != nil {
+		t.Fatalf("ParseCharter: %v", err)
+	}
+	c.PermissionsAllow = append(c.PermissionsAllow, "read_file(.office/desks/backend-lead/notes.md)")
+	if _, err := Compile(c, CompileOptions{SeatID: "backend-lead-2"}); err == nil {
+		t.Fatalf("expected peer-desk permissions_allow error when SeatID differs from c.Role")
+	}
 }
