@@ -16,6 +16,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	_ "modernc.org/sqlite"
@@ -30,6 +31,10 @@ const (
 
 	defaultBusyTimeoutMS = 10000
 	defaultReadPoolMin   = 4
+
+	// Default upper bound on how long past expires_at an expired merge claim
+	// whose owner PID still appears alive is protected from reclamation/pruning.
+	defaultMaxMergeClaimLiveOwnerGrace = 2 * time.Minute
 )
 
 var (
@@ -54,6 +59,35 @@ type Store struct {
 	writeDB *sql.DB
 	readDB  *sql.DB
 	now     func() time.Time
+
+	policyMu                 sync.RWMutex
+	mergeClaimOwnerAlive     func(pid int) bool
+	mergeClaimLiveOwnerGrace time.Duration
+}
+
+// SetMergeClaimOwnerPolicy configures the process-liveness check and optional
+// maximum grace window past expires_at used when deciding whether an expired
+// handoff_merge_claims row may be reclaimed or pruned. When maxGrace <= 0, the
+// default cap (defaultMaxMergeClaimLiveOwnerGrace) is applied.
+func (s *Store) SetMergeClaimOwnerPolicy(isOwnerAlive func(pid int) bool, maxGrace time.Duration) {
+	if s == nil {
+		return
+	}
+	s.policyMu.Lock()
+	s.mergeClaimOwnerAlive = isOwnerAlive
+	s.mergeClaimLiveOwnerGrace = maxGrace
+	s.policyMu.Unlock()
+}
+
+func (s *Store) mergeClaimOwnerPolicy() (func(pid int) bool, time.Duration) {
+	if s == nil {
+		return nil, 0
+	}
+	s.policyMu.RLock()
+	fn := s.mergeClaimOwnerAlive
+	grace := s.mergeClaimLiveOwnerGrace
+	s.policyMu.RUnlock()
+	return fn, grace
 }
 
 type migration struct {

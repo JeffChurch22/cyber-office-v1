@@ -262,6 +262,7 @@ func NewService(cfg Config) (*Service, error) {
 	if aliveFn == nil {
 		aliveFn = defaultProcessAlive
 	}
+	cfg.Store.SetMergeClaimOwnerPolicy(aliveFn, 0)
 
 	var envCopy []string
 	if len(cfg.Env) > 0 {
@@ -1259,15 +1260,17 @@ func (s *Service) MergeIfApproved(ctx context.Context, ticketID string, opts ...
 	if renewTimeout > 5*time.Second {
 		renewTimeout = 5 * time.Second
 	}
+	retryBase := mergeClaimRenewRetryBackoff(renewInterval)
 	go func() {
 		defer close(renewDone)
-		ticker := time.NewTicker(renewInterval)
-		defer ticker.Stop()
+		timer := time.NewTimer(renewInterval)
+		defer timer.Stop()
+		consecutiveErrs := 0
 		for {
 			select {
 			case <-renewCtx.Done():
 				return
-			case <-ticker.C:
+			case <-timer.C:
 				tickCtx, tickCancel := context.WithTimeout(renewCtx, renewTimeout)
 				_, err := s.store.RenewHandoffMergeClaim(tickCtx, ticketID, active.ID, claim.ClaimID, s.mergeClaimTTL)
 				tickCancel()
@@ -1279,7 +1282,19 @@ func (s *Service) MergeIfApproved(ctx context.Context, ticketID string, opts ...
 						recordRenewLoss(fmt.Errorf("%w: %v", ErrHandoffLocked, err))
 						return
 					}
+					consecutiveErrs++
+					backoff := retryBase
+					for i := 1; i < consecutiveErrs && backoff < renewInterval; i++ {
+						backoff *= 2
+					}
+					if backoff > renewInterval {
+						backoff = renewInterval
+					}
+					timer.Reset(backoff)
+					continue
 				}
+				consecutiveErrs = 0
+				timer.Reset(renewInterval)
 			}
 		}
 	}()
@@ -1482,15 +1497,7 @@ func (s *Service) MergeIfApproved(ctx context.Context, ticketID string, opts ...
 	}
 	finalized = true
 
-	if needRetire {
-		retireCtx, cancelRetire := cleanupContext(ctx)
-		defer cancelRetire()
-		if retireErr := s.retireMergedBranchAndWorktree(retireCtx, ticketID, active.HeadSHA); retireErr != nil {
-			return MergeResult{}, retireErr
-		}
-	}
-
-	return MergeResult{
+	result := MergeResult{
 		TicketID:       ticketID,
 		HandoffID:      active.ID,
 		BaseBranch:     baseBranch,
@@ -1501,7 +1508,31 @@ func (s *Service) MergeIfApproved(ctx context.Context, ticketID string, opts ...
 		OverrideID:     overrideID,
 		OverrideReason: overrideReason,
 		Event:          ev,
-	}, nil
+	}
+
+	if needRetire {
+		retireCtx, cancelRetire := cleanupContext(ctx)
+		defer cancelRetire()
+		if retireErr := s.retireMergedBranchAndWorktree(retireCtx, ticketID, active.HeadSHA); retireErr != nil {
+			return result, retireErr
+		}
+	}
+
+	return result, nil
+}
+
+func mergeClaimRenewRetryBackoff(renewInterval time.Duration) time.Duration {
+	backoff := renewInterval / 4
+	if backoff < 2*time.Millisecond {
+		backoff = 2 * time.Millisecond
+	}
+	if backoff > 100*time.Millisecond {
+		backoff = 100 * time.Millisecond
+	}
+	if backoff > renewInterval {
+		return renewInterval
+	}
+	return backoff
 }
 
 func mergeClaimRenewInterval(ttl time.Duration) time.Duration {

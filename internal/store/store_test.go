@@ -1648,3 +1648,192 @@ func TestMergeClaimRenewAndLiveOwnerReclaimGuard(t *testing.T) {
 		t.Fatalf("RenewHandoffMergeClaim(released) err = %v, want ErrConflict", err)
 	}
 }
+
+func TestMergeClaimBoundedLiveOwnerGuard_ReclaimsPastGraceAndCorruptExpiry(t *testing.T) {
+	ctx := context.Background()
+	st, _ := openTestStore(t)
+
+	now := time.Date(2026, 12, 27, 13, 0, 0, 0, time.UTC)
+	st.now = func() time.Time { return now }
+
+	if _, err := st.UpsertSeat(ctx, Seat{ID: "backend-lead", Role: "lead", Department: "Governance & State", Kind: "permanent", Status: "active"}, "system"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.CreateTicket(ctx, Ticket{ID: "CO-009", Title: "Bounded Guard", Department: "Governance & State", Status: "In Progress", OwnerSeatID: "backend-lead", BaseBranch: "main"}, "boss"); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := st.SubmitHandoff(ctx, Handoff{
+		ID: "h-bound", TicketID: "CO-009", SeatID: "backend-lead",
+		BaseGitSHA: "aaaa1111", HeadSHA: "bbbb2222",
+	}, "backend-lead"); err != nil {
+		t.Fatal(err)
+	}
+
+	alwaysAlive := func(pid int) bool { return pid == 5150 }
+
+	// 1. Leaked claim with live owner PID (e.g. own service process after failed release):
+	//    protected within grace window past expires_at, reclaimed once past grace.
+	if _, err := st.ClaimHandoffMerge(ctx, "CO-009", "claim-leaked", 5150, time.Minute, alwaysAlive, func(MergeSnapshot) (MergeClaimDecision, error) {
+		return MergeClaimDecision{HandoffID: "h-bound", Actor: "merge-service"}, nil
+	}); err != nil {
+		t.Fatalf("ClaimHandoffMerge(initial): %v", err)
+	}
+
+	// 20s past expires_at (within 1m grace): still protected for live owner.
+	now = now.Add(80 * time.Second)
+	if _, err := st.ClaimHandoffMerge(ctx, "CO-009", "claim-too-soon", 5150, time.Minute, alwaysAlive, func(MergeSnapshot) (MergeClaimDecision, error) {
+		return MergeClaimDecision{HandoffID: "h-bound", Actor: "merge-service"}, nil
+	}); !errors.Is(err, ErrConflict) {
+		t.Fatalf("ClaimHandoffMerge(within live-owner grace) err = %v, want ErrConflict", err)
+	}
+
+	// Past expires_at + grace (1m + 1m + 1s): MUST reclaim even though owner PID is still alive.
+	now = now.Add(41 * time.Second)
+	reclaimed, err := st.ClaimHandoffMerge(ctx, "CO-009", "claim-past-grace", 5150, time.Minute, alwaysAlive, func(MergeSnapshot) (MergeClaimDecision, error) {
+		return MergeClaimDecision{HandoffID: "h-bound", Actor: "merge-service"}, nil
+	})
+	if err != nil || reclaimed.ClaimID != "claim-past-grace" {
+		t.Fatalf("ClaimHandoffMerge(past live-owner grace) = (%+v, %v), want reclaimed claim-past-grace", reclaimed, err)
+	}
+
+	// 2. Long-renewed claim (span > defaultMaxMergeClaimLiveOwnerGrace): grace is capped at 2m past expires_at.
+	for i := 0; i < 6; i++ {
+		now = now.Add(45 * time.Second)
+		if _, err := st.RenewHandoffMergeClaim(ctx, "CO-009", "h-bound", reclaimed.ClaimID, time.Minute); err != nil {
+			t.Fatalf("RenewHandoffMergeClaim(%d): %v", i, err)
+		}
+	}
+	// Advance to expires_at + 2m + 1s (total +3m1s from last renewal): must reclaim despite live PID.
+	now = now.Add(3*time.Minute + time.Second)
+	reclaimedCapped, err := st.ClaimHandoffMerge(ctx, "CO-009", "claim-capped", 5150, time.Minute, alwaysAlive, func(MergeSnapshot) (MergeClaimDecision, error) {
+		return MergeClaimDecision{HandoffID: "h-bound", Actor: "merge-service"}, nil
+	})
+	if err != nil || reclaimedCapped.ClaimID != "claim-capped" {
+		t.Fatalf("ClaimHandoffMerge(past capped grace) = (%+v, %v), want reclaimed claim-capped", reclaimedCapped, err)
+	}
+
+	// 3. Corrupt/unparseable expires_at must NOT wedge the ticket even when owner PID is alive.
+	if _, err := st.writeDB.ExecContext(ctx, `UPDATE handoff_merge_claims SET expires_at = 'not-a-timestamp' WHERE ticket_id = 'CO-009'`); err != nil {
+		t.Fatalf("corrupt expires_at: %v", err)
+	}
+	reclaimedCorrupt, err := st.ClaimHandoffMerge(ctx, "CO-009", "claim-corrupt-exp", 5150, time.Minute, alwaysAlive, func(MergeSnapshot) (MergeClaimDecision, error) {
+		return MergeClaimDecision{HandoffID: "h-bound", Actor: "merge-service"}, nil
+	})
+	if err != nil || reclaimedCorrupt.ClaimID != "claim-corrupt-exp" {
+		t.Fatalf("ClaimHandoffMerge(corrupt expires_at + live PID) = (%+v, %v), want reclaimed claim-corrupt-exp", reclaimedCorrupt, err)
+	}
+
+	// 4. Corrupt/unparseable claimed_at on an expired row must NOT wedge the ticket either.
+	if _, err := st.writeDB.ExecContext(ctx, `UPDATE handoff_merge_claims SET claimed_at = 'bad-claimed' WHERE ticket_id = 'CO-009'`); err != nil {
+		t.Fatalf("corrupt claimed_at: %v", err)
+	}
+	now = now.Add(65 * time.Second)
+	reclaimedCorruptClaimed, err := st.ClaimHandoffMerge(ctx, "CO-009", "claim-corrupt-claimed", 5150, time.Minute, alwaysAlive, func(MergeSnapshot) (MergeClaimDecision, error) {
+		return MergeClaimDecision{HandoffID: "h-bound", Actor: "merge-service"}, nil
+	})
+	if err != nil || reclaimedCorruptClaimed.ClaimID != "claim-corrupt-claimed" {
+		t.Fatalf("ClaimHandoffMerge(corrupt claimed_at + live PID) = (%+v, %v), want reclaimed claim-corrupt-claimed", reclaimedCorruptClaimed, err)
+	}
+}
+
+func TestMergeClaimNonMergeWritersRespectBoundedLiveOwnerGuard(t *testing.T) {
+	ctx := context.Background()
+	st, _ := openTestStore(t)
+
+	now := time.Date(2026, 12, 27, 14, 0, 0, 0, time.UTC)
+	st.now = func() time.Time { return now }
+
+	if _, err := st.UpsertSeat(ctx, Seat{ID: "backend-lead", Role: "lead", Department: "Governance & State", Kind: "permanent", Status: "active"}, "system"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.UpsertSeat(ctx, Seat{ID: "qa-verifier", Role: "qa_verifier", Department: "Quality", Kind: "permanent", Status: "active"}, "system"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.CreateTicket(ctx, Ticket{ID: "CO-009", Title: "Writer Guard", Department: "Governance & State", Status: "In Progress", OwnerSeatID: "backend-lead", BaseBranch: "main"}, "boss"); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := st.SubmitHandoff(ctx, Handoff{
+		ID: "h-guard", TicketID: "CO-009", SeatID: "backend-lead",
+		BaseGitSHA: "aaaa1111", HeadSHA: "bbbb2222",
+	}, "backend-lead"); err != nil {
+		t.Fatal(err)
+	}
+
+	alive := true
+	st.SetMergeClaimOwnerPolicy(func(pid int) bool { return alive && pid == 5150 }, 0)
+
+	claim, err := st.ClaimHandoffMerge(ctx, "CO-009", "claim-live-writers", 5150, time.Minute, func(pid int) bool { return alive && pid == 5150 }, func(MergeSnapshot) (MergeClaimDecision, error) {
+		return MergeClaimDecision{HandoffID: "h-guard", Actor: "merge-service"}, nil
+	})
+	if err != nil {
+		t.Fatalf("ClaimHandoffMerge: %v", err)
+	}
+
+	// Advance 15s past expires_at (still within 1m grace window while owner PID 5150 is alive):
+	// ALL non-merge writers MUST reject with ErrConflict and preserve the claim row.
+	now = now.Add(75 * time.Second)
+
+	if _, err := st.RecordQAVerdict(ctx, QAVerdict{
+		ID: "v-fail-grace", HandoffID: "h-guard", TicketID: "CO-009", HeadSHA: "bbbb2222",
+		Verdict: "FAIL", ReviewerSeatID: "qa-verifier", Summary: "during grace",
+	}, "qa-verifier"); !errors.Is(err, ErrConflict) {
+		t.Fatalf("RecordQAVerdict during live-owner grace err = %v, want ErrConflict", err)
+	}
+	if _, err := st.UpdateHandoffStatus(ctx, "h-guard", "qa_failed", "qa-verifier"); !errors.Is(err, ErrConflict) {
+		t.Fatalf("UpdateHandoffStatus during live-owner grace err = %v, want ErrConflict", err)
+	}
+	if _, err := st.CreateHandoff(ctx, Handoff{
+		ID: "h-create-grace", TicketID: "CO-009", SeatID: "backend-lead",
+		BaseGitSHA: "aaaa1111", HeadSHA: "cccc3333",
+	}, "backend-lead"); !errors.Is(err, ErrConflict) {
+		t.Fatalf("CreateHandoff during live-owner grace err = %v, want ErrConflict", err)
+	}
+	if _, _, err := st.SubmitHandoff(ctx, Handoff{
+		ID: "h-submit-grace", TicketID: "CO-009", SeatID: "backend-lead",
+		BaseGitSHA: "aaaa1111", HeadSHA: "cccc3333",
+	}, "backend-lead"); !errors.Is(err, ErrConflict) {
+		t.Fatalf("SubmitHandoff during live-owner grace err = %v, want ErrConflict", err)
+	}
+	if err := st.RevertHandoffSubmission(ctx, "h-guard", nil, "backend-lead"); !errors.Is(err, ErrConflict) {
+		t.Fatalf("RevertHandoffSubmission during live-owner grace err = %v, want ErrConflict", err)
+	}
+
+	// Verify claim row is still intact so FinalizeHandoffMerge could still commit.
+	var remainingClaim string
+	if err := st.readDB.QueryRowContext(ctx, `SELECT claim_id FROM handoff_merge_claims WHERE ticket_id = 'CO-009'`).Scan(&remainingClaim); err != nil || remainingClaim != claim.ClaimID {
+		t.Fatalf("claim row after blocked writers = (%q, %v), want %q", remainingClaim, err, claim.ClaimID)
+	}
+
+	// Advance past expires_at + grace (+46s -> +121s total): leaked row MUST be pruned even while owner PID is alive.
+	now = now.Add(46 * time.Second)
+	if _, err := st.RecordQAVerdict(ctx, QAVerdict{
+		ID: "v-fail-past-grace", HandoffID: "h-guard", TicketID: "CO-009", HeadSHA: "bbbb2222",
+		Verdict: "FAIL", ReviewerSeatID: "qa-verifier", Summary: "past grace",
+	}, "qa-verifier"); err != nil {
+		t.Fatalf("RecordQAVerdict past live-owner grace failed: %v", err)
+	}
+	if _, err := st.UpdateHandoffStatus(ctx, "h-guard", "qa_failed", "qa-verifier"); err != nil {
+		t.Fatalf("UpdateHandoffStatus(qa_failed) past live-owner grace failed: %v", err)
+	}
+
+	// Dead owner PID past expires_at is pruned immediately without waiting for grace.
+	if _, _, err := st.SubmitHandoff(ctx, Handoff{
+		ID: "h-dead-owner", TicketID: "CO-009", SeatID: "backend-lead",
+		BaseGitSHA: "aaaa1111", HeadSHA: "dddd4444",
+	}, "backend-lead"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.ClaimHandoffMerge(ctx, "CO-009", "claim-dead", 5150, time.Minute, func(pid int) bool { return alive && pid == 5150 }, func(MergeSnapshot) (MergeClaimDecision, error) {
+		return MergeClaimDecision{HandoffID: "h-dead-owner", Actor: "merge-service"}, nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	alive = false
+	now = now.Add(61 * time.Second)
+	if _, err := st.RecordQAVerdict(ctx, QAVerdict{
+		ID: "v-fail-dead-owner", HandoffID: "h-dead-owner", TicketID: "CO-009", HeadSHA: "dddd4444",
+		Verdict: "FAIL", ReviewerSeatID: "qa-verifier", Summary: "dead owner",
+	}, "qa-verifier"); err != nil {
+		t.Fatalf("RecordQAVerdict(expired + dead owner) failed: %v", err)
+	}
+}

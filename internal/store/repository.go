@@ -593,7 +593,7 @@ func (s *Store) CreateHandoff(ctx context.Context, handoff Handoff, actor string
 
 	var ev Event
 	err := s.withTx(ctx, func(tx *sql.Tx) error {
-		if err := ensureNoActiveTicketMergeClaimTx(ctx, tx, handoff.TicketID, nowStr); err != nil {
+		if err := s.ensureNoActiveTicketMergeClaimTx(ctx, tx, handoff.TicketID, nowStr); err != nil {
 			return err
 		}
 		_, err := tx.ExecContext(ctx, `
@@ -663,7 +663,7 @@ func (s *Store) SubmitHandoffAtomic(
 		supersededIDs []string
 	)
 	err := s.withTx(ctx, func(tx *sql.Tx) error {
-		if err := ensureNoActiveTicketMergeClaimTx(ctx, tx, handoff.TicketID, nowStr); err != nil {
+		if err := s.ensureNoActiveTicketMergeClaimTx(ctx, tx, handoff.TicketID, nowStr); err != nil {
 			return err
 		}
 
@@ -799,7 +799,7 @@ func (s *Store) RevertHandoffSubmission(ctx context.Context, newHandoffID string
 	}
 	nowStr := formatTime(s.now().UTC())
 	return s.withTx(ctx, func(tx *sql.Tx) error {
-		if err := ensureNoActiveHandoffMergeClaimTx(ctx, tx, newHandoffID, nowStr); err != nil {
+		if err := s.ensureNoActiveHandoffMergeClaimTx(ctx, tx, newHandoffID, nowStr); err != nil {
 			return err
 		}
 		var (
@@ -812,7 +812,7 @@ func (s *Store) RevertHandoffSubmission(ctx context.Context, newHandoffID string
 		}
 		newExists := err == nil
 		if newExists {
-			if err := ensureNoActiveTicketMergeClaimTx(ctx, tx, newTicketID, nowStr); err != nil {
+			if err := s.ensureNoActiveTicketMergeClaimTx(ctx, tx, newTicketID, nowStr); err != nil {
 				return err
 			}
 			if prevStatus == "merged" {
@@ -826,14 +826,14 @@ func (s *Store) RevertHandoffSubmission(ctx context.Context, newHandoffID string
 		}
 		targets := make([]restoreTarget, 0, len(restoreQAFailedIDs))
 		for _, id := range restoreQAFailedIDs {
-			if err := ensureNoActiveHandoffMergeClaimTx(ctx, tx, id, nowStr); err != nil {
+			if err := s.ensureNoActiveHandoffMergeClaimTx(ctx, tx, id, nowStr); err != nil {
 				return err
 			}
 			var tktID, st string
 			if err := tx.QueryRowContext(ctx, `SELECT ticket_id, status FROM handoffs WHERE id = ?`, id).Scan(&tktID, &st); err != nil {
 				return fmt.Errorf("store: read superseded handoff %q: %w", id, err)
 			}
-			if err := ensureNoActiveTicketMergeClaimTx(ctx, tx, tktID, nowStr); err != nil {
+			if err := s.ensureNoActiveTicketMergeClaimTx(ctx, tx, tktID, nowStr); err != nil {
 				return err
 			}
 			if st == "merged" {
@@ -881,46 +881,134 @@ func (s *Store) RevertHandoffSubmission(ctx context.Context, newHandoffID string
 	})
 }
 
-func ensureNoActiveTicketMergeClaimTx(ctx context.Context, tx *sql.Tx, ticketID, nowStr string) error {
-	var claimedHandoffID string
+// mergeClaimGraceWindow computes the bounded grace window past expires_at
+// for a claim row. If expires_at is not after claimed_at, grace is 0 so
+// corrupt rows never wedge the ticket.
+func mergeClaimGraceWindow(claimedAt, expiresAt time.Time, maxGrace time.Duration) time.Duration {
+	if maxGrace <= 0 {
+		maxGrace = defaultMaxMergeClaimLiveOwnerGrace
+	}
+	span := expiresAt.Sub(claimedAt)
+	if span <= 0 {
+		return 0
+	}
+	if span > maxGrace {
+		return maxGrace
+	}
+	return span
+}
+
+// isMergeClaimProtected reports whether a handoff_merge_claims row blocks
+// reclamation or pruning at now. Active (unexpired) claims always block.
+// Expired claims block only while ownerPID > 0, isOwnerAlive reports true,
+// both claimed_at and expires_at parse cleanly, and now is strictly before
+// expires_at + min(expires_at - claimed_at, maxGrace). Unparseable timestamps
+// never wedge a ticket.
+func isMergeClaimProtected(
+	now time.Time,
+	ownerPID int,
+	claimedAtStr, expiresAtStr string,
+	isOwnerAlive func(pid int) bool,
+	maxGrace time.Duration,
+) (protected bool, active bool) {
+	expiresAt, expErr := parseTime(expiresAtStr)
+	if expErr != nil {
+		return false, false
+	}
+	if now.Before(expiresAt) {
+		return true, true
+	}
+	if isOwnerAlive == nil || ownerPID <= 0 {
+		return false, false
+	}
+	claimedAt, clErr := parseTime(claimedAtStr)
+	if clErr != nil {
+		return false, false
+	}
+	grace := mergeClaimGraceWindow(claimedAt, expiresAt, maxGrace)
+	if grace <= 0 || !now.Before(expiresAt.Add(grace)) {
+		return false, false
+	}
+	if isOwnerAlive(ownerPID) {
+		return true, false
+	}
+	return false, false
+}
+
+func (s *Store) ensureNoActiveTicketMergeClaimTx(ctx context.Context, tx *sql.Tx, ticketID, nowStr string) error {
+	now, parseErr := parseTime(nowStr)
+	if parseErr != nil {
+		now = s.now().UTC()
+	}
+	aliveFn, maxGrace := s.mergeClaimOwnerPolicy()
+
+	var (
+		claimedHandoffID string
+		ownerPID         int
+		claimedAtStr     string
+		expiresAtStr     string
+	)
 	claimErr := tx.QueryRowContext(
 		ctx,
-		`SELECT handoff_id FROM handoff_merge_claims WHERE ticket_id = ? AND expires_at > ? LIMIT 1`,
-		ticketID, nowStr,
-	).Scan(&claimedHandoffID)
-	if claimErr == nil {
-		return fmt.Errorf("%w: ticket %q has an active merge claim for handoff %q", ErrConflict, ticketID, claimedHandoffID)
+		`SELECT handoff_id, owner_pid, claimed_at, expires_at FROM handoff_merge_claims WHERE ticket_id = ? LIMIT 1`,
+		ticketID,
+	).Scan(&claimedHandoffID, &ownerPID, &claimedAtStr, &expiresAtStr)
+	if errors.Is(claimErr, sql.ErrNoRows) {
+		return nil
 	}
-	if !errors.Is(claimErr, sql.ErrNoRows) {
+	if claimErr != nil {
 		return fmt.Errorf("store: check merge claim for ticket %q: %w", ticketID, claimErr)
+	}
+	if protected, active := isMergeClaimProtected(now, ownerPID, claimedAtStr, expiresAtStr, aliveFn, maxGrace); protected {
+		if active {
+			return fmt.Errorf("%w: ticket %q has an active merge claim for handoff %q", ErrConflict, ticketID, claimedHandoffID)
+		}
+		return fmt.Errorf("%w: ticket %q merge claim for handoff %q is still held by live pid %d", ErrConflict, ticketID, claimedHandoffID, ownerPID)
 	}
 	if _, delErr := tx.ExecContext(
 		ctx,
-		`DELETE FROM handoff_merge_claims WHERE ticket_id = ? AND expires_at <= ?`,
-		ticketID, nowStr,
+		`DELETE FROM handoff_merge_claims WHERE ticket_id = ?`,
+		ticketID,
 	); delErr != nil {
 		return fmt.Errorf("store: prune expired merge claim for ticket %q: %w", ticketID, delErr)
 	}
 	return nil
 }
 
-func ensureNoActiveHandoffMergeClaimTx(ctx context.Context, tx *sql.Tx, handoffID, nowStr string) error {
-	var claimedTicketID string
+func (s *Store) ensureNoActiveHandoffMergeClaimTx(ctx context.Context, tx *sql.Tx, handoffID, nowStr string) error {
+	now, parseErr := parseTime(nowStr)
+	if parseErr != nil {
+		now = s.now().UTC()
+	}
+	aliveFn, maxGrace := s.mergeClaimOwnerPolicy()
+
+	var (
+		claimedTicketID string
+		ownerPID        int
+		claimedAtStr    string
+		expiresAtStr    string
+	)
 	claimErr := tx.QueryRowContext(
 		ctx,
-		`SELECT ticket_id FROM handoff_merge_claims WHERE handoff_id = ? AND expires_at > ? LIMIT 1`,
-		handoffID, nowStr,
-	).Scan(&claimedTicketID)
-	if claimErr == nil {
-		return fmt.Errorf("%w: handoff %q has an active merge claim", ErrConflict, handoffID)
+		`SELECT ticket_id, owner_pid, claimed_at, expires_at FROM handoff_merge_claims WHERE handoff_id = ? LIMIT 1`,
+		handoffID,
+	).Scan(&claimedTicketID, &ownerPID, &claimedAtStr, &expiresAtStr)
+	if errors.Is(claimErr, sql.ErrNoRows) {
+		return nil
 	}
-	if !errors.Is(claimErr, sql.ErrNoRows) {
+	if claimErr != nil {
 		return fmt.Errorf("store: check merge claim for handoff %q: %w", handoffID, claimErr)
+	}
+	if protected, active := isMergeClaimProtected(now, ownerPID, claimedAtStr, expiresAtStr, aliveFn, maxGrace); protected {
+		if active {
+			return fmt.Errorf("%w: handoff %q has an active merge claim", ErrConflict, handoffID)
+		}
+		return fmt.Errorf("%w: handoff %q merge claim is still held by live pid %d", ErrConflict, handoffID, ownerPID)
 	}
 	if _, delErr := tx.ExecContext(
 		ctx,
-		`DELETE FROM handoff_merge_claims WHERE handoff_id = ? AND expires_at <= ?`,
-		handoffID, nowStr,
+		`DELETE FROM handoff_merge_claims WHERE handoff_id = ?`,
+		handoffID,
 	); delErr != nil {
 		return fmt.Errorf("store: prune expired merge claim for handoff %q: %w", handoffID, delErr)
 	}
@@ -974,27 +1062,33 @@ func (s *Store) ClaimHandoffMerge(
 	expiresAt := now.Add(leaseTTL)
 	expiresStr := formatTime(expiresAt)
 
+	policyAlive, maxGrace := s.mergeClaimOwnerPolicy()
+	effectiveAlive := isOwnerAlive
+	if effectiveAlive == nil {
+		effectiveAlive = policyAlive
+	}
+
 	var claim MergeClaim
 	err := s.withTx(ctx, func(tx *sql.Tx) error {
 		var (
 			existingHandoffID  string
 			existingOwnerPID   int
+			existingClaimedStr string
 			existingExpiresStr string
 		)
 		err := tx.QueryRowContext(
 			ctx,
-			`SELECT handoff_id, owner_pid, expires_at FROM handoff_merge_claims WHERE ticket_id = ?`,
+			`SELECT handoff_id, owner_pid, claimed_at, expires_at FROM handoff_merge_claims WHERE ticket_id = ?`,
 			ticketID,
-		).Scan(&existingHandoffID, &existingOwnerPID, &existingExpiresStr)
+		).Scan(&existingHandoffID, &existingOwnerPID, &existingClaimedStr, &existingExpiresStr)
 		if err == nil {
-			existingExp, parseErr := parseTime(existingExpiresStr)
-			if parseErr == nil && now.Before(existingExp) {
-				return fmt.Errorf("%w: ticket %q already has an active merge claim for handoff %q", ErrConflict, ticketID, existingHandoffID)
-			}
-			if isOwnerAlive != nil && existingOwnerPID > 0 && isOwnerAlive(existingOwnerPID) {
+			if protected, active := isMergeClaimProtected(now, existingOwnerPID, existingClaimedStr, existingExpiresStr, effectiveAlive, maxGrace); protected {
+				if active {
+					return fmt.Errorf("%w: ticket %q already has an active merge claim for handoff %q", ErrConflict, ticketID, existingHandoffID)
+				}
 				return fmt.Errorf("%w: ticket %q merge claim for handoff %q is still held by live pid %d", ErrConflict, ticketID, existingHandoffID, existingOwnerPID)
 			}
-			// Expired (or unparseable) stale claim with dead/unknown owner: reclaim cleanly.
+			// Expired (or unparseable/past-grace) stale claim: reclaim cleanly.
 			if _, delErr := tx.ExecContext(ctx, `DELETE FROM handoff_merge_claims WHERE ticket_id = ?`, ticketID); delErr != nil {
 				return fmt.Errorf("store: reclaim expired merge claim for %q: %w", ticketID, delErr)
 			}
@@ -1330,10 +1424,10 @@ func (s *Store) CompleteHandoffMerge(ctx context.Context, handoffID, ticketID, a
 	nowStr := formatTime(s.now().UTC())
 	var mergeEv Event
 	err := s.withTx(ctx, func(tx *sql.Tx) error {
-		if err := ensureNoActiveTicketMergeClaimTx(ctx, tx, ticketID, nowStr); err != nil {
+		if err := s.ensureNoActiveTicketMergeClaimTx(ctx, tx, ticketID, nowStr); err != nil {
 			return err
 		}
-		if err := ensureNoActiveHandoffMergeClaimTx(ctx, tx, handoffID, nowStr); err != nil {
+		if err := s.ensureNoActiveHandoffMergeClaimTx(ctx, tx, handoffID, nowStr); err != nil {
 			return err
 		}
 
@@ -1389,7 +1483,7 @@ func (s *Store) UpdateHandoffStatus(ctx context.Context, handoffID, status, acto
 
 	var ev Event
 	err := s.withTx(ctx, func(tx *sql.Tx) error {
-		if err := ensureNoActiveHandoffMergeClaimTx(ctx, tx, handoffID, nowStr); err != nil {
+		if err := s.ensureNoActiveHandoffMergeClaimTx(ctx, tx, handoffID, nowStr); err != nil {
 			return err
 		}
 
@@ -1485,7 +1579,7 @@ func (s *Store) RecordQAVerdict(ctx context.Context, verdict QAVerdict, actor st
 		if err := verifyHandoffMatchTx(ctx, tx, verdict.HandoffID, verdict.TicketID, verdict.HeadSHA); err != nil {
 			return err
 		}
-		if err := ensureNoActiveHandoffMergeClaimTx(ctx, tx, verdict.HandoffID, nowStr); err != nil {
+		if err := s.ensureNoActiveHandoffMergeClaimTx(ctx, tx, verdict.HandoffID, nowStr); err != nil {
 			return err
 		}
 		var hStatus string

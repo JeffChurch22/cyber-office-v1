@@ -61,25 +61,87 @@ if git merge "$MERGE_TARGET" --no-ff -m "$MERGE_MSG"; then
     if [ -n "$EXPECTED_SHA" ] && [ -n "$CURRENT_BRANCH_SHA" ] && [ "$CURRENT_BRANCH_SHA" != "$EXPECTED_SHA" ]; then
         echo -e "${YELLOW}Warning: Branch ${BRANCH_NAME} moved to ${CURRENT_BRANCH_SHA} (merged ${EXPECTED_SHA}); preserving worktree and branch.${NC}"
     else
+        # Parse NUL-delimited porcelain output so custom paths and paths
+        # containing newlines/spaces are matched reliably by branch or path.
         HAS_WORKTREE=0
-        if [ -d "$WORKTREE_PATH" ] && git worktree list --porcelain | grep -qxF "worktree ${FULL_WORKTREE_PATH}"; then
-            HAS_WORKTREE=1
+        MATCHED_WORKTREE_PATH=""
+        MATCHED_WORKTREE_LOCKED=0
+        MATCHED_WORKTREE_COUNT=0
+        NORM_EXPECTED_WT="${FULL_WORKTREE_PATH%/}"
+        CAN_CLEANUP=1
+
+        if ! git worktree list --porcelain -z >/dev/null 2>&1; then
+            CAN_CLEANUP=0
+            echo -e "${YELLOW}Warning: Could not inspect registered worktrees; preserving worktree and branch.${NC}"
+        else
+            WT_CUR_PATH=""
+            WT_CUR_BRANCH=""
+            WT_CUR_LOCKED=0
+
+            check_wt_record() {
+                if [ -z "$WT_CUR_PATH" ]; then
+                    return
+                fi
+                local norm_cur="${WT_CUR_PATH%/}"
+                if [ "$WT_CUR_BRANCH" = "refs/heads/${BRANCH_NAME}" ] || [ "$norm_cur" = "$NORM_EXPECTED_WT" ]; then
+                    HAS_WORKTREE=1
+                    MATCHED_WORKTREE_COUNT=$((MATCHED_WORKTREE_COUNT + 1))
+                    if [ "$MATCHED_WORKTREE_COUNT" -eq 1 ]; then
+                        MATCHED_WORKTREE_PATH="$WT_CUR_PATH"
+                    fi
+                    if [ "$WT_CUR_LOCKED" -eq 1 ]; then
+                        MATCHED_WORKTREE_LOCKED=1
+                    fi
+                fi
+            }
+
+            while IFS= read -r -d '' entry; do
+                if [ -z "$entry" ]; then
+                    check_wt_record
+                    WT_CUR_PATH=""
+                    WT_CUR_BRANCH=""
+                    WT_CUR_LOCKED=0
+                    continue
+                fi
+                case "$entry" in
+                    worktree\ *)
+                        WT_CUR_PATH="${entry#worktree }"
+                        ;;
+                    branch\ *)
+                        WT_CUR_BRANCH="${entry#branch }"
+                        ;;
+                    locked|locked\ *)
+                        WT_CUR_LOCKED=1
+                        ;;
+                esac
+            done < <(git worktree list --porcelain -z 2>/dev/null)
+            check_wt_record
         fi
 
-        CAN_CLEANUP=1
-        if [ "$HAS_WORKTREE" -eq 1 ]; then
-            WT_REF=$(git -C "$WORKTREE_PATH" symbolic-ref --quiet HEAD 2>/dev/null || true)
-            if [ "$WT_REF" != "refs/heads/${BRANCH_NAME}" ]; then
+        if [ "$CAN_CLEANUP" -eq 1 ] && [ "$HAS_WORKTREE" -eq 1 ]; then
+            if [ "$MATCHED_WORKTREE_COUNT" -gt 1 ]; then
                 CAN_CLEANUP=0
-                echo -e "${YELLOW}Warning: Worktree ${WORKTREE_PATH} is on ${WT_REF:-detached HEAD} (expected refs/heads/${BRANCH_NAME}); preserving worktree and branch.${NC}"
-            elif [ -n "$(git -C "$WORKTREE_PATH" status --porcelain 2>/dev/null)" ]; then
+                echo -e "${YELLOW}Warning: Multiple worktrees match ${BRANCH_NAME}; preserving worktrees and branch.${NC}"
+            elif [ "$MATCHED_WORKTREE_LOCKED" -eq 1 ]; then
                 CAN_CLEANUP=0
-                echo -e "${YELLOW}Warning: Worktree ${WORKTREE_PATH} has uncommitted changes; preserving worktree and branch.${NC}"
-            elif [ -n "$EXPECTED_SHA" ]; then
-                WT_HEAD=$(git -C "$WORKTREE_PATH" rev-parse --verify --quiet "HEAD^{commit}" 2>/dev/null || true)
-                if [ "$WT_HEAD" != "$EXPECTED_SHA" ]; then
+                echo -e "${YELLOW}Warning: Worktree ${MATCHED_WORKTREE_PATH} is locked; preserving worktree and branch.${NC}"
+            elif [ ! -d "$MATCHED_WORKTREE_PATH" ]; then
+                CAN_CLEANUP=0
+                echo -e "${YELLOW}Warning: Worktree ${MATCHED_WORKTREE_PATH} directory missing; preserving branch until pruned.${NC}"
+            else
+                WT_REF=$(git -C "$MATCHED_WORKTREE_PATH" symbolic-ref --quiet HEAD 2>/dev/null || true)
+                if [ "$WT_REF" != "refs/heads/${BRANCH_NAME}" ]; then
                     CAN_CLEANUP=0
-                    echo -e "${YELLOW}Warning: Worktree ${WORKTREE_PATH} HEAD moved to ${WT_HEAD} (merged ${EXPECTED_SHA}); preserving worktree and branch.${NC}"
+                    echo -e "${YELLOW}Warning: Worktree ${MATCHED_WORKTREE_PATH} is on ${WT_REF:-detached HEAD} (expected refs/heads/${BRANCH_NAME}); preserving worktree and branch.${NC}"
+                elif [ -n "$(git -C "$MATCHED_WORKTREE_PATH" status --porcelain 2>/dev/null)" ]; then
+                    CAN_CLEANUP=0
+                    echo -e "${YELLOW}Warning: Worktree ${MATCHED_WORKTREE_PATH} has uncommitted changes; preserving worktree and branch.${NC}"
+                elif [ -n "$EXPECTED_SHA" ]; then
+                    WT_HEAD=$(git -C "$MATCHED_WORKTREE_PATH" rev-parse --verify --quiet "HEAD^{commit}" 2>/dev/null || true)
+                    if [ "$WT_HEAD" != "$EXPECTED_SHA" ]; then
+                        CAN_CLEANUP=0
+                        echo -e "${YELLOW}Warning: Worktree ${MATCHED_WORKTREE_PATH} HEAD moved to ${WT_HEAD} (merged ${EXPECTED_SHA}); preserving worktree and branch.${NC}"
+                    fi
                 fi
             fi
         fi
@@ -93,11 +155,11 @@ if git merge "$MERGE_TARGET" --no-ff -m "$MERGE_MSG"; then
                 # commit advances refs/heads/<branch>; the subsequent atomic
                 # compare-and-delete then refuses to delete the branch and the
                 # commit stays reachable on refs/heads/<branch>.
-                if git worktree remove "$WORKTREE_PATH" 2>/dev/null; then
+                if git worktree remove "$MATCHED_WORKTREE_PATH" 2>/dev/null; then
                     echo -e "${GREEN}✓ Worktree removed${NC}"
                 else
                     CAN_CLEANUP=0
-                    echo -e "${YELLOW}Warning: Worktree ${WORKTREE_PATH} could not be cleanly removed (dirty or locked); preserving worktree and branch.${NC}"
+                    echo -e "${YELLOW}Warning: Worktree ${MATCHED_WORKTREE_PATH} could not be cleanly removed (dirty or locked); preserving worktree and branch.${NC}"
                 fi
             fi
 
