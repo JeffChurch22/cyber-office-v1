@@ -115,6 +115,9 @@ def render_board_md(data: dict, ticket_files: dict[str, str]) -> str:
     total_pts = sum(t["estimate_pts"] for t in tickets)
     ready_tickets = [t for t in tickets if t["status"] == "Ready"]
     backlog_tickets = [t for t in tickets if t["status"] == "Backlog"]
+    in_progress_tickets = [t for t in tickets if t["status"] == "In Progress"]
+    handoff_tickets = [t for t in tickets if t["status"] == "Handoff Tray"]
+    done_tickets = [t for t in tickets if t["status"] == "Done"]
 
     lines = [
         f'# {data["project"]["name"]} — Kanban Boards',
@@ -127,15 +130,16 @@ def render_board_md(data: dict, ticket_files: dict[str, str]) -> str:
         "",
         "## 1. Commons Summary Roll-Up",
         "",
-        "| Milestone | Title | Tickets | Points | Ready | Backlog | Exit Gate |",
-        "| :--- | :--- | ---: | ---: | ---: | ---: | :--- |",
+        "| Milestone | Title | Tickets | Points | Done | Ready | Backlog | Exit Gate |",
+        "| :--- | :--- | ---: | ---: | ---: | ---: | ---: | :--- |",
     ]
     for m in milestones:
         mt = [t for t in tickets if t["milestone"] == m["id"]]
         pts = sum(t["estimate_pts"] for t in mt)
+        done = sum(1 for t in mt if t["status"] == "Done")
         rdy = sum(1 for t in mt if t["status"] == "Ready")
         blk = sum(1 for t in mt if t["status"] == "Backlog")
-        lines.append(f'| `{m["id"]}` | {m["title"]} | {len(mt)} | {pts} | {rdy} | {blk} | {m["exit_gate"]} |')
+        lines.append(f'| `{m["id"]}` | {m["title"]} | {len(mt)} | {pts} | {done} | {rdy} | {blk} | {m["exit_gate"]} |')
 
     # Kairon breakdown
     by_action: dict[str, list[dict]] = defaultdict(list)
@@ -167,9 +171,9 @@ def render_board_md(data: dict, ticket_files: dict[str, str]) -> str:
         "| :--- | ---: | :--- |",
         f'| Ready | {len(ready_tickets)} | ' + (", ".join(f'`{t["id"]}`' for t in ready_tickets) or "—") + " |",
         f'| Backlog (Blocked) | {len(backlog_tickets)} | ' + (", ".join(f'`{t["id"]}`' for t in backlog_tickets) or "—") + " |",
-        "| In Progress | 0 | — |",
-        "| Handoff Tray (QA) | 0 | — |",
-        "| Done | 0 | — |",
+        f'| In Progress | {len(in_progress_tickets)} | ' + (", ".join(f'`{t["id"]}`' for t in in_progress_tickets) or "—") + " |",
+        f'| Handoff Tray (QA) | {len(handoff_tickets)} | ' + (", ".join(f'`{t["id"]}`' for t in handoff_tickets) or "—") + " |",
+        f'| Done | {len(done_tickets)} | ' + (", ".join(f'`{t["id"]}`' for t in done_tickets) or "—") + " |",
         "",
         "### Full Ticket Index",
         "",
@@ -230,6 +234,9 @@ def build_github_seed(data: dict, ticket_files: dict[str, str]) -> dict:
         {"name": "class:Architectural", "color": "5319E7", "description": gh_label_desc("Requires Architect spec / ADR")},
         {"name": "status:ready", "color": "0E8A16", "description": gh_label_desc("Unblocked and ready to start")},
         {"name": "status:backlog", "color": "EDEDED", "description": gh_label_desc("Blocked by upstream dependencies")},
+        {"name": "status:in-progress", "color": "FBCA04", "description": gh_label_desc("Actively being implemented")},
+        {"name": "status:handoff-tray", "color": "5319E7", "description": gh_label_desc("Submitted to QA Handoff Tray")},
+        {"name": "status:done", "color": "1A7F37", "description": gh_label_desc("Merged to main")},
         {"name": "kairon:reuse", "color": "006B75", "description": gh_label_desc("Reuses jbrinkman/kairon directly")},
         {"name": "kairon:adapt", "color": "0052CC", "description": gh_label_desc("Adapts jbrinkman/kairon seam to agy")},
         {"name": "kairon:extend", "color": "1D76DB", "description": gh_label_desc("Extends jbrinkman/kairon module")},
@@ -263,7 +270,7 @@ def build_github_seed(data: dict, ticket_files: dict[str, str]) -> dict:
             "cyber-office-v1",
             f'priority:{t["priority"]}',
             f'class:{t["fast_lane_class"]}',
-            f'status:{t["status"].lower()}',
+            f'status:{slugify(t["status"])}',
             f'kairon:{t["kairon_basis"]["action"]}',
             dept_label,
         ]
@@ -302,14 +309,14 @@ def main() -> None:
     for ticket in data["tickets"]:
         filename = f'{ticket["id"]}-{slugify(ticket["title"])}.md'
         ticket_files[ticket["id"]] = filename
-        (TICKETS_DIR / filename).write_text(render_ticket_md(ticket, milestone_titles), encoding="utf-8")
+        (TICKETS_DIR / filename).write_text(render_ticket_md(ticket, milestone_titles), encoding="utf-8", newline="\n")
 
     # BOARD.md
-    BOARD_MD.write_text(render_board_md(data, ticket_files), encoding="utf-8")
+    BOARD_MD.write_text(render_board_md(data, ticket_files), encoding="utf-8", newline="\n")
 
     # CSV export
     with CSV_PATH.open("w", newline="", encoding="utf-8") as fh:
-        writer = csv.writer(fh)
+        writer = csv.writer(fh, lineterminator="\n")
         writer.writerow([
             "ID", "Title", "Milestone", "Department", "Status", "Priority",
             "Fast-Lane Class", "Owner Role", "agy Model", "Estimate Pts",
@@ -328,7 +335,7 @@ def main() -> None:
 
     # GitHub seed JSON
     seed = build_github_seed(data, ticket_files)
-    GH_SEED_PATH.write_text(json.dumps(seed, indent=2) + "\n", encoding="utf-8")
+    GH_SEED_PATH.write_text(json.dumps(seed, indent=2) + "\n", encoding="utf-8", newline="\n")
 
     print(f"Generated {len(ticket_files)} ticket markdown files, BOARD.md, kanban_tickets.csv, and github_seed.json")
 

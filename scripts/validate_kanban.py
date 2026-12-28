@@ -153,9 +153,20 @@ def validate_dag(tickets: list[dict], errors: list[str]) -> None:
             if tid not in by_id[blk]["depends_on"]:
                 fail(errors, f"Asymmetric edge: {tid} blocks {blk}, but {blk} does not list {tid} in depends_on")
 
-        expected_status = "Ready" if len(t["depends_on"]) == 0 else "Backlog"
-        if t["status"] != expected_status:
-            fail(errors, f"{tid}: status={t['status']} violates initial invariant expected={expected_status}")
+        deps_in_graph = [dep for dep in t["depends_on"] if dep in by_id]
+        if t["status"] in ALLOWED_STATUS and len(deps_in_graph) == len(t["depends_on"]):
+            all_deps_done = all(by_id[dep]["status"] == "Done" for dep in deps_in_graph)
+            if t["status"] == "Backlog" and all_deps_done:
+                fail(
+                    errors,
+                    f"{tid}: status=Backlog but all dependencies are Done (expected Ready or later)",
+                )
+            elif t["status"] != "Backlog" and not all_deps_done:
+                unmet = [dep for dep in deps_in_graph if by_id[dep]["status"] != "Done"]
+                fail(
+                    errors,
+                    f"{tid}: status={t['status']} violates dependency invariant (unmet depends_on: {', '.join(unmet)})",
+                )
 
     # Kahn's topological sort for acyclicity
     q = deque(sorted(tid for tid, deg in indegree.items() if deg == 0))
@@ -192,8 +203,13 @@ def validate_kairon_paths(tickets: list[dict], errors: list[str]) -> None:
     print(f"PASS: Verified {checked} Kairon path references against /tmp/kairon-src")
 
 
+def _status_slug(status: str) -> str:
+    return re.sub(r"[^a-z0-9]+", "-", status.lower()).strip("-")
+
+
 def validate_generated_views(data: dict, errors: list[str]) -> None:
     tickets = data["tickets"]
+    by_id = {t["id"]: t for t in tickets}
     md_files = sorted(TICKETS_DIR.glob("*.md"))
     if len(md_files) != len(tickets):
         fail(errors, f"Expected {len(tickets)} markdown tickets, found {len(md_files)}")
@@ -201,6 +217,14 @@ def validate_generated_views(data: dict, errors: list[str]) -> None:
     expected_ids = {t["id"] for t in tickets}
     if ids_in_md != expected_ids:
         fail(errors, f"Markdown ticket IDs mismatch: {sorted(expected_ids ^ ids_in_md)}")
+    for md_file in md_files:
+        parts = md_file.name.split("-", 2)
+        tid = f"{parts[0]}-{parts[1]}"
+        if tid in by_id:
+            md_text = md_file.read_text(encoding="utf-8")
+            expected_line = f'status: "{by_id[tid]["status"]}"'
+            if expected_line not in md_text:
+                fail(errors, f"Markdown ticket {md_file.name} status drift (expected {expected_line})")
 
     if not BOARD_MD.exists():
         fail(errors, "Missing kanban/BOARD.md")
@@ -209,6 +233,17 @@ def validate_generated_views(data: dict, errors: list[str]) -> None:
         for t in tickets:
             if t["id"] not in board_text:
                 fail(errors, f"BOARD.md missing {t['id']}")
+        col_checks = [
+            ("Ready", sum(1 for t in tickets if t["status"] == "Ready")),
+            ("Backlog (Blocked)", sum(1 for t in tickets if t["status"] == "Backlog")),
+            ("In Progress", sum(1 for t in tickets if t["status"] == "In Progress")),
+            ("Handoff Tray (QA)", sum(1 for t in tickets if t["status"] == "Handoff Tray")),
+            ("Done", sum(1 for t in tickets if t["status"] == "Done")),
+        ]
+        for col_label, count in col_checks:
+            marker = f"| {col_label} | {count} |"
+            if marker not in board_text:
+                fail(errors, f"BOARD.md column count drift (missing '{marker}')")
 
     if not CSV_PATH.exists():
         fail(errors, "Missing kanban/exports/kanban_tickets.csv")
@@ -217,20 +252,43 @@ def validate_generated_views(data: dict, errors: list[str]) -> None:
             rows = list(csv.DictReader(fh))
         if len(rows) != len(tickets):
             fail(errors, f"CSV row count {len(rows)} != {len(tickets)}")
+        for row in rows:
+            tid = row.get("ID", "")
+            if tid in by_id:
+                t = by_id[tid]
+                if row.get("Status") != t["status"]:
+                    fail(errors, f"CSV status drift for {tid}: got {row.get('Status')}, expected {t['status']}")
+                if row.get("Depends On") != ", ".join(t["depends_on"]):
+                    fail(errors, f"CSV depends_on drift for {tid}")
+                if row.get("Blocks") != ", ".join(t["blocks"]):
+                    fail(errors, f"CSV blocks drift for {tid}")
 
     if not GH_SEED_PATH.exists():
         fail(errors, "Missing kanban/exports/github_seed.json")
     else:
         seed = json.loads(GH_SEED_PATH.read_text(encoding="utf-8"))
-        if len(seed["labels"]) != 19:
-            fail(errors, f"github_seed.json label count wrong: labels={len(seed['labels'])} expected=19")
+        if len(seed["labels"]) != 22:
+            fail(errors, f"github_seed.json label count wrong: labels={len(seed['labels'])} expected=22")
+        defined_labels = {lbl["name"] for lbl in seed["labels"]}
         for lbl in seed["labels"]:
             desc = lbl.get("description", "")
             if len(desc) > 100:
                 fail(errors, f"github_seed.json label '{lbl.get('name')}' description exceeds 100 chars ({len(desc)})")
         if len(seed["milestones"]) != 7 or len(seed["issues"]) != 34:
             fail(errors, f"github_seed.json counts wrong: milestones={len(seed['milestones'])} issues={len(seed['issues'])}")
-    if not any("markdown" in e or "BOARD" in e or "CSV" in e or "github_seed" in e for e in errors):
+        for issue in seed["issues"]:
+            tid = issue.get("id", "")
+            for lbl in issue.get("labels", []):
+                if lbl not in defined_labels:
+                    fail(errors, f"github_seed.json issue {tid} uses undefined label '{lbl}'")
+            if tid in by_id:
+                t = by_id[tid]
+                expected_status_lbl = f"status:{_status_slug(t['status'])}"
+                if expected_status_lbl not in issue.get("labels", []):
+                    fail(errors, f"github_seed.json status label drift for {tid}: expected {expected_status_lbl}")
+                if issue.get("depends_on") != t["depends_on"] or issue.get("blocks") != t["blocks"]:
+                    fail(errors, f"github_seed.json dependency drift for {tid}")
+    if not any("markdown" in e.lower() or "BOARD" in e or "CSV" in e or "github_seed" in e for e in errors):
         print("PASS: All generated views synced (34 .md tickets, BOARD.md, CSV, github_seed.json)")
 
 

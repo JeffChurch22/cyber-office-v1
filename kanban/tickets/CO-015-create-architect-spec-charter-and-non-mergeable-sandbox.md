@@ -11,14 +11,14 @@ agy_model: "gemini-4-carbon-high"
 estimate_pts: 3
 kairon_action: "adapt"
 kairon_paths: ["cmd/kairon/templates/kiro/agents/architect.json", "cmd/kairon/templates/kiro/agents/architect-prompt.md", "internal/guard/structural.go", ".kairon/specs"]
-depends_on: ["CO-012"]
+depends_on: ["CO-009", "CO-012"]
 blocks: []
 ---
 
 # CO-015: Create Architect / Spec Charter and Non-Mergeable Sandbox
 
 **Owner:** Architect | **Model:** `gemini-4-carbon-high` | **Size:** 3 pts  
-**Depends on:** `CO-012` | **Unblocks:** None
+**Depends on:** `CO-009`, `CO-012` | **Unblocks:** None
 
 ## What we're building
 

@@ -48,6 +48,21 @@
       "description": "Blocked by upstream dependencies"
     },
     {
+      "name": "status:in-progress",
+      "color": "FBCA04",
+      "description": "Actively being implemented"
+    },
+    {
+      "name": "status:handoff-tray",
+      "color": "5319E7",
+      "description": "Submitted to QA Handoff Tray"
+    },
+    {
+      "name": "status:done",
+      "color": "1A7F37",
+      "description": "Merged to main"
+    },
+    {
       "name": "kairon:reuse",
       "color": "006B75",
       "description": "Reuses jbrinkman/kairon directly"
@@ -144,7 +159,7 @@
         "cyber-office-v1",
         "priority:P0",
         "class:Standard",
-        "status:ready",
+        "status:done",
         "kairon:reuse",
         "dept:platform-harness"
       ],
@@ -166,7 +181,7 @@
         "cyber-office-v1",
         "priority:P0",
         "class:Architectural",
-        "status:backlog",
+        "status:done",
         "kairon:adapt",
         "dept:platform-harness"
       ],
@@ -189,7 +204,7 @@
         "cyber-office-v1",
         "priority:P0",
         "class:Architectural",
-        "status:backlog",
+        "status:done",
         "kairon:adapt",
         "dept:platform-harness"
       ],
@@ -211,7 +226,7 @@
         "cyber-office-v1",
         "priority:P0",
         "class:Architectural",
-        "status:backlog",
+        "status:done",
         "kairon:adapt",
         "dept:platform-harness"
       ],
@@ -233,7 +248,7 @@
         "cyber-office-v1",
         "priority:P0",
         "class:Standard",
-        "status:backlog",
+        "status:done",
         "kairon:adapt",
         "dept:platform-harness"
       ],
@@ -256,7 +271,7 @@
         "cyber-office-v1",
         "priority:P1",
         "class:Standard",
-        "status:backlog",
+        "status:done",
         "kairon:extend",
         "dept:platform-harness"
       ],
@@ -277,7 +292,7 @@
         "cyber-office-v1",
         "priority:P0",
         "class:Architectural",
-        "status:backlog",
+        "status:done",
         "kairon:net_new",
         "dept:governance-state"
       ],
@@ -302,7 +317,7 @@
         "cyber-office-v1",
         "priority:P0",
         "class:Architectural",
-        "status:backlog",
+        "status:done",
         "kairon:extend",
         "dept:governance-state"
       ],
@@ -327,7 +342,7 @@
         "cyber-office-v1",
         "priority:P0",
         "class:Standard",
-        "status:backlog",
+        "status:ready",
         "kairon:extend",
         "dept:governance-state"
       ],
@@ -336,10 +351,11 @@
       ],
       "blocks": [
         "CO-014",
+        "CO-015",
         "CO-018",
         "CO-021"
       ],
-      "body": "**Owner:** Backend Lead | **Model:** `gemini-4-neon-medium` | **Size:** 5 pts  \n**Depends on:** `CO-008` | **Unblocks:** `CO-014`, `CO-018`, `CO-021`\n\n## What we're building\n\nMake code handoffs safe and tamper-proof using Git worktrees (extra checkouts of the same repo). Builders submit a clean branch and `handoff.yaml`, QA tests that exact commit, and merging only works after QA passes or the CEO logs an override.\n\n## How it works\n\nCreate `internal/handoff/` wrapping Kairon's `worktree-create.sh` and `worktree-merge.sh`. `Submit()` checks for a clean working tree, confirms it builds on `base_git_sha`, writes `handoff.yaml` (`ticket_id`, `base_git_sha`, `head_sha`, `spec_version`, `qa_check_cmd`, `staged_artifact_or_url`, `diff_stat`) to `.office/handoff/<ticket>/`, and adds a `handoffs` row. `PrepareQAWorktree(handoffID)` checks out that exact `head_sha` (detached) in a fresh worktree. `MergeIfApproved(ticketID)` refuses to merge to `base_branch` unless `qa_verdicts` shows `PASS` for that exact `head_sha` (or `ceo_overrides` logs an override for that `head_sha`).\n\n## Existing code to build on\n\n- `.kairon/scripts/worktree-create.sh`\n- `.kairon/scripts/worktree-merge.sh`\n- `cmd/kairon/templates/kairon/scripts/worktree-create.sh`\n- `cmd/kairon/templates/kairon/scripts/worktree-merge.sh`\n\n## Done when\n\n- [ ] Dirty working trees or missing `handoff.yaml` fields fail `Submit()` before touching the Handoff Tray.\n- [ ] `MergeIfApproved` rejects branches with no verdict, a `FAIL`, or a `PASS` from an older `head_sha`.\n- [ ] A CEO override only works when `actor == \"ceo\"` and logs the reason and `head_sha`.\n- [ ] Leftover worktrees from crashed processes clean up safely without deleting `handoff.yaml` history.\n\n## How to test\n\nRun `go test -race ./internal/handoff/...` against a temp local bare Git repo. Confirm stale-SHA rejection, QA `PASS` merge, and CEO override logging.\n\n<details>\n<summary>Vision notes</summary>\n\n- Dec 21 #1 (Handoff tray)\n- Dec 21 #16 (QA defines done; no LLM holds merge button)\n</details>\n",
+      "body": "**Owner:** Backend Lead | **Model:** `gemini-4-neon-medium` | **Size:** 5 pts  \n**Depends on:** `CO-008` | **Unblocks:** `CO-014`, `CO-015`, `CO-018`, `CO-021`\n\n## What we're building\n\nMake code handoffs safe and tamper-proof using Git worktrees (extra checkouts of the same repo). Builders submit a clean branch and `handoff.yaml`, QA tests that exact commit, and merging only works after QA passes or the CEO logs an override.\n\n## How it works\n\nCreate `internal/handoff/` wrapping Kairon's `worktree-create.sh` and `worktree-merge.sh`. `Submit()` checks for a clean working tree, confirms it builds on `base_git_sha`, writes `handoff.yaml` (`ticket_id`, `base_git_sha`, `head_sha`, `spec_version`, `qa_check_cmd`, `staged_artifact_or_url`, `diff_stat`) to `.office/handoff/<ticket>/`, and adds a `handoffs` row. `PrepareQAWorktree(handoffID)` checks out that exact `head_sha` (detached) in a fresh worktree. `MergeIfApproved(ticketID)` refuses to merge to `base_branch` unless `qa_verdicts` shows `PASS` for that exact `head_sha` (or `ceo_overrides` logs an override for that `head_sha`).\n\n## Existing code to build on\n\n- `.kairon/scripts/worktree-create.sh`\n- `.kairon/scripts/worktree-merge.sh`\n- `cmd/kairon/templates/kairon/scripts/worktree-create.sh`\n- `cmd/kairon/templates/kairon/scripts/worktree-merge.sh`\n\n## Done when\n\n- [ ] Dirty working trees or missing `handoff.yaml` fields fail `Submit()` before touching the Handoff Tray.\n- [ ] `MergeIfApproved` rejects branches with no verdict, a `FAIL`, or a `PASS` from an older `head_sha`.\n- [ ] A CEO override only works when `actor == \"ceo\"` and logs the reason and `head_sha`.\n- [ ] Leftover worktrees from crashed processes clean up safely without deleting `handoff.yaml` history.\n\n## How to test\n\nRun `go test -race ./internal/handoff/...` against a temp local bare Git repo. Confirm stale-SHA rejection, QA `PASS` merge, and CEO override logging.\n\n<details>\n<summary>Vision notes</summary>\n\n- Dec 21 #1 (Handoff tray)\n- Dec 21 #16 (QA defines done; no LLM holds merge button)\n</details>\n",
       "ticket_file": "kanban/tickets/CO-009-build-git-handoff-tray-and-qa-gated-merge-service.md"
     },
     {
@@ -350,7 +366,7 @@
         "cyber-office-v1",
         "priority:P1",
         "class:Standard",
-        "status:backlog",
+        "status:ready",
         "kairon:net_new",
         "dept:governance-state"
       ],
@@ -371,7 +387,7 @@
         "cyber-office-v1",
         "priority:P1",
         "class:Standard",
-        "status:backlog",
+        "status:ready",
         "kairon:net_new",
         "dept:governance-state"
       ],
@@ -393,7 +409,7 @@
         "cyber-office-v1",
         "priority:P0",
         "class:Architectural",
-        "status:backlog",
+        "status:ready",
         "kairon:adapt",
         "dept:charters-audit-firm"
       ],
@@ -470,10 +486,11 @@
         "dept:charters-audit-firm"
       ],
       "depends_on": [
+        "CO-009",
         "CO-012"
       ],
       "blocks": [],
-      "body": "**Owner:** Architect | **Model:** `gemini-4-carbon-high` | **Size:** 3 pts  \n**Depends on:** `CO-012` | **Unblocks:** None\n\n## What we're building\n\nTurn Kairon's `architect` agent into the Architect / Spec charter that owns specs, contracts, and design notes. It can build throwaway prototypes in a locked folder, but it cannot assign tickets or merge code.\n\n## How it works\n\nAdd `charters/architect/charter.yaml` and prompt. Allow writes only in `.kairon/specs/`, `docs/adr/`, personal desk (drafts and rejected ideas), and `.office/prototypes/<ticket>/` (non-mergeable; blocked by `internal/handoff`). Scale spec size to the ticket: `Trivial` skips specs, `Standard` gets a short contract, and `Architectural` gets a full ADR. Add 3 `gemini-helium-low` helpers: `tradeoff_comparer`, `spec_gap_checker`, and `contract_consistency_checker`. Editing a published spec after coding starts bumps `spec_version` and posts an announcement event on linked cards.\n\n## Existing code to build on\n\n- `cmd/kairon/templates/kiro/agents/architect.json`\n- `cmd/kairon/templates/kiro/agents/architect-prompt.md`\n- `internal/guard/structural.go`\n- `.kairon/specs`\n\n## Done when\n\n- [ ] Architect cannot assign tickets, merge code, or write outside specs, ADR, prototype, or desk paths.\n- [ ] `internal/handoff` rejects any branch that includes files under `.office/prototypes/`.\n- [ ] Editing a spec after build start bumps `spec_version` and emits `spec.updated` on linked cards.\n- [ ] All 3 helpers validate JSON output through `internal/guard/structural.go`.\n\n## How to test\n\nRun `go test -race ./internal/charter/... ./internal/guard/... ./internal/handoff/... -run 'Architect|Prototype|Spec'`. All checks pass.\n\n<details>\n<summary>Vision notes</summary>\n\n- Dec 21 #17 (Architect / Spec charter \u2014 approved by Jeff)\n</details>\n",
+      "body": "**Owner:** Architect | **Model:** `gemini-4-carbon-high` | **Size:** 3 pts  \n**Depends on:** `CO-009`, `CO-012` | **Unblocks:** None\n\n## What we're building\n\nTurn Kairon's `architect` agent into the Architect / Spec charter that owns specs, contracts, and design notes. It can build throwaway prototypes in a locked folder, but it cannot assign tickets or merge code.\n\n## How it works\n\nAdd `charters/architect/charter.yaml` and prompt. Allow writes only in `.kairon/specs/`, `docs/adr/`, personal desk (drafts and rejected ideas), and `.office/prototypes/<ticket>/` (non-mergeable; blocked by `internal/handoff`). Scale spec size to the ticket: `Trivial` skips specs, `Standard` gets a short contract, and `Architectural` gets a full ADR. Add 3 `gemini-helium-low` helpers: `tradeoff_comparer`, `spec_gap_checker`, and `contract_consistency_checker`. Editing a published spec after coding starts bumps `spec_version` and posts an announcement event on linked cards.\n\n## Existing code to build on\n\n- `cmd/kairon/templates/kiro/agents/architect.json`\n- `cmd/kairon/templates/kiro/agents/architect-prompt.md`\n- `internal/guard/structural.go`\n- `.kairon/specs`\n\n## Done when\n\n- [ ] Architect cannot assign tickets, merge code, or write outside specs, ADR, prototype, or desk paths.\n- [ ] `internal/handoff` rejects any branch that includes files under `.office/prototypes/`.\n- [ ] Editing a spec after build start bumps `spec_version` and emits `spec.updated` on linked cards.\n- [ ] All 3 helpers validate JSON output through `internal/guard/structural.go`.\n\n## How to test\n\nRun `go test -race ./internal/charter/... ./internal/guard/... ./internal/handoff/... -run 'Architect|Prototype|Spec'`. All checks pass.\n\n<details>\n<summary>Vision notes</summary>\n\n- Dec 21 #17 (Architect / Spec charter \u2014 approved by Jeff)\n</details>\n",
       "ticket_file": "kanban/tickets/CO-015-create-architect-spec-charter-and-non-mergeable-sandbox.md"
     },
     {

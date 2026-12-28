@@ -39,6 +39,10 @@ dist/
 .office/desks/
 .office/handoff/
 .office/logs/
+.office/verdicts/
+.office/audits/
+.office/hotdesk/
+.office/prototypes/
 .office/office.db
 *.db-wal
 *.db-shm
