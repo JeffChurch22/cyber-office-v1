@@ -173,6 +173,13 @@ def load_qa_verdicts(verdicts_dir: Path) -> dict[str, bool]:
     return by_sha
 
 
+def unwrap_broker_response(payload: Any) -> Any:
+    """Unwrap co_github.py api envelope {'body': ..., 'status': ...} when present."""
+    if isinstance(payload, dict) and "status" in payload and "body" in payload:
+        return payload["body"]
+    return payload
+
+
 def broker_api_get(broker: Path, seat: str, endpoint: str) -> Any:
     proc = subprocess.run(
         [sys.executable, str(broker), "api", seat, "GET", endpoint],
@@ -182,7 +189,7 @@ def broker_api_get(broker: Path, seat: str, endpoint: str) -> Any:
     )
     if proc.returncode != 0:
         raise RuntimeError(f"Broker GET {endpoint} failed ({proc.returncode}): {proc.stderr.strip()}")
-    return json.loads(proc.stdout)
+    return unwrap_broker_response(json.loads(proc.stdout))
 
 
 def broker_post_comment(broker: Path, seat: str, repo: str, pr_number: int, body: str) -> None:

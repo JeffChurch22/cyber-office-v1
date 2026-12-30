@@ -94,6 +94,12 @@ class ReviewGateTests(unittest.TestCase):
         res = rg.evaluate_pr_state(45, self.sha, self.pushed, reviews, now=self.pushed + timedelta(minutes=30), qa_passed=True, writeup_posted=True)
         self.assertEqual(res["state"], "READY_TO_MERGE")
 
+    def test_unwrap_broker_response_handles_envelope_and_raw(self) -> None:
+        wrapped = {"status": 200, "body": [{"number": 45}]}
+        self.assertEqual(rg.unwrap_broker_response(wrapped), [{"number": 45}])
+        raw = [{"number": 48}]
+        self.assertEqual(rg.unwrap_broker_response(raw), raw)
+
     def test_alert_state_roundtrip(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             state_file = Path(tmp) / "alerts.json"
