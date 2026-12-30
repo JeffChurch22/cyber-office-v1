@@ -175,12 +175,21 @@ canonicalize_dir() {
 worktree_exists_exact() {
     local expected="$1"
     local entry=""
+    local list_file=""
+    local rc=1
+    list_file=$(mktemp) || return 2
+    if ! git worktree list --porcelain -z >"$list_file" 2>/dev/null; then
+        rm -f "$list_file"
+        return 2
+    fi
     while IFS= read -r -d '' entry; do
         if [ "$entry" = "worktree ${expected}" ]; then
-            return 0
+            rc=0
+            break
         fi
-    done < <(git worktree list --porcelain -z 2>/dev/null)
-    return 1
+    done <"$list_file"
+    rm -f "$list_file"
+    return "$rc"
 }
 
 SPEC_NAME=$1
@@ -206,14 +215,22 @@ esac
 
 # Idempotency: if worktree already exists, either refuse (when opt-in guard
 # KAIRON_REFUSE_EXISTING_BRANCH=1 is set) or print path and exit 0
-if [ -d "$WORKTREE_PATH" ] && worktree_exists_exact "$FULL_WORKTREE_PATH"; then
-    if [ "${KAIRON_REFUSE_EXISTING_BRANCH:-0}" = "1" ]; then
-        echo -e "${RED}Error: Worktree ${WORKTREE_PATH} already exists; refusing to overwrite.${NC}" >&2
+if [ -d "$WORKTREE_PATH" ]; then
+    WT_EXISTS_RC=0
+    worktree_exists_exact "$FULL_WORKTREE_PATH" || WT_EXISTS_RC=$?
+    if [ "$WT_EXISTS_RC" -eq 2 ]; then
+        echo -e "${RED}Error: Failed to list registered Git worktrees; refusing to continue.${NC}" >&2
         exit 1
     fi
-    echo -e "${YELLOW}Worktree already exists at ${WORKTREE_PATH}${NC}" >&2
-    echo "$FULL_WORKTREE_PATH"
-    exit 0
+    if [ "$WT_EXISTS_RC" -eq 0 ]; then
+        if [ "${KAIRON_REFUSE_EXISTING_BRANCH:-0}" = "1" ]; then
+            echo -e "${RED}Error: Worktree ${WORKTREE_PATH} already exists; refusing to overwrite.${NC}" >&2
+            exit 1
+        fi
+        echo -e "${YELLOW}Worktree already exists at ${WORKTREE_PATH}${NC}" >&2
+        echo "$FULL_WORKTREE_PATH"
+        exit 0
+    fi
 fi
 
 echo -e "${BLUE}Creating worktree for spec ${SPEC_NAME}...${NC}" >&2

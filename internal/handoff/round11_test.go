@@ -31,8 +31,10 @@ func TestAbortInProgressMerge_RefusedMergePreservesStagedEdits(t *testing.T) {
 		t.Fatalf("git add: %v (%s)", err, stderr)
 	}
 
-	if err := f.svc.abortInProgressMerge(ctx, preMergeHead, false); err != nil {
-		t.Fatalf("abortInProgressMerge(allowNoMergeHeadReset=false): %v", err)
+	if err := f.svc.abortInProgressMerge(ctx, preMergeHead, false); err == nil {
+		t.Fatal("expected manual recovery error when tracked/staged changes exist without MERGE_HEAD")
+	} else if !strings.Contains(err.Error(), "manual recovery") {
+		t.Fatalf("expected manual recovery notice, got: %v", err)
 	}
 
 	got, err := os.ReadFile(stagedPath)

@@ -1418,7 +1418,10 @@ func (s *Service) MergeIfApproved(ctx context.Context, ticketID string, opts ...
 			if lostErr := getRenewLoss(); lostErr != nil {
 				return MergeResult{}, releaseRepoAndClaim(lostErr)
 			}
-			return MergeResult{}, releaseRepoAndClaim(fmt.Errorf("%w: branch %q not found (%s)", ErrWorktreeNotFound, branchName, strings.TrimSpace(branchErr)))
+			if ctx != nil && ctx.Err() != nil {
+				return MergeResult{}, releaseRepoAndClaim(ctx.Err())
+			}
+			return MergeResult{}, releaseRepoAndClaim(fmt.Errorf("%w: branch %q not found (%s): %w", ErrWorktreeNotFound, branchName, strings.TrimSpace(branchErr), err))
 		}
 		branchHead := strings.TrimSpace(branchOut)
 		if branchHead != active.HeadSHA {
@@ -1487,11 +1490,12 @@ func (s *Service) MergeIfApproved(ctx context.Context, ticketID string, opts ...
 		mergeOut, mergeErr, err := s.runScript(mergeExecCtx, "worktree-merge.sh", extraEnv, ticketID)
 		if err != nil {
 			// A canceled/killed worktree-merge.sh cannot run its own `git merge --abort`.
-			// Clean up any in-progress merge while the repo lock is still held so
-			// later merges are not blocked by MERGE_HEAD/conflict files. Only allow
-			// the no-MERGE_HEAD reset when mergeExecCtx was canceled (e.g., killed
-			// during pre-merge-commit hook or claim loss), never on ordinary Git refusals.
-			abortErr := s.abortInProgressMerge(ctx, preMergeHead, mergeExecCtx.Err() != nil)
+			// Clean up any in-progress merge (MERGE_HEAD present) while the repo lock is
+			// still held so later merges are not blocked. When MERGE_HEAD is absent we
+			// cannot prove the merge created dirty/staged edits (even on cancel), so
+			// always pass allowNoMergeHeadReset=false to preserve edits and report that
+			// manual recovery is needed.
+			abortErr := s.abortInProgressMerge(ctx, preMergeHead, false)
 			var retErr error
 			if lostErr := getRenewLoss(); lostErr != nil {
 				retErr = lostErr

@@ -218,19 +218,21 @@ func (s *Service) abortInProgressMerge(parentCtx context.Context, preMergeHead s
 		return fmt.Errorf("handoff: inspect MERGE_HEAD %q: %w", mergeHeadPath, mergeHeadStatErr)
 	}
 
-	// MERGE_HEAD is absent. Only reset when the merge execution itself was
-	// canceled/killed (e.g., during a pre-merge-commit hook before MERGE_HEAD
-	// was written). Ordinary Git refusals must preserve staged user edits.
-	if !allowNoMergeHeadReset || preMergeHead == "" {
-		return nil
-	}
-
+	// MERGE_HEAD is absent. Check whether tracked/staged changes exist.
 	statusOut, statusErr, err := s.runGit(cleanCtx, s.repoRoot, nil, "status", "--porcelain", "--untracked-files=no")
 	if err != nil {
 		return fmt.Errorf("handoff: check repo status during merge cleanup: %w (%s)", err, strings.TrimSpace(statusErr))
 	}
 	if strings.TrimSpace(statusOut) == "" {
 		return nil
+	}
+
+	// Without MERGE_HEAD we cannot prove the merge created these dirty/staged
+	// files (e.g., another actor may have staged edits after checkRepoRootClean
+	// and before git merge started). Never reset unless a caller explicitly
+	// opts in via allowNoMergeHeadReset.
+	if !allowNoMergeHeadReset || preMergeHead == "" {
+		return fmt.Errorf("handoff: merge cleanup skipped: tracked/staged changes exist without MERGE_HEAD; preserving edits for manual recovery")
 	}
 
 	headOut, headErr, err := s.runGit(cleanCtx, s.repoRoot, nil, "rev-parse", "--verify", "--quiet", "HEAD^{commit}")
