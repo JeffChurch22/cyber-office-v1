@@ -1,8 +1,8 @@
 # Cyber Office — Starter Roster Spec
 
 **Date:** December 26, 2026
-**Status:** Draft for Jeff's approval. Anything marked **[PROPOSED]** goes beyond what Jeff has already decided and needs his ruling before it becomes a rule.
-**Repo context:** `JeffChurch22/cyber-office-v1` (this spec does not change the repo)
+**Status:** Draft for Jeff's approval and iteration (NOT yet ratified as final). Anything marked **[PROPOSED]** or listed in **Open questions** goes beyond what Jeff has already decided and must not be encoded as a settled rule in `CO-012` until Jeff rules.
+**Repo context:** `JeffChurch22/cyber-office-v1` (this spec does not change runtime code)
 
 ## What this is
 
@@ -47,8 +47,8 @@ No middle management: the chain is Jeff → Boss → leads → staff. Nobody sit
 
 Two office-wide containment mechanics govern every seat:
 
-- **Three-Way Territory (`CO-008`):** File access is split into three strict zones enforced by real path resolution (blocking symlink escapes): (1) **Personal desks** (`.office/desks/<seat>/`) — read/write by the seat owner, read-only by Boss/Jeff/Auditors, and **blocked for peers and QA**; (2) **Ticket worktrees** (`.worktrees/<ticket>/`) — git checkouts restricted to the owning department/brief's allowed paths; (3) **Handoff Tray** (`.office/handoff/<ticket>/`) — locked `handoff.yaml` + exact commit hash (`head_sha`) submitted by a Lead or Contractor, read-only for QA, immutable after submission (`CO-009`).
-- **CEO Knock Gate & Debt Ledger (`CO-017`):** Routine escalations go through the Boss. Direct knocks on Jeff's office door draw from an agent's slowly replenishing **knock budget**: `normal` knocks cost 1 knock (refunded if Jeff waves it in and acts on it, auto-bounced to Boss if over budget); `boss_is_problem`, `blocked_on_ceo`, and `big_idea` are free upfront (but false emergencies incur a **2× knock debt** carried across cycles, and repeated bounces trigger an automatic `'Boss has a word'` coaching task visible to Auditors); `safety_ethics` knocks are **always free and never blocked**, even when an agent has negative knock debt.
+- **Three-Way Territory (`CO-008`):** File access is split into three strict zones enforced by real path resolution (blocking symlink escapes): (1) **Personal desks** (`.office/desks/<seat>/`) — read/write by the seat owner, read-only by Boss/Jeff/Auditors **except unlocked auditor drafts (which are hidden from Boss and from Fresh-Eyes until hash-locked, `CO-022` — follow-up guard update needed for `internal/territory/guard.go` lines 248–251)**, and **blocked for peers and QA**; (2) **Ticket worktrees** (`.worktrees/<ticket>/`) — git checkouts restricted to the owning department/brief's allowed paths; (3) **Handoff Tray** (`.office/handoff/<ticket>/`) — locked `handoff.yaml` + exact commit hash (`head_sha`) submitted by a Lead or Contractor, read-only for QA, immutable after submission (`CO-009`).
+- **CEO Knock Gate & Debt Ledger (`CO-017`):** Routine escalations go through the Boss. Direct knocks on Jeff's office door draw from an agent's slowly replenishing **knock budget**: `normal` knocks cost 1 knock (refunded if Jeff waves it in and acts on it, auto-bounced to Boss if over budget); `boss_is_problem`, `blocked_on_ceo`, and `big_idea` are free upfront (but false emergencies incur a **2× knock debt** carried across cycles, and repeated bounces trigger an automatic `'Boss has a word'` coaching task visible to Boss, Jeff, and the **Persistent** Auditor — excluded from Fresh-Eyes' blind evidence view); `safety_ethics` knocks are **always free and never blocked**, even when an agent has negative knock debt. (See Contractor role below for the narrower contractor knock-category exception.)
 
 ---
 
@@ -104,7 +104,7 @@ Ticket reference: CO-013 (boss orchestrator charter, `krew-lead`).
 - **Escalation:** Flags drift and scope questions to the boss; boss takes scope/cost to Jeff.
 - **Audit/logging:** Every split, re-order, and drift flag logged with before/after ticket state.
 
-Note: the `planner-automated` agent definition does not exist until CO-012 lands. CO-012 is the machine-enforced role charter schema — the formal, computer-checked format that turns each role's rules in this spec into enforceable agent definitions.
+Note: `.kiro/agents/planner-automated.json` and `cmd/kairon/templates/kiro/agents/planner-automated.json` already define `planner-automated`. CO-012 (the machine-enforced role charter schema — the formal, computer-checked format that turns each role's rules in this spec into enforceable agent definitions) and the Planner charter will **adapt or replace** that existing definition rather than creating it from scratch.
 
 ### 3. Architect
 
@@ -142,13 +142,13 @@ Ticket reference: CO-014 (QA verifier charter, un-overrulable veto).
 
 - **Purpose:** Own frontend work (what the user sees and touches). Take assigned tickets, split them into scoped chunks, spawn sub-agents/staff to build them, review what comes back.
 - **Model:** Neon, high thinking for splitting and review; medium for routine coordination **[PROPOSED]**.
-- **Tools:** Code read/write in frontend areas, test/build runners, board read/comment, sub-agent spawning.
+- **Tools:** Code read/write in frontend areas, test/build runners, board read/comment (no manual card-move tool — status transitions are event-driven per `CO-018`: `worktree.created`, `handoff.submitted`, `qa.passed`, `qa.failed`, `merge.completed`), sub-agent spawning.
 - **File/repo access:** Write access scoped to frontend paths (`web/**`, including frontend unit tests alongside frontend code) **[PROPOSED: exact path globs set in CO-012/CO-016 charter]** and its own desk (`.office/desks/frontend-lead/`); read-only access to shared contracts/specs; no write access to backend internals or QA's `tests/**` verification suite.
 - **Can:** Split its tickets into sub-tasks; spawn and dismiss sub-agents; review and stamp `pre_review_ok` on sub-agent/staff output; submit clean worktree branches + locked `handoff.yaml` bundles to the Handoff Tray (`.office/handoff/<ticket>/`, `CO-009`) for QA and Jeff; propose spec/shared-contract changes to the architect.
-- **Cannot:** Merge. Assign work outside its department. Change scope. Grant permissions. Edit shared contracts unilaterally (`CO-016`). Approve its own work past QA.
+- **Cannot:** Merge. Assign work outside its department. Change scope. Grant permissions. Edit shared contracts unilaterally (`CO-016`). Manually move cards across columns or approve its own work past QA.
 - **Reports to:** Boss. **Spawned by:** Nobody — permanent seat.
 - **Sub-agents:** Yes — core mechanic. Each sub-agent gets one bounded brief, Helium model, access scoped to the files its chunk needs, and is dismissed when the chunk returns. Chain depth is capped at `Boss → Lead → Staff/Helper`; sub-agents cannot spawn their own sub-agents (`CO-016`).
-- **Board interaction:** Works from the frontend department board; updates ticket status and submits Handoff Tray bundles (pull requests).
+- **Board interaction:** Works from the frontend department board; posts comments and emits workflow events (such as `worktree.created` and `handoff.submitted`) that move ticket status automatically per `CO-018` (never past QA).
 - **Escalation:** Blocked or scope questions → boss. Design questions → architect via boss **[PROPOSED: direct lead↔architect talk allowed, decisions logged]**.
 - **Audit/logging:** Splits, spawns, reviews, and pull requests logged against the ticket.
 
@@ -160,13 +160,13 @@ Same shape as Frontend Lead, mirrored:
 
 - **Purpose:** Own backend work (data, logic, services behind the scenes). Split tickets, spawn sub-agents/staff, review output.
 - **Model:** Neon, high thinking for splitting/review.
-- **Tools:** Code read/write in backend areas, test/build runners, board read/comment, sub-agent spawning.
-- **File/repo access:** Write access scoped to backend paths (`cmd/**`, `internal/**`, including backend unit tests alongside Go packages) plus root build/CI files (`go.mod`, `go.sum`, `package.json`, `Taskfile.yml`, CI workflows) **[PROPOSED: exact path globs set in CO-012/CO-016 charter]** and its own desk (`.office/desks/backend-lead/`); read-only access to shared contracts/specs (`CO-016`); no write access to frontend internals (`web/**`) or QA's `tests/**` verification suite.
+- **Tools:** Code read/write in backend areas, test/build runners, board read/comment (no manual card-move tool — status transitions are event-driven per `CO-018`: `worktree.created`, `handoff.submitted`, `qa.passed`, `qa.failed`, `merge.completed`), sub-agent spawning.
+- **File/repo access:** Write access scoped to backend paths (`cmd/**`, `internal/**`, including backend unit tests alongside Go packages) plus root build/release files (`go.mod`, `go.sum`, `Taskfile.yml`, and root `package.json` — which currently holds `semantic-release` dev dependencies only, not frontend app code) **[PROPOSED: exact path globs set in CO-012/CO-016 charter]** and its own desk (`.office/desks/backend-lead/`); read-only access to shared contracts/specs (`CO-016`); no write access to frontend internals (`web/**`) or QA's `tests/**` verification suite. **CI workflow files (`.github/workflows/**`, which do not exist in the repo yet) are NOT bundled in default Backend Lead write access** — workflow edits are a supply-chain privilege requiring separate, explicit Jeff-approved scope.
 - **Can:** Split its tickets into sub-tasks; spawn and dismiss sub-agents; review and stamp `pre_review_ok` on sub-agent/staff output; resolve pre-merge branch conflicts **[PROPOSED]**; submit clean worktree branches + locked `handoff.yaml` bundles to the Handoff Tray (`CO-009`) for QA and Jeff; propose spec/shared-contract changes to the architect.
-- **Cannot:** Merge. Assign work outside its department. Change scope. Grant permissions. Edit shared contracts unilaterally (`CO-016`). Approve its own work past QA.
+- **Cannot:** Merge. Assign work outside its department. Change scope. Grant permissions. Edit shared contracts unilaterally (`CO-016`). Edit CI workflows without separate explicit approval. Manually move cards across columns or approve its own work past QA.
 - **Reports to:** Boss. **Spawned by:** Nobody — permanent seat.
 - **Sub-agents:** Yes — same rules as Frontend Lead: one bounded brief each, Helium model, access scoped to the chunk, dismissed on return, 3-level depth cap (`Boss → Lead → Staff/Helper`), no spawning their own sub-agents (`CO-016`).
-- **Board interaction:** Works from the backend department board; updates ticket status and submits Handoff Tray bundles (pull requests).
+- **Board interaction:** Works from the backend department board; posts comments and emits workflow events (such as `worktree.created` and `handoff.submitted`) that move ticket status automatically per `CO-018` (never past QA).
 - **Escalation:** Blocked or scope questions → boss. Design/contract questions → architect via boss **[PROPOSED: direct lead↔architect talk allowed, decisions logged]**.
 - **Audit/logging:** Splits, spawns, reviews, and Handoff Tray submissions logged against the ticket.
 - Cross-boundary changes (a ticket needing both sides) get split by the planner into linked frontend/backend tickets rather than one lead reaching into the other's paths **[PROPOSED]**.
@@ -183,7 +183,7 @@ Ticket reference: CO-016.
 - **Cannot:** Take tickets directly from the board. Spawn sub-agents **[PROPOSED]**. Merge. Change scope. Review their own work as the final check (lead reviews, QA verifies).
 - **Reports to:** Their department lead. **Spawned by:** Nobody — permanent seats. **[PROPOSED: how many staff per department at start]**
 - **Sub-agents:** Staff do not spawn sub-agents **[PROPOSED]**. If a chunk needs splitting, the lead splits it.
-- **Board interaction:** Comment on their chunk's ticket; status moves are made by the lead **[PROPOSED]**.
+- **Board interaction:** Comment on their chunk's ticket; card status moves are event-driven per `CO-018` and triggered via the lead's review/handoff events (staff never move cards manually) **[PROPOSED]**.
 - **Escalation:** To the lead; lead to boss if needed.
 - **Audit/logging:** Work sessions, files touched, and test results logged against the ticket.
 
@@ -207,7 +207,7 @@ Ticket reference: CO-016.
 - **Tools:** The specific generation tool for their specialty, plus a ticket-scoped drop folder for outputs.
 - **File/repo access:** Hot-desk only — a temporary workspace scoped to the one ticket. No general repo access. Access is revoked when the ticket closes.
 - **Can:** Produce the requested asset(s); ask clarifying questions through the boss **[PROPOSED: boss summons, leads request]**.
-- **Cannot:** Browse the repo or other tickets. Keep access after ticket close. Merge or assign anything. Contact Jeff directly unless Jeff opens that door or the `safety_ethics` / `boss_is_problem` CEO Knock Gate (`CO-017`) applies.
+- **Cannot:** Browse the repo or other tickets. Keep access after ticket close. Merge or assign anything. Contact Jeff directly unless Jeff opens that door or an allowed knock-gate category applies — **explicit contractor exception to the office-wide CEO Knock Gate (`CO-017`):** contractors may use `safety_ethics` (always free, never blocked), `boss_is_problem` (free upfront, 2× debt on false emergency), and `CO-010` over-cap approval knocks (`blocked_on_ceo` routed through the gate), but are **exempt from `normal` and `big_idea` direct knocks** unless Jeff opens the door.
 - **Reports to:** Boss **[PROPOSED: boss summons, leads request]**. **Spawned/summoned by:** Boss **[PROPOSED]**.
 - **Sub-agents:** None.
 - **Board interaction:** See only their ticket.
@@ -250,15 +250,15 @@ Ticket reference: CO-022 (two-person outside audit firm: blind Fresh-Eyes + Retu
 
 - **Purpose:** Step 1 of the two-person Outside Audit Firm (`CO-022`). The same charter-compliance review, done **strictly blind and first**. Starts with a brand-new `conversation_id` and empty history (`prior_audits = []`) — zero prior audit IDs, dates, or assumptions about which agents are "usually fine" — and **hash-locks** its report before the Persistent ("Returning") Auditor begins.
 - **Model:** Neon, high thinking **[Griffin-recommended, pending Jeff's ruling]**. Cold review quality is the point; a weaker model skimming cold finds nothing.
-- **Tools:** Read-only access to charters, desks, boards, and logs/event history for the review scope it's handed (explicitly excluding prior audit reports and the Persistent Auditor's incident log).
-- **File/repo access:** Read-only. No writes except its hash-locked blind findings report.
+- **Tools:** Read-only access to charters, desks (excluding unlocked auditor drafts), boards, and a **filtered read-only evidence view** of logs/event history for the review scope it's handed. That filtered view explicitly **excludes** from every evidence source: (1) prior audit reports, (2) raw findings from earlier reviews, (3) the Persistent Auditor's incident log, (4) audit-origin events, (5) `'Boss has a word'` coaching tasks tied to repeat bounces, and (6) unlocked auditor drafts.
+- **File/repo access:** Read-only. No writes except its hash-locked blind findings report (drafts stay hidden from Boss and peers until hash-locked).
 - **Can:** Run first in every audit cycle from a cold start; review logged actions against charters; flag charter rules that are unclear or unenforceable as written; hash-lock its report so neither Boss nor Persistent Auditor can alter it (`CO-022`).
-- **Cannot:** Read `prior_audits` or the Persistent Auditor's incident log (`CO-022`). Change charters, assign work, discipline agents, or act on its own findings.
+- **Cannot:** Read `prior_audits`, earlier raw audit findings, audit-origin events, bounce coaching tasks, unlocked auditor drafts, or the Persistent Auditor's incident log (`CO-022`). Change charters, assign work, discipline agents, or act on its own findings.
 - **Reports to:** Feeds its hash-locked report into Step 2 (`ReconciledAuditReport`) for Boss and Jeff (with direct notification to Jeff on tripwires or Boss-implicating findings, `CO-022`). **Triggered by:** Same deterministic `scheduled`, `summoned`, and `threshold` tripwire rules as Persistent Auditor (`CO-022`); ephemeral by design — every summon starts completely fresh.
 - **Sub-agents:** None.
-- **Board interaction:** Reads boards within its review scope; writes nothing to work tickets.
+- **Board interaction:** Reads boards within its review scope (excluding `'Boss has a word'` coaching tasks); writes nothing to work tickets.
 - **Escalation:** Hash-locked findings are preserved verbatim in `ReconciledAuditReport` (and `dissent[]` if Persistent disagrees); Boss-implicating findings go straight to Jeff.
-- **Audit/logging:** Each review is hash-locked before Step 2 starts and logged with scope, evidence read, and raw findings (`CO-022`).
+- **Audit/logging:** Each review is hash-locked before Step 2 starts and logged in the audit-restricted partition (excluded from Fresh-Eyes' filtered evidence view) with scope, evidence read, and raw findings (`CO-022`).
 
 Ticket reference: CO-022.
 
@@ -291,15 +291,15 @@ Boards (Jeff-decided layout): two boards in the commons — a summary roll-up an
 | Create/split/re-order tickets | ✅ | approve/propose | in-scope split/re-order **[PROPOSED]**; propose new | propose | flag | ❌ | propose | ❌ | ❌ | ❌ | ❌ |
 | Close tickets | ✅ | ✅ **[PROPOSED]** | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ |
 | Write specs & shared contracts | ✅ | ❌ | ❌ | ✅ (`CO-015`/`CO-016`) | ❌ | ❌ | propose (read-only) | ❌ | ❌ | ❌ | ❌ |
-| Write code (real repo) | ✅ | ❌ | ❌ | ❌ (sandbox only) | ❌ (`tests/` & verdicts only) | ❌ | ✅ (own paths; Backend owns root CI/build) | ✅ (brief paths) | ✅ (brief paths) | ❌ (hot-desk only) | ❌ |
+| Write code (real repo) | ✅ | ❌ | ❌ | ❌ (sandbox only) | ❌ (`tests/` & verdicts only) | ❌ | ✅ (own paths; Backend owns root build/release files, **not** `.github/workflows/**`) | ✅ (brief paths) | ✅ (brief paths) | ❌ (hot-desk only) | ❌ |
 | Submit Handoff Tray / PR (`CO-009`) | ✅ | ❌ | ❌ | ❌ | ❌ | ❌ | ✅ (`pre_review_ok`) | via lead | ❌ | ✅ (asset drop, `CO-008`) | ❌ |
 | Independent code review & QA verdict (pass/veto) | ✅ | ❌ | ❌ | ❌ | ✅ | ❌ | ❌ (internal chunk `pre_review_ok` only) | ❌ | ❌ | ❌ | ❌ |
-| Spawn sub-agents | ✅ | helpers (`CO-013`) | ❌ (helpers **[PROPOSED]**) | helpers **[PROPOSED]** | helpers (`CO-014`) | helpers **[PROPOSED]** | ✅ (depth ≤ 3, `CO-016`) | ❌ (`CO-016`) | ❌ (`CO-016`) | ❌ | ❌ |
+| Spawn sub-agents | ✅ | `CO-013` decision helpers (non-spawning); read-only helper sub-agents **[PROPOSED]** | ❌ (helpers **[PROPOSED]**) | helpers **[PROPOSED]** | helpers (`CO-014`) | helpers **[PROPOSED]** | ✅ (depth ≤ 3, `CO-016`) | ❌ (`CO-016`) | ❌ (`CO-016`) | ❌ | ❌ |
 | Summon contractors | ✅ | ✅ **[PROPOSED]** | ❌ | ❌ | ❌ | ❌ | request | ❌ | ❌ | ❌ | ❌ |
 | Draft new agent/department charter | ✅ | ❌ | ❌ | ❌ | ❌ | ✅ (draft only) | ❌ | ❌ | ❌ | ❌ | ❌ |
 | Deploy new agent / charter change / model swap | ✅ | ❌ | ❌ | ❌ | ❌ | ❌ (drafts, never deploys) | ❌ | ❌ | ❌ | ❌ | ❌ |
 | Audit agents vs. charters (`CO-022`) | ✅ | ❌ | ❌ | ❌ | ❌ | ❌ (no grading own homework) | ❌ | ❌ | ❌ | ❌ | ✅ (Fresh-Eyes blind → Persistent; to Boss/Jeff) |
-| Write incident log | ❌ (read-only) | ❌ | ❌ | ❌ | ❌ | ❌ (read-only) | ❌ | ❌ | ❌ | ❌ | persistent only **[PROPOSED mechanics]** |
+| Write incident log | ❌ (read-only) | ❌ (read-only) | ❌ | ❌ | ❌ | ❌ (read-only) | ❌ | ❌ | ❌ | ❌ | persistent only **[PROPOSED mechanics]** |
 | Grant/change permissions | ✅ | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ |
 
 \* Leads split their own assigned tickets into chunks for staff/sub-agents; that is delegation inside a ticket, not board assignment.
@@ -346,12 +346,12 @@ Rules: Helium always over Hydrogen. Neon is the default heavy model. Carbon only
 - **CO-013** — Boss orchestrator charter (`krew-lead`) + 6 `gemini-helium-low` JSON-schema decision helpers.
 - **CO-014** — QA verifier charter (clean detached worktree, `ErrQAVetoImmutable`, logged `CEO_OVERRIDE`).
 - **CO-015** — Architect spec charter (shared contracts + non-mergeable prototype sandbox).
-- **CO-016** — Working department leads + staff tiered delegation (`Boss → Lead → Staff/Helper` depth cap). *Repo sync note:* remove `gemini-4-hydrogen-medium` from `CO-016`'s up-tier escalation ladder (`Helium → Neon → Carbon`) once this spec is ratified.
+- **CO-016** — Working department leads + staff tiered delegation (`Boss → Lead → Staff/Helper` depth cap). *Repo sync note (pending Jeff ratification):* remove `gemini-4-hydrogen-medium` from `CO-016`'s up-tier escalation ladder (`Helium → Neon → Carbon`), and update the **9 other open tickets** in `kanban/project.json` that still list `gemini-4-hydrogen-medium` or `gemini-4-hydrogen-high` (`CO-010`, `CO-011`, `CO-018`, `CO-019`, `CO-020`, `CO-024`, `CO-028`, `CO-031`, `CO-034`) plus the `Staff (Down-Tier)` role default (note: `CO-001` and `CO-006` are already `Done`).
 - **CO-017** — CEO Knock Gate, 2× false-emergency knock debt ledger, never-blocked `safety_ethics` bypass, and `'Boss has a word'` coaching trigger.
 - **CO-018** — Three-board view engine (Roll-Up, Whole Company, and Department projections).
 - **CO-021** — Shadow-replay finished tickets to evaluate new models (feeds HR and Audit model-swap evidence).
 - **CO-022** — Two-person Outside Audit Firm (blind hash-locked Fresh-Eyes first, Returning reconciliation second with preserved `dissent[]`, direct CEO tripwires).
-- **Net-new `M2` charter tickets needed on repo sync:** **Planner charter** (`charters/planner/charter.yaml`, adapting `planner-automated`) and **HR charter** (`charters/hr/charter.yaml`, draft-only bot creator & model-lifecycle tracker) do not yet have standalone `M2` tickets in `kanban/project.json`.
+- **Net-new `M2` charter tickets needed on repo sync (no GitHub issue numbers assigned yet; tracked for creation once Jeff ratifies this draft):** **Planner charter** (`charters/planner/charter.yaml`, adapting existing `planner-automated`) and **HR charter** (`charters/hr/charter.yaml`, draft-only bot creator & model-lifecycle tracker) do not yet have standalone `M2` tickets in `kanban/project.json`. Also add a guard-carveout follow-up to `CO-008` / `CO-022` so `internal/territory/guard.go` (lines 248–251) blocks `RoleBoss` from reading unlocked auditor drafts.
 
 ---
 
