@@ -473,9 +473,13 @@ func (s *Store) RevokeContractorGrantByID(ctx context.Context, grantID, actor, r
 			return ErrNotFound
 		}
 
+		updateQuery := `UPDATE contractor_grants SET status = ?, revoked_at = ?, updated_at = ? WHERE id = ? AND status = ?`
+		if reason == "worktree_setup_failed" {
+			updateQuery = `UPDATE contractor_grants SET status = ?, revoked_at = ?, updated_at = ?, worktree_path = '' WHERE id = ? AND status = ?`
+		}
 		if _, err := tx.ExecContext(
 			ctx,
-			`UPDATE contractor_grants SET status = ?, revoked_at = ?, updated_at = ? WHERE id = ? AND status = ?`,
+			updateQuery,
 			ContractorGrantRevoked, nowStr, nowStr, grantID, ContractorGrantActive,
 		); err != nil {
 			return fmt.Errorf("store: revoke contractor grant %q: %w", grantID, err)
@@ -651,6 +655,41 @@ func (s *Store) expireDueGrantsForTicketListTx(ctx context.Context, tx *sql.Tx, 
 	return due, nil
 }
 
+// RecordContractorArchivePath persists archivePath on the specific grants that
+// own the archived worktree BEFORE the worktree is removed from disk. Only
+// grants belonging to ticketID with non-empty worktree_path and empty
+// archive_path are updated.
+func (s *Store) RecordContractorArchivePath(
+	ctx context.Context,
+	ticketID string,
+	grantIDs []string,
+	archivePath string,
+) error {
+	if strings.TrimSpace(ticketID) == "" {
+		return fmt.Errorf("%w: ticket_id is required", ErrInvalidInput)
+	}
+	if strings.TrimSpace(archivePath) == "" {
+		return fmt.Errorf("%w: archive_path is required", ErrInvalidInput)
+	}
+	if len(grantIDs) == 0 {
+		return nil
+	}
+	nowStr := formatTime(s.now().UTC())
+	return s.withTx(ctx, func(tx *sql.Tx) error {
+		for _, id := range grantIDs {
+			if _, err := tx.ExecContext(
+				ctx,
+				`UPDATE contractor_grants SET archive_path = ?, updated_at = ?
+				 WHERE id = ? AND ticket_id = ? AND worktree_path != '' AND archive_path = ''`,
+				archivePath, nowStr, id, ticketID,
+			); err != nil {
+				return fmt.Errorf("store: record archive path on grant %q: %w", id, err)
+			}
+		}
+		return nil
+	})
+}
+
 // FinalizeContractorRevocation records the archive path on revoked grants and
 // appends the contractor.access_revoked event in the same transaction.
 func (s *Store) FinalizeContractorRevocation(
@@ -679,8 +718,9 @@ func (s *Store) FinalizeContractorRevocation(
 			for _, id := range grantIDs {
 				if _, err := tx.ExecContext(
 					ctx,
-					`UPDATE contractor_grants SET archive_path = ?, updated_at = ? WHERE id = ? AND worktree_path != '' AND archive_path = ''`,
-					archivePath, nowStr, id,
+					`UPDATE contractor_grants SET archive_path = ?, updated_at = ?
+					 WHERE id = ? AND ticket_id = ? AND worktree_path != '' AND archive_path = ''`,
+					archivePath, nowStr, id, ticketID,
 				); err != nil {
 					return fmt.Errorf("store: record archive path on grant %q: %w", id, err)
 				}

@@ -63,6 +63,14 @@ type RootConfiningAuthorizer interface {
 	OpenRootFor(resolved string) (*os.Root, string, error)
 }
 
+// WriteLockingAuthorizer is an optional PathAuthorizer extension that acquires
+// a write lock around WriteTextFile so concurrent revocation cannot archive
+// and remove a worktree before an authorized write commits.
+type WriteLockingAuthorizer interface {
+	PathAuthorizer
+	LockWrite(ctx context.Context, resolved string) (func(), error)
+}
+
 // PathAuthorizerFunc adapts a plain function to PathAuthorizer.
 type PathAuthorizerFunc func(ctx context.Context, op FileOp, path string) error
 

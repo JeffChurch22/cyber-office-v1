@@ -14,31 +14,44 @@ var (
 )
 
 type ticketMuEntry struct {
-	mu   sync.Mutex
+	ch   chan struct{}
 	refs int
 }
 
-// acquireTicketMutex returns a per-(wsRoot, ticketID) in-process mutex unlock
-// function, freeing the registry entry when no waiters remain.
-func acquireTicketMutex(key string) func() {
+func releaseTicketMutexRef(key string, entry *ticketMuEntry) {
+	ticketMuRegistryMu.Lock()
+	entry.refs--
+	if entry.refs == 0 {
+		delete(ticketMuRegistry, key)
+	}
+	ticketMuRegistryMu.Unlock()
+}
+
+// acquireTicketMutex acquires a cancelable per-(wsRoot, ticketID) in-process
+// lock, freeing the registry entry when no waiters remain.
+func acquireTicketMutex(ctx context.Context, key string) (func(), error) {
 	ticketMuRegistryMu.Lock()
 	entry, ok := ticketMuRegistry[key]
 	if !ok {
-		entry = &ticketMuEntry{}
+		entry = &ticketMuEntry{ch: make(chan struct{}, 1)}
 		ticketMuRegistry[key] = entry
 	}
 	entry.refs++
 	ticketMuRegistryMu.Unlock()
 
-	entry.mu.Lock()
-	return func() {
-		entry.mu.Unlock()
-		ticketMuRegistryMu.Lock()
-		entry.refs--
-		if entry.refs == 0 {
-			delete(ticketMuRegistry, key)
-		}
-		ticketMuRegistryMu.Unlock()
+	var done <-chan struct{}
+	if ctx != nil {
+		done = ctx.Done()
+	}
+	select {
+	case entry.ch <- struct{}{}:
+		return func() {
+			<-entry.ch
+			releaseTicketMutexRef(key, entry)
+		}, nil
+	case <-done:
+		releaseTicketMutexRef(key, entry)
+		return nil, ctx.Err()
 	}
 }
 
@@ -54,7 +67,10 @@ func lockTicketOperation(ctx context.Context, wsRoot, ticketID string) (func(), 
 	}
 
 	key := wsRoot + "\x00" + ticketID
-	unlockMem := acquireTicketMutex(key)
+	unlockMem, err := acquireTicketMutex(ctx, key)
+	if err != nil {
+		return nil, err
+	}
 
 	lockDir, err := ensureRealDir(wsRoot, ".office", "locks")
 	if err != nil {

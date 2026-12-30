@@ -1375,30 +1375,31 @@ func TestContractorConcurrentTwoManagers_EngageAndApproveVsRevokeOnClose(t *test
 			close(start)
 			wg.Wait()
 
-			if engErr == nil {
-				if revErr == nil {
-					// Both returned nil -> Engage MUST have completed before RevokeOnClose OR after it,
-					// never returning a revoked token if Engage won after RevokeOnClose, and if RevokeOnClose
-					// ran after Engage succeeded, the worktree must be removed and grant revoked.
-					g, gErr := st1.GetContractorGrant(ctx, engRes.Grant.ID)
-					if gErr != nil {
-						t.Fatalf("iter %d: GetContractorGrant: %v", i, gErr)
-					}
-					if g.Status == store.ContractorGrantRevoked {
-						// RevokeOnClose ran AFTER Engage completed -> worktree must be gone.
-						if _, statErr := os.Stat(engRes.WorktreePath); !errors.Is(statErr, os.ErrNotExist) {
-							t.Fatalf("iter %d: grant revoked after Engage but worktree still exists: %v", i, statErr)
-						}
-					}
-				} else {
-					// RevokeOnClose ran before Engage (ErrGrantNotFound), so Engage's grant must be active & live.
-					if _, authErr := mgr1.AuthorizerForToken(ctx, engRes.Token); authErr != nil {
-						t.Fatalf("iter %d: Engage succeeded but token unusable: %v", i, authErr)
-					}
-					if info, statErr := os.Stat(engRes.WorktreePath); statErr != nil || !info.IsDir() {
-						t.Fatalf("iter %d: Engage succeeded but worktree missing: %v", i, statErr)
-					}
+			if engErr != nil {
+				t.Fatalf("iter %d: unexpected Engage error: %v", i, engErr)
+			}
+			if revErr == nil {
+				// RevokeOnClose MUST have run AFTER Engage completed -> grant revoked & worktree removed.
+				g, gErr := st1.GetContractorGrant(ctx, engRes.Grant.ID)
+				if gErr != nil {
+					t.Fatalf("iter %d: GetContractorGrant: %v", i, gErr)
 				}
+				if g.Status != store.ContractorGrantRevoked {
+					t.Fatalf("iter %d: both returned nil but grant status = %q, want revoked", i, g.Status)
+				}
+				if _, statErr := os.Stat(engRes.WorktreePath); !errors.Is(statErr, os.ErrNotExist) {
+					t.Fatalf("iter %d: grant revoked after Engage but worktree still exists: %v", i, statErr)
+				}
+			} else if errors.Is(revErr, ErrGrantNotFound) {
+				// RevokeOnClose ran before Engage, so Engage's grant must be active & live.
+				if _, authErr := mgr1.AuthorizerForToken(ctx, engRes.Token); authErr != nil {
+					t.Fatalf("iter %d: Engage succeeded but token unusable: %v", i, authErr)
+				}
+				if info, statErr := os.Stat(engRes.WorktreePath); statErr != nil || !info.IsDir() {
+					t.Fatalf("iter %d: Engage succeeded but worktree missing: %v", i, statErr)
+				}
+			} else {
+				t.Fatalf("iter %d: unexpected RevokeOnClose error: %v", i, revErr)
 			}
 		}
 	})
@@ -1435,21 +1436,341 @@ func TestContractorConcurrentTwoManagers_EngageAndApproveVsRevokeOnClose(t *test
 			close(start)
 			wg.Wait()
 
-			if appErr == nil && revErr == nil {
+			if revErr != nil {
+				t.Fatalf("iter %d: unexpected RevokeOnClose error on pending grant: %v", i, revErr)
+			}
+			if appErr == nil {
+				// Approve ran before RevokeOnClose -> grant MUST be revoked and worktree absent.
 				g, gErr := st1.GetContractorGrant(ctx, appRes.Grant.ID)
 				if gErr != nil {
 					t.Fatalf("iter %d: GetContractorGrant: %v", i, gErr)
 				}
-				if g.Status == store.ContractorGrantRevoked {
-					if _, statErr := os.Stat(appRes.WorktreePath); !errors.Is(statErr, os.ErrNotExist) {
-						t.Fatalf("iter %d: approved grant revoked but orphan worktree remains: %v", i, statErr)
-					}
+				if g.Status != store.ContractorGrantRevoked {
+					t.Fatalf("iter %d: both returned nil but grant status = %q, want revoked", i, g.Status)
 				}
-			} else if appErr == nil && revErr != nil {
-				if _, authErr := mgr1.AuthorizerForToken(ctx, appRes.Token); authErr != nil {
-					t.Fatalf("iter %d: ApprovePendingGrant succeeded but token unusable: %v", i, authErr)
+				if _, statErr := os.Stat(appRes.WorktreePath); !errors.Is(statErr, os.ErrNotExist) {
+					t.Fatalf("iter %d: approved grant revoked but orphan worktree remains: %v", i, statErr)
 				}
+			} else if errors.Is(appErr, ErrInvalidGrant) {
+				// RevokeOnClose ran before ApprovePendingGrant -> pending grant revoked, no worktree.
+				g, gErr := st1.GetContractorGrant(ctx, pending.Grant.ID)
+				if gErr != nil {
+					t.Fatalf("iter %d: GetContractorGrant(pending): %v", i, gErr)
+				}
+				if g.Status != store.ContractorGrantRevoked {
+					t.Fatalf("iter %d: expected pending grant revoked, got %q", i, g.Status)
+				}
+			} else {
+				t.Fatalf("iter %d: unexpected ApprovePendingGrant error: %v", i, appErr)
 			}
 		}
 	})
+}
+
+func TestContractorEnsureRealDir_ConcurrentFirstCreate(t *testing.T) {
+	ws := t.TempDir()
+	const workers = 16
+	start := make(chan struct{})
+	errCh := make(chan error, workers*2)
+	var wg sync.WaitGroup
+	for i := 0; i < workers; i++ {
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			<-start
+			_, err := ensureRealDir(ws, ".office", "locks")
+			errCh <- err
+		}()
+		go func() {
+			defer wg.Done()
+			<-start
+			_, err := ensureRealDir(ws, ".worktrees")
+			errCh <- err
+		}()
+	}
+	close(start)
+	wg.Wait()
+	close(errCh)
+	for err := range errCh {
+		if err != nil {
+			t.Fatalf("concurrent ensureRealDir failed: %v", err)
+		}
+	}
+}
+
+func TestContractorAcquireTicketMutex_Cancelable(t *testing.T) {
+	key := t.TempDir() + "\x00CO-LOCK-CANCEL"
+	unlock, err := acquireTicketMutex(context.Background(), key)
+	if err != nil {
+		t.Fatalf("acquireTicketMutex(holder): %v", err)
+	}
+
+	waitCtx, cancel := context.WithTimeout(context.Background(), 25*time.Millisecond)
+	defer cancel()
+	start := time.Now()
+	_, waitErr := acquireTicketMutex(waitCtx, key)
+	elapsed := time.Since(start)
+	if !errors.Is(waitErr, context.DeadlineExceeded) {
+		t.Fatalf("acquireTicketMutex(waiter) err = %v, want context.DeadlineExceeded", waitErr)
+	}
+	if elapsed > 2*time.Second {
+		t.Fatalf("canceled lock wait took too long: %v", elapsed)
+	}
+	unlock()
+
+	ticketMuRegistryMu.Lock()
+	_, stillPresent := ticketMuRegistry[key]
+	ticketMuRegistryMu.Unlock()
+	if stillPresent {
+		t.Fatalf("expected ticketMuRegistry entry for %q to be cleaned up", key)
+	}
+}
+
+func TestContractorRevokeOnClose_TwoPhaseRecoveryAndNoCrossGrantStamping(t *testing.T) {
+	ctx := context.Background()
+	ws, st, mgr := setupContractorFixture(t, 50.0, nil)
+
+	// Subcase 1: Simulate a grant-tagged archive already on disk with DB
+	// archive_path still empty and worktree removed. Retry must recover it.
+	eng1, err := mgr.Engage(ctx, "audio-contractor", "CO-010", []string{"assets/**"}, 20.0, "boss")
+	if err != nil {
+		t.Fatalf("Engage(1): %v", err)
+	}
+	if _, err := st.RevokeContractorGrantsForTicket(ctx, "CO-010", "system"); err != nil {
+		t.Fatalf("RevokeContractorGrantsForTicket: %v", err)
+	}
+	archDir, err := ensureRealDir(ws, ".office", "archives", "tickets", "CO-010")
+	if err != nil {
+		t.Fatalf("ensureRealDir(archive): %v", err)
+	}
+	archName := "contractor-CO-010-20261230T050000Z-" + eng1.Grant.ID + ".zip"
+	if err := os.WriteFile(filepath.Join(archDir, archName), []byte("stub-zip"), 0o644); err != nil {
+		t.Fatalf("WriteFile(stub zip): %v", err)
+	}
+	if err := os.RemoveAll(eng1.WorktreePath); err != nil {
+		t.Fatalf("RemoveAll(worktree): %v", err)
+	}
+
+	retryRes, err := mgr.RevokeOnClose(ctx, "CO-010")
+	if err != nil {
+		t.Fatalf("RevokeOnClose(retry recover): %v", err)
+	}
+	wantRel := ".office/archives/tickets/CO-010/" + archName
+	if retryRes.ArchiveRelPath != wantRel {
+		t.Fatalf("recovered ArchiveRelPath = %q, want %q", retryRes.ArchiveRelPath, wantRel)
+	}
+	g1After, err := st.GetContractorGrant(ctx, eng1.Grant.ID)
+	if err != nil {
+		t.Fatalf("GetContractorGrant(g1): %v", err)
+	}
+	if g1After.ArchivePath != wantRel {
+		t.Fatalf("g1.ArchivePath = %q, want %q", g1After.ArchivePath, wantRel)
+	}
+
+	// Subcase 2: Older revoked grant with empty archive_path and NO zip on disk
+	// must NOT be stamped with a newer grant's archive on close.
+	if _, err := st.CreateTicket(ctx, store.Ticket{ID: "CO-ARCHIVE-ISO", Title: "CO-ARCHIVE-ISO"}, "boss"); err != nil {
+		t.Fatalf("CreateTicket(CO-ARCHIVE-ISO): %v", err)
+	}
+	oldEng, err := mgr.Engage(ctx, "audio-contractor", "CO-ARCHIVE-ISO", []string{"assets/**"}, 20.0, "boss")
+	if err != nil {
+		t.Fatalf("Engage(old): %v", err)
+	}
+	if _, err := st.RevokeContractorGrantsForTicket(ctx, "CO-ARCHIVE-ISO", "system"); err != nil {
+		t.Fatalf("Revoke(old): %v", err)
+	}
+	if err := os.RemoveAll(oldEng.WorktreePath); err != nil {
+		t.Fatalf("RemoveAll(old wt): %v", err)
+	}
+	newEng, err := mgr.Engage(ctx, "audio-contractor", "CO-ARCHIVE-ISO", []string{"assets/**"}, 20.0, "boss")
+	if err != nil {
+		t.Fatalf("Engage(new): %v", err)
+	}
+	if err := os.MkdirAll(filepath.Join(newEng.WorktreePath, "assets"), 0o755); err != nil {
+		t.Fatalf("MkdirAll(assets): %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(newEng.WorktreePath, "assets", "b.wav"), []byte("audio-b"), 0o644); err != nil {
+		t.Fatalf("WriteFile(b.wav): %v", err)
+	}
+	revNew, err := mgr.RevokeOnClose(ctx, "CO-ARCHIVE-ISO")
+	if err != nil {
+		t.Fatalf("RevokeOnClose(new): %v", err)
+	}
+	if revNew.ArchiveRelPath == "" {
+		t.Fatal("expected non-empty archive for new grant")
+	}
+	oldAfter, err := st.GetContractorGrant(ctx, oldEng.Grant.ID)
+	if err != nil {
+		t.Fatalf("GetContractorGrant(old): %v", err)
+	}
+	if oldAfter.ArchivePath != "" {
+		t.Fatalf("old grant was stamped with newer grant's archive: got %q, want empty", oldAfter.ArchivePath)
+	}
+	newAfter, err := st.GetContractorGrant(ctx, newEng.Grant.ID)
+	if err != nil {
+		t.Fatalf("GetContractorGrant(new): %v", err)
+	}
+	if newAfter.ArchivePath != revNew.ArchiveRelPath {
+		t.Fatalf("new grant archive = %q, want %q", newAfter.ArchivePath, revNew.ArchiveRelPath)
+	}
+}
+
+func TestContractorFailedSetupRollback_ClearsWorktreePathAndPreservesExpiredOwner(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2026, 12, 30, 6, 0, 0, 0, time.UTC)
+	clock := func() time.Time { return now }
+	_, st, mgr := setupContractorFixture(t, 50.0, clock)
+
+	eng1, err := mgr.Engage(ctx, "audio-contractor", "CO-010", []string{"assets/**"}, 20.0, "boss")
+	if err != nil {
+		t.Fatalf("Engage(1): %v", err)
+	}
+	assetPath := filepath.Join(eng1.WorktreePath, "assets", "wip.wav")
+	if err := os.MkdirAll(filepath.Dir(assetPath), 0o755); err != nil {
+		t.Fatalf("MkdirAll: %v", err)
+	}
+	if err := os.WriteFile(assetPath, []byte("in-progress"), 0o644); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+
+	// Expire eng1 without closing.
+	now = now.Add(3 * time.Hour)
+	if _, err := st.ExpireDueContractorGrantsForTicket(ctx, "CO-010", now, "system"); err != nil {
+		t.Fatalf("ExpireDueContractorGrantsForTicket: %v", err)
+	}
+
+	// Simulate a failed renewal setup row rolled back with worktree_setup_failed.
+	failedGrant := store.ContractorGrant{
+		ID:               "cg-failed-setup",
+		ContractorID:     "audio-contractor",
+		TicketID:         "CO-010",
+		TokenHash:        hashGrantToken("cg_failed_setup_token"),
+		ScopeGlobs:       []string{"assets/**"},
+		BudgetCeilingUSD: 20.0,
+		ApprovedBy:       "boss",
+		Status:           store.ContractorGrantActive,
+		WorktreePath:     ".worktrees/contractor-CO-010",
+		ExpiresAt:        now.Add(2 * time.Hour),
+	}
+	if _, err := st.CreateContractorGrant(ctx, failedGrant, "boss"); err != nil {
+		t.Fatalf("CreateContractorGrant(failed): %v", err)
+	}
+	canceledCtx, cancel := context.WithCancel(ctx)
+	cancel()
+	if rbErr := mgr.rollbackGrantSetup(canceledCtx, failedGrant.ID, "boss"); rbErr != nil {
+		t.Fatalf("rollbackGrantSetup with canceled ctx failed: %v", rbErr)
+	}
+	storedFailed, err := st.GetContractorGrant(ctx, failedGrant.ID)
+	if err != nil {
+		t.Fatalf("GetContractorGrant(failed): %v", err)
+	}
+	if storedFailed.Status != store.ContractorGrantRevoked || storedFailed.WorktreePath != "" {
+		t.Fatalf("failed setup grant = {status:%q worktree:%q}, want {revoked, \"\"}", storedFailed.Status, storedFailed.WorktreePath)
+	}
+
+	preserve, err := mgr.shouldPreserveOpenWorktree(ctx, "CO-010", false)
+	if err != nil {
+		t.Fatalf("shouldPreserveOpenWorktree: %v", err)
+	}
+	if !preserve {
+		t.Fatal("expected shouldPreserveOpenWorktree=true after failed setup rollback")
+	}
+
+	// Next renewal must succeed and keep the in-progress file.
+	eng2, err := mgr.Engage(ctx, "audio-contractor", "CO-010", []string{"assets/**"}, 20.0, "boss")
+	if err != nil {
+		t.Fatalf("Engage(2 renewal): %v", err)
+	}
+	data, err := os.ReadFile(filepath.Join(eng2.WorktreePath, "assets", "wip.wav"))
+	if err != nil || string(data) != "in-progress" {
+		t.Fatalf("expected preserved wip.wav, got %q (err=%v)", string(data), err)
+	}
+}
+
+func TestContractorWriteLock_BlocksDuringTicketLockAndCancels(t *testing.T) {
+	ctx := context.Background()
+	ws, _, mgr := setupContractorFixture(t, 50.0, nil)
+	eng, err := mgr.Engage(ctx, "audio-contractor", "CO-010", []string{"assets/**"}, 20.0, "boss")
+	if err != nil {
+		t.Fatalf("Engage: %v", err)
+	}
+	auth, err := mgr.AuthorizerForToken(ctx, eng.Token)
+	if err != nil {
+		t.Fatalf("AuthorizerForToken: %v", err)
+	}
+
+	target := filepath.Join(eng.WorktreePath, "assets", "locked.wav")
+	unlockHolder, err := lockTicketOperation(ctx, ws, "CO-010")
+	if err != nil {
+		t.Fatalf("lockTicketOperation: %v", err)
+	}
+
+	waitCtx, cancel := context.WithTimeout(ctx, 25*time.Millisecond)
+	defer cancel()
+	if _, lockErr := auth.LockWrite(waitCtx, target); !errors.Is(lockErr, context.DeadlineExceeded) {
+		unlockHolder()
+		t.Fatalf("LockWrite while ticket locked err = %v, want context.DeadlineExceeded", lockErr)
+	}
+
+	unlockHolder()
+
+	unlockWrite, err := auth.LockWrite(ctx, target)
+	if err != nil {
+		t.Fatalf("LockWrite after release: %v", err)
+	}
+	unlockWrite()
+}
+
+func TestContractorPrepareAndVerifyWorktree_PreservesFilesOnExpiryDuringSetup(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2026, 12, 30, 6, 0, 0, 0, time.UTC)
+	clock := func() time.Time { return now }
+	_, st, mgr := setupContractorFixture(t, 50.0, clock)
+
+	eng1, err := mgr.Engage(ctx, "audio-contractor", "CO-010", []string{"assets/**"}, 20.0, "boss")
+	if err != nil {
+		t.Fatalf("Engage(1): %v", err)
+	}
+	wipFile := filepath.Join(eng1.WorktreePath, "assets", "keep.wav")
+	if err := os.MkdirAll(filepath.Dir(wipFile), 0o755); err != nil {
+		t.Fatalf("MkdirAll: %v", err)
+	}
+	if err := os.WriteFile(wipFile, []byte("keep-me"), 0o644); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+
+	// Expire eng1 cleanly.
+	now = now.Add(3 * time.Hour)
+	if _, err := st.ExpireDueContractorGrantsForTicket(ctx, "CO-010", now, "system"); err != nil {
+		t.Fatalf("ExpireDueContractorGrantsForTicket: %v", err)
+	}
+
+	// Simulate an already-expired renewal grant passed into prepareAndVerifyWorktree.
+	expiredRenewal := store.ContractorGrant{
+		ID:               "cg-expired-renewal",
+		ContractorID:     "audio-contractor",
+		TicketID:         "CO-010",
+		TokenHash:        hashGrantToken("cg_expired_renewal"),
+		ScopeGlobs:       []string{"assets/**"},
+		BudgetCeilingUSD: 20.0,
+		ApprovedBy:       "boss",
+		Status:           store.ContractorGrantActive,
+		WorktreePath:     ".worktrees/contractor-CO-010",
+		ExpiresAt:        now.Add(1 * time.Second),
+	}
+	if _, err := st.CreateContractorGrant(ctx, expiredRenewal, "boss"); err != nil {
+		t.Fatalf("CreateContractorGrant: %v", err)
+	}
+	if _, err := st.ExpireContractorGrantByID(ctx, expiredRenewal.ID, now.Add(2*time.Second), "system"); err != nil {
+		t.Fatalf("ExpireContractorGrantByID: %v", err)
+	}
+
+	if _, _, err := mgr.prepareAndVerifyWorktree(ctx, expiredRenewal.ID, "CO-010", "boss", true); !errors.Is(err, ErrGrantExpired) {
+		t.Fatalf("prepareAndVerifyWorktree err = %v, want ErrGrantExpired", err)
+	}
+
+	data, err := os.ReadFile(wipFile)
+	if err != nil || string(data) != "keep-me" {
+		t.Fatalf("expected keep.wav to be preserved, got %q (err=%v)", string(data), err)
+	}
 }

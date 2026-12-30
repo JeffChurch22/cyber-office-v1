@@ -489,6 +489,35 @@ func (a *PathAuthorizer) AuthorizeToolCall(ctx context.Context, call ToolCall) e
 	return nil
 }
 
+// LockWrite implements acp.WriteLockingAuthorizer by acquiring the per-ticket
+// contractor lock around writes inside a contractor worktree so concurrent
+// RevokeOnClose cannot archive and delete the worktree before the write commits.
+func (a *PathAuthorizer) LockWrite(ctx context.Context, resolved string) (func(), error) {
+	noop := func() {}
+	if a == nil || a.role != RoleContractor {
+		return noop, nil
+	}
+	rel, ok := isWithinRoot(a.workspaceRoot, resolved)
+	if !ok || rel == "" {
+		return noop, nil
+	}
+	parts := strings.Split(rel, "/")
+	if len(parts) < 3 || parts[0] != ".worktrees" || parts[1] == "" {
+		return noop, nil
+	}
+	ticketID, allowed := a.allowedWorktrees[parts[1]]
+	if !allowed || validateSegment("ticket_id", ticketID) != nil {
+		return noop, nil
+	}
+	unlock, err := lockTicketOperation(ctx, a.workspaceRoot, ticketID)
+	if err != nil {
+		return nil, err
+	}
+	return unlock, nil
+}
+
+var _ acp.WriteLockingAuthorizer = (*PathAuthorizer)(nil)
+
 func hasRootOrVolumePrefix(p string) bool {
 	if p == "" {
 		return false
