@@ -11,10 +11,18 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 )
 
-const defaultCleanupTimeout = 10 * time.Second
+const (
+	defaultCleanupTimeout    = 10 * time.Second
+	defaultCommandWaitDelay  = time.Second
+	repoMergeLockFileName    = "cyber-office-merge.lock"
+	repoMergeLockPollDelay   = 10 * time.Millisecond
+)
+
+var repoMergeLocks sync.Map // map[string]chan struct{}
 
 var blockedGitRepoEnvKeys = map[string]struct{}{
 	"GIT_DIR":                          {},
@@ -68,6 +76,63 @@ func cleanupContext(parent context.Context) (context.Context, context.CancelFunc
 	return context.WithTimeout(context.WithoutCancel(parent), defaultCleanupTimeout)
 }
 
+func (s *Service) acquireRepoMergeLock(ctx context.Context) (func(), error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	commonDir, err := s.gitCommonDir(ctx, s.repoRoot)
+	if err != nil {
+		return nil, err
+	}
+	lockPath := filepath.Join(commonDir, repoMergeLockFileName)
+	key := canonicalComparePath(lockPath)
+
+	chVal, _ := repoMergeLocks.LoadOrStore(key, make(chan struct{}, 1))
+	ch := chVal.(chan struct{})
+	select {
+	case ch <- struct{}{}:
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+
+	releaseInProc := func() { <-ch }
+	f, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		releaseInProc()
+		return nil, fmt.Errorf("handoff: open repo merge lock %q: %w", lockPath, err)
+	}
+
+	for {
+		locked, lockErr := tryLockFileExclusive(f)
+		if lockErr != nil {
+			_ = f.Close()
+			releaseInProc()
+			return nil, fmt.Errorf("handoff: acquire repo merge lock %q: %w", lockPath, lockErr)
+		}
+		if locked {
+			break
+		}
+		timer := time.NewTimer(repoMergeLockPollDelay)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			_ = f.Close()
+			releaseInProc()
+			return nil, ctx.Err()
+		case <-timer.C:
+		}
+	}
+
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			_ = unlockFile(f)
+			_ = f.Close()
+			releaseInProc()
+		})
+	}, nil
+}
+
 func (s *Service) runGit(ctx context.Context, dir string, extraEnv []string, args ...string) (string, string, error) {
 	if ctx != nil {
 		if err := ctx.Err(); err != nil {
@@ -77,12 +142,17 @@ func (s *Service) runGit(ctx context.Context, dir string, extraEnv []string, arg
 	cmd := exec.CommandContext(ctx, "git", args...)
 	cmd.Dir = dir
 	cmd.Env = s.commandEnv(extraEnv)
+	cmd.WaitDelay = defaultCommandWaitDelay
+	setCommandProcessGroup(cmd)
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
 	err := cmd.Run()
-	if err != nil && ctx != nil && ctx.Err() != nil && !errors.Is(err, ctx.Err()) {
-		err = errors.Join(ctx.Err(), err)
+	if ctx != nil && ctx.Err() != nil {
+		_ = killCommandGroup(cmd)
+		if err != nil && !errors.Is(err, ctx.Err()) {
+			err = errors.Join(ctx.Err(), err)
+		}
 	}
 	return stdout.String(), stderr.String(), err
 }
@@ -98,12 +168,17 @@ func (s *Service) runScript(ctx context.Context, scriptName string, extraEnv []s
 	cmd := exec.CommandContext(ctx, "bash", cmdArgs...)
 	cmd.Dir = s.repoRoot
 	cmd.Env = s.commandEnv(extraEnv)
+	cmd.WaitDelay = defaultCommandWaitDelay
+	setCommandProcessGroup(cmd)
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
 	err := cmd.Run()
-	if err != nil && ctx != nil && ctx.Err() != nil && !errors.Is(err, ctx.Err()) {
-		err = errors.Join(ctx.Err(), err)
+	if ctx != nil && ctx.Err() != nil {
+		_ = killCommandGroup(cmd)
+		if err != nil && !errors.Is(err, ctx.Err()) {
+			err = errors.Join(ctx.Err(), err)
+		}
 	}
 	return stdout.String(), stderr.String(), err
 }

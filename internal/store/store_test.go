@@ -1837,3 +1837,140 @@ func TestMergeClaimNonMergeWritersRespectBoundedLiveOwnerGuard(t *testing.T) {
 		t.Fatalf("RecordQAVerdict(expired + dead owner) failed: %v", err)
 	}
 }
+
+func TestMergeClaimTimestampsSampledInsideTx(t *testing.T) {
+	ctx := context.Background()
+	st, _ := openTestStore(t)
+
+	var clockMu sync.Mutex
+	now := time.Date(2026, 12, 30, 6, 0, 0, 0, time.UTC)
+	st.now = func() time.Time {
+		clockMu.Lock()
+		defer clockMu.Unlock()
+		return now
+	}
+	setNow := func(ts time.Time) {
+		clockMu.Lock()
+		now = ts
+		clockMu.Unlock()
+	}
+
+	if _, err := st.UpsertSeat(ctx, Seat{ID: "backend-lead", Role: "lead", Department: "Governance & State", Kind: "permanent", Status: "active"}, "system"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.CreateTicket(ctx, Ticket{ID: "CO-009", Title: "Tx Clock", Department: "Governance & State", Status: "In Progress", OwnerSeatID: "backend-lead", BaseBranch: "main"}, "boss"); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := st.SubmitHandoff(ctx, Handoff{
+		ID: "h-tx-clock", TicketID: "CO-009", SeatID: "backend-lead",
+		BaseGitSHA: "aaaa1111", HeadSHA: "bbbb2222",
+	}, "backend-lead"); err != nil {
+		t.Fatal(err)
+	}
+
+	claim, err := st.ClaimHandoffMerge(ctx, "CO-009", "claim-tx-clock", 9001, 100*time.Millisecond, nil, func(MergeSnapshot) (MergeClaimDecision, error) {
+		return MergeClaimDecision{HandoffID: "h-tx-clock", Actor: "merge-service"}, nil
+	})
+	if err != nil {
+		t.Fatalf("ClaimHandoffMerge: %v", err)
+	}
+
+	// Hold the single write connection open while the clock advances past expires_at.
+	conn, err := st.writeDB.Conn(ctx)
+	if err != nil {
+		t.Fatalf("writeDB.Conn: %v", err)
+	}
+	if _, err := conn.ExecContext(ctx, `BEGIN IMMEDIATE`); err != nil {
+		_ = conn.Close()
+		t.Fatalf("BEGIN IMMEDIATE: %v", err)
+	}
+
+	renewErrCh := make(chan error, 1)
+	go func() {
+		_, rErr := st.RenewHandoffMergeClaim(ctx, "CO-009", "h-tx-clock", claim.ClaimID, 100*time.Millisecond)
+		renewErrCh <- rErr
+	}()
+
+	time.Sleep(40 * time.Millisecond)
+	setNow(claim.ExpiresAt.Add(50 * time.Millisecond))
+	if _, err := conn.ExecContext(ctx, `COMMIT`); err != nil {
+		_ = conn.Close()
+		t.Fatalf("COMMIT: %v", err)
+	}
+	_ = conn.Close()
+
+	if rErr := <-renewErrCh; !errors.Is(rErr, ErrConflict) {
+		t.Fatalf("RenewHandoffMergeClaim after wait past expiry = %v, want ErrConflict", rErr)
+	}
+
+	// Same check for ClaimHandoffMerge: the inserted ClaimedAt/ExpiresAt reflect the post-wait clock.
+	conn2, err := st.writeDB.Conn(ctx)
+	if err != nil {
+		t.Fatalf("writeDB.Conn(2): %v", err)
+	}
+	if _, err := conn2.ExecContext(ctx, `BEGIN IMMEDIATE`); err != nil {
+		_ = conn2.Close()
+		t.Fatalf("BEGIN IMMEDIATE(2): %v", err)
+	}
+	claimCh := make(chan MergeClaim, 1)
+	claimErrCh := make(chan error, 1)
+	go func() {
+		c, cErr := st.ClaimHandoffMerge(ctx, "CO-009", "claim-tx-clock-2", 9002, 100*time.Millisecond, func(int) bool { return false }, func(MergeSnapshot) (MergeClaimDecision, error) {
+			return MergeClaimDecision{HandoffID: "h-tx-clock", Actor: "merge-service"}, nil
+		})
+		claimCh <- c
+		claimErrCh <- cErr
+	}()
+
+	postWaitNow := claim.ExpiresAt.Add(5 * time.Second)
+	time.Sleep(40 * time.Millisecond)
+	setNow(postWaitNow)
+	if _, err := conn2.ExecContext(ctx, `COMMIT`); err != nil {
+		_ = conn2.Close()
+		t.Fatalf("COMMIT(2): %v", err)
+	}
+	_ = conn2.Close()
+
+	if cErr := <-claimErrCh; cErr != nil {
+		t.Fatalf("ClaimHandoffMerge(2): %v", cErr)
+	}
+	claim2 := <-claimCh
+	if !claim2.ClaimedAt.Equal(postWaitNow) {
+		t.Fatalf("claim2.ClaimedAt = %v, want post-wait %v", claim2.ClaimedAt, postWaitNow)
+	}
+}
+
+func TestRollbackHandoffManifest_SkipsCommittedRow(t *testing.T) {
+	ctx := context.Background()
+	st, _ := openTestStore(t)
+
+	if _, err := st.UpsertSeat(ctx, Seat{ID: "backend-lead", Role: "lead", Department: "Governance & State", Kind: "permanent", Status: "active"}, "system"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.CreateTicket(ctx, Ticket{ID: "CO-009", Title: "Rollback Guard", Department: "Governance & State", Status: "In Progress", OwnerSeatID: "backend-lead", BaseBranch: "main"}, "boss"); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := st.SubmitHandoff(ctx, Handoff{
+		ID: "h-committed", TicketID: "CO-009", SeatID: "backend-lead",
+		BaseGitSHA: "aaaa1111", HeadSHA: "bbbb2222",
+	}, "backend-lead"); err != nil {
+		t.Fatal(err)
+	}
+
+	called := false
+	rolledBack, err := st.RollbackHandoffManifest(ctx, "h-committed", func() error {
+		called = true
+		return nil
+	})
+	if err != nil || rolledBack || called {
+		t.Fatalf("RollbackHandoffManifest(committed) = (%v, %v, called=%v), want (false, nil, called=false)", rolledBack, err, called)
+	}
+
+	rolledBack, err = st.RollbackHandoffManifest(ctx, "h-missing", func() error {
+		called = true
+		return nil
+	})
+	if err != nil || !rolledBack || !called {
+		t.Fatalf("RollbackHandoffManifest(missing) = (%v, %v, called=%v), want (true, nil, called=true)", rolledBack, err, called)
+	}
+}

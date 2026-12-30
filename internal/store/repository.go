@@ -1057,11 +1057,6 @@ func (s *Store) ClaimHandoffMerge(
 		return MergeClaim{}, fmt.Errorf("%w: selectAndApprove callback is required", ErrInvalidInput)
 	}
 
-	now := s.now().UTC()
-	nowStr := formatTime(now)
-	expiresAt := now.Add(leaseTTL)
-	expiresStr := formatTime(expiresAt)
-
 	policyAlive, maxGrace := s.mergeClaimOwnerPolicy()
 	effectiveAlive := isOwnerAlive
 	if effectiveAlive == nil {
@@ -1070,6 +1065,11 @@ func (s *Store) ClaimHandoffMerge(
 
 	var claim MergeClaim
 	err := s.withTx(ctx, func(tx *sql.Tx) error {
+		now := s.now().UTC()
+		nowStr := formatTime(now)
+		expiresAt := now.Add(leaseTTL)
+		expiresStr := formatTime(expiresAt)
+
 		var (
 			existingHandoffID  string
 			existingOwnerPID   int
@@ -1183,12 +1183,13 @@ func (s *Store) RenewHandoffMergeClaim(
 		return time.Time{}, fmt.Errorf("%w: leaseTTL must be positive", ErrInvalidInput)
 	}
 
-	now := s.now().UTC()
-	nowStr := formatTime(now)
-	newExpires := now.Add(leaseTTL)
-	newExpiresStr := formatTime(newExpires)
-
+	var newExpires time.Time
 	err := s.withTx(ctx, func(tx *sql.Tx) error {
+		now := s.now().UTC()
+		nowStr := formatTime(now)
+		newExpires = now.Add(leaseTTL)
+		newExpiresStr := formatTime(newExpires)
+
 		res, err := tx.ExecContext(
 			ctx,
 			`UPDATE handoff_merge_claims
@@ -1248,9 +1249,9 @@ func (s *Store) FinalizeHandoffMerge(
 		return Event{}, fmt.Errorf("%w: ticket_id, handoff_id, claim_id, and actor are required", ErrInvalidInput)
 	}
 
-	nowStr := formatTime(s.now().UTC())
 	var mergeEv Event
 	err := s.withTx(ctx, func(tx *sql.Tx) error {
+		nowStr := formatTime(s.now().UTC())
 		var foundClaimID string
 		err := tx.QueryRowContext(
 			ctx,
@@ -1324,6 +1325,30 @@ func (s *Store) FinalizeHandoffMerge(
 		return err
 	})
 	return mergeEv, err
+}
+
+// RollbackHandoffManifest executes fn while holding the SQLite write lock only
+// if the handoff row identified by handoffID did not commit. This prevents a
+// failed Submit rollback from overwriting or removing a newer submission's
+// manifest written by another Service instance.
+func (s *Store) RollbackHandoffManifest(ctx context.Context, handoffID string, fn func() error) (bool, error) {
+	if strings.TrimSpace(handoffID) == "" || fn == nil {
+		return false, fmt.Errorf("%w: handoff_id and fn are required", ErrInvalidInput)
+	}
+	var rolledBack bool
+	err := s.withTx(ctx, func(tx *sql.Tx) error {
+		var existing string
+		qErr := tx.QueryRowContext(ctx, `SELECT id FROM handoffs WHERE id = ?`, handoffID).Scan(&existing)
+		if qErr == nil {
+			return nil
+		}
+		if !errors.Is(qErr, sql.ErrNoRows) {
+			return fmt.Errorf("store: check handoff %q before manifest rollback: %w", handoffID, qErr)
+		}
+		rolledBack = true
+		return fn()
+	})
+	return rolledBack, err
 }
 
 func listHandoffsByTicketTx(ctx context.Context, tx *sql.Tx, ticketID string) ([]Handoff, error) {

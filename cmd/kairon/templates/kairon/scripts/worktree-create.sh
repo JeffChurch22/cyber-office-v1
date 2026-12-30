@@ -67,20 +67,53 @@ if [ $# -eq 0 ]; then
     exit 1
 fi
 
+canonicalize_dir() {
+    local p="$1"
+    if [ -d "$p" ]; then
+        (cd "$p" && pwd)
+        return
+    fi
+    case "$p" in
+        /*|[A-Za-z]:/*|[A-Za-z]:\\*)
+            ;;
+        *)
+            p="$(pwd)/${p}"
+            ;;
+    esac
+    local IFS='/'
+    local -a parts out=()
+    read -r -a parts <<< "$p"
+    local part
+    for part in "${parts[@]}"; do
+        case "$part" in
+            ""|".")
+                ;;
+            "..")
+                if [ "${#out[@]}" -gt 0 ]; then
+                    unset 'out[${#out[@]}-1]'
+                fi
+                ;;
+            *)
+                out+=("$part")
+                ;;
+        esac
+    done
+    local joined=""
+    for part in "${out[@]}"; do
+        joined="${joined}/${part}"
+    done
+    echo "${joined:-/}"
+}
+
 SPEC_NAME=$1
 WORKTREES_DIR="${KAIRON_WORKTREES_DIR:-.worktrees}"
 WORKTREES_DIR="${WORKTREES_DIR%/}"
 WORKTREE_PATH="${WORKTREES_DIR}/${SPEC_NAME}"
 BRANCH_NAME="spec/${SPEC_NAME}"
 
-case "$WORKTREE_PATH" in
-    /*|[A-Za-z]:/*|[A-Za-z]:\\*)
-        FULL_WORKTREE_PATH="$WORKTREE_PATH"
-        ;;
-    *)
-        FULL_WORKTREE_PATH="$(pwd)/${WORKTREE_PATH}"
-        ;;
-esac
+CANON_WORKTREES_DIR="$(canonicalize_dir "$WORKTREES_DIR")"
+CANON_WORKTREES_DIR="${CANON_WORKTREES_DIR%/}"
+FULL_WORKTREE_PATH="${CANON_WORKTREES_DIR}/${SPEC_NAME}"
 
 # Idempotency: if worktree already exists, either refuse (when opt-in guard
 # KAIRON_REFUSE_EXISTING_BRANCH=1 is set) or print path and exit 0

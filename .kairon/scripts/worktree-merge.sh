@@ -32,6 +32,7 @@ esac
 
 echo -e "${BLUE}Merging worktree for spec ${SPEC_NAME}...${NC}"
 
+RESOLVED_SHA=""
 if [ -n "$MERGE_SHA" ]; then
     if ! git rev-parse --verify --quiet "${MERGE_SHA}^{commit}" >/dev/null; then
         echo -e "${RED}Error: Merge commit ${MERGE_SHA} does not exist.${NC}" >&2
@@ -41,11 +42,11 @@ if [ -n "$MERGE_SHA" ]; then
     MERGE_MSG="Merge ${BRANCH_NAME} (${MERGE_SHA})"
 else
     # Idempotency: if worktree/branch doesn't exist, warn and exit 0
-    if ! git rev-parse --verify --quiet "refs/heads/${BRANCH_NAME}^{commit}" >/dev/null; then
+    if ! RESOLVED_SHA=$(git rev-parse --verify --quiet "refs/heads/${BRANCH_NAME}^{commit}"); then
         echo -e "${YELLOW}Warning: Branch ${BRANCH_NAME} does not exist. Nothing to merge.${NC}"
         exit 0
     fi
-    MERGE_TARGET="$BRANCH_NAME"
+    MERGE_TARGET="$RESOLVED_SHA"
     MERGE_MSG="Merge ${BRANCH_NAME}"
 fi
 
@@ -53,10 +54,7 @@ fi
 if git merge "$MERGE_TARGET" --no-ff -m "$MERGE_MSG"; then
     echo -e "${GREEN}✓ Merge successful${NC}"
 
-    EXPECTED_SHA="$MERGE_SHA"
-    if [ -z "$EXPECTED_SHA" ]; then
-        EXPECTED_SHA=$(git rev-parse --verify --quiet "HEAD^2^{commit}" 2>/dev/null || true)
-    fi
+    EXPECTED_SHA="${MERGE_SHA:-$RESOLVED_SHA}"
     CURRENT_BRANCH_SHA=$(git rev-parse --verify --quiet "refs/heads/${BRANCH_NAME}^{commit}" 2>/dev/null || true)
     if [ -n "$EXPECTED_SHA" ] && [ -n "$CURRENT_BRANCH_SHA" ] && [ "$CURRENT_BRANCH_SHA" != "$EXPECTED_SHA" ]; then
         echo -e "${YELLOW}Warning: Branch ${BRANCH_NAME} moved to ${CURRENT_BRANCH_SHA} (merged ${EXPECTED_SHA}); preserving worktree and branch.${NC}"
@@ -70,7 +68,9 @@ if git merge "$MERGE_TARGET" --no-ff -m "$MERGE_MSG"; then
         NORM_EXPECTED_WT="${FULL_WORKTREE_PATH%/}"
         CAN_CLEANUP=1
 
-        if ! git worktree list --porcelain -z >/dev/null 2>&1; then
+        WT_LIST_FILE=$(mktemp)
+        if ! git worktree list --porcelain -z >"$WT_LIST_FILE" 2>/dev/null; then
+            rm -f "$WT_LIST_FILE"
             CAN_CLEANUP=0
             echo -e "${YELLOW}Warning: Could not inspect registered worktrees; preserving worktree and branch.${NC}"
         else
@@ -114,8 +114,9 @@ if git merge "$MERGE_TARGET" --no-ff -m "$MERGE_MSG"; then
                         WT_CUR_LOCKED=1
                         ;;
                 esac
-            done < <(git worktree list --porcelain -z 2>/dev/null)
+            done < "$WT_LIST_FILE"
             check_wt_record
+            rm -f "$WT_LIST_FILE"
         fi
 
         if [ "$CAN_CLEANUP" -eq 1 ] && [ "$HAS_WORKTREE" -eq 1 ]; then

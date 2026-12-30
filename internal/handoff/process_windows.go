@@ -4,7 +4,12 @@ package handoff
 
 import (
 	"errors"
+	"os"
+	"os/exec"
+	"strconv"
 	"syscall"
+
+	"golang.org/x/sys/windows"
 )
 
 const (
@@ -51,4 +56,46 @@ func windowsProcessAlive(
 		return true
 	}
 	return code == winStillActive
+}
+
+func setCommandProcessGroup(cmd *exec.Cmd) {
+	cmd.SysProcAttr = &syscall.SysProcAttr{CreationFlags: windows.CREATE_NEW_PROCESS_GROUP}
+	cmd.Cancel = func() error { return killCommandGroup(cmd) }
+}
+
+func killCommandGroup(cmd *exec.Cmd) error {
+	if cmd.Process == nil {
+		return nil
+	}
+	// Kill the entire process tree on Windows so child hooks/subprocesses
+	// cannot outlive cancellation or keep stdout/stderr pipes open.
+	killErr := exec.Command("taskkill", "/T", "/F", "/PID", strconv.Itoa(cmd.Process.Pid)).Run()
+	if killErr != nil {
+		return cmd.Process.Kill()
+	}
+	return nil
+}
+
+func tryLockFileExclusive(f *os.File) (bool, error) {
+	var ov windows.Overlapped
+	err := windows.LockFileEx(
+		windows.Handle(f.Fd()),
+		windows.LOCKFILE_EXCLUSIVE_LOCK|windows.LOCKFILE_FAIL_IMMEDIATELY,
+		0,
+		1,
+		0,
+		&ov,
+	)
+	if err == nil {
+		return true, nil
+	}
+	if errors.Is(err, windows.ERROR_LOCK_VIOLATION) {
+		return false, nil
+	}
+	return false, err
+}
+
+func unlockFile(f *os.File) error {
+	var ov windows.Overlapped
+	return windows.UnlockFileEx(windows.Handle(f.Fd()), 0, 1, 0, &ov)
 }

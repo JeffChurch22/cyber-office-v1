@@ -4408,3 +4408,215 @@ func resolveBashForTest(t *testing.T) string {
 	t.Skip("bash not available on PATH")
 	return ""
 }
+
+func TestAcquireRepoMergeLock_SerializesAcrossServicesAndRespectsCancel(t *testing.T) {
+	f := newHandoffFixture(t)
+	ctx := context.Background()
+
+	svc2, err := NewService(Config{
+		RepoRoot:          f.local,
+		Store:             f.store,
+		ScriptsDir:        f.scriptsDir,
+		DefaultBaseBranch: "main",
+		Env:               f.env,
+	})
+	if err != nil {
+		t.Fatalf("NewService(svc2): %v", err)
+	}
+
+	unlock1, err := f.svc.acquireRepoMergeLock(ctx)
+	if err != nil {
+		t.Fatalf("svc1.acquireRepoMergeLock: %v", err)
+	}
+
+	// Second Service sharing the same repo must block until cancelled or unlocked.
+	waitCtx, waitCancel := context.WithTimeout(ctx, 80*time.Millisecond)
+	defer waitCancel()
+	if _, err := svc2.acquireRepoMergeLock(waitCtx); !errors.Is(err, context.DeadlineExceeded) {
+		unlock1()
+		t.Fatalf("svc2.acquireRepoMergeLock while held err = %v, want DeadlineExceeded", err)
+	}
+
+	// Once released, svc2 acquires cleanly.
+	unlock1()
+	unlock2, err := svc2.acquireRepoMergeLock(ctx)
+	if err != nil {
+		t.Fatalf("svc2.acquireRepoMergeLock after release: %v", err)
+	}
+	unlock2()
+}
+
+func TestCreateWorktree_UsesNativeTargetPathIgnoringStdout(t *testing.T) {
+	f := newHandoffFixture(t)
+	ctx := context.Background()
+
+	wrapScripts := t.TempDir()
+	realCreate := filepath.ToSlash(filepath.Join(f.scriptsDir, "worktree-create.sh"))
+	// Simulate Git Bash on Windows printing a POSIX path (/c/...) instead of a native path.
+	wrapper := "#!/bin/bash\nbash \"" + realCreate + "\" \"$@\" >/dev/null\necho \"/c/nonexistent/posix/worktree/$1\"\n"
+	if err := os.WriteFile(filepath.Join(wrapScripts, "worktree-create.sh"), []byte(wrapper), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	rawMerge, err := os.ReadFile(filepath.Join(f.scriptsDir, "worktree-merge.sh"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(wrapScripts, "worktree-merge.sh"), rawMerge, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	svc, err := NewService(Config{
+		RepoRoot:          f.local,
+		Store:             f.store,
+		ScriptsDir:        wrapScripts,
+		DefaultBaseBranch: "main",
+		Env:               f.env,
+	})
+	if err != nil {
+		t.Fatalf("NewService: %v", err)
+	}
+
+	wt, err := svc.CreateWorktree(ctx, "CO-009", "main", "backend-lead")
+	if err != nil {
+		t.Fatalf("CreateWorktree with POSIX stdout failed: %v", err)
+	}
+	wantPath := filepath.Join(f.local, ".worktrees", "CO-009")
+	if wt.Path != wantPath {
+		t.Fatalf("wt.Path = %q, want native %q", wt.Path, wantPath)
+	}
+}
+
+func TestWorktreeCreateScript_CanonicalizesDotSlashDir(t *testing.T) {
+	repoRoot, err := filepath.Abs(filepath.Join("..", ".."))
+	if err != nil {
+		t.Fatal(err)
+	}
+	repoBytes, err := os.ReadFile(filepath.Join(repoRoot, ".kairon", "scripts", "worktree-create.sh"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	tmplBytes, err := os.ReadFile(filepath.Join(repoRoot, "cmd", "kairon", "templates", "kairon", "scripts", "worktree-create.sh"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(repoBytes, tmplBytes) {
+		t.Fatalf(".kairon/scripts/worktree-create.sh and cmd/kairon/templates/kairon/scripts/worktree-create.sh differ")
+	}
+
+	f := newHandoffFixture(t)
+	scriptPath := filepath.Join(repoRoot, ".kairon", "scripts", "worktree-create.sh")
+	bashPath := resolveBashForTest(t)
+	env := append(append([]string{}, f.env...), "KAIRON_WORKTREES_DIR=./trees")
+
+	for run := 1; run <= 2; run++ {
+		cmd := exec.Command(bashPath, scriptPath, "CO-009")
+		cmd.Dir = f.local
+		cmd.Env = env
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("worktree-create.sh run %d failed: %v\n%s", run, err, string(out))
+		}
+	}
+}
+
+func TestWorktreeMergeScript_UnpinnedNoOpPreservesConcurrentCommit(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX bash git-shim harness runs on Linux/macOS")
+	}
+	repoRoot, err := filepath.Abs(filepath.Join("..", ".."))
+	if err != nil {
+		t.Fatal(err)
+	}
+	f := newHandoffFixture(t)
+
+	wtPath := filepath.Join(f.local, ".worktrees", "CO-009")
+	f.git(f.local, "worktree", "add", "-b", "spec/CO-009", wtPath, "main")
+	// Keep spec/CO-009 at main's commit so `git merge` is a no-op with no HEAD^2.
+
+	realGit, err := exec.LookPath("git")
+	if err != nil {
+		t.Fatal(err)
+	}
+	shimDir := t.TempDir()
+	injectedMarker := filepath.Join(shimDir, "injected")
+	shimScript := "#!/bin/bash\n" +
+		"REAL_GIT=\"" + realGit + "\"\n" +
+		"\"$REAL_GIT\" \"$@\"\n" +
+		"RC=$?\n" +
+		"if [ \"$1\" = \"merge\" ] && [ $RC -eq 0 ] && [ ! -f \"" + injectedMarker + "\" ]; then\n" +
+		"  touch \"" + injectedMarker + "\"\n" +
+		"  echo \"concurrent\" > \"" + wtPath + "/concurrent.txt\"\n" +
+		"  \"$REAL_GIT\" -C \"" + wtPath + "\" add concurrent.txt\n" +
+		"  \"$REAL_GIT\" -C \"" + wtPath + "\" commit --quiet -m \"concurrent builder commit\"\n" +
+		"fi\n" +
+		"exit $RC\n"
+	if err := os.WriteFile(filepath.Join(shimDir, "git"), []byte(shimScript), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	scriptPath := filepath.Join(repoRoot, ".kairon", "scripts", "worktree-merge.sh")
+	bashPath := resolveBashForTest(t)
+	env := make([]string, 0, len(f.env)+1)
+	for _, kv := range f.env {
+		if strings.HasPrefix(strings.ToUpper(kv), "PATH=") {
+			env = append(env, "PATH="+shimDir+string(os.PathListSeparator)+strings.TrimPrefix(kv, kv[:5]))
+		} else {
+			env = append(env, kv)
+		}
+	}
+	cmd := exec.Command(bashPath, scriptPath, "CO-009")
+	cmd.Dir = f.local
+	cmd.Env = env
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("worktree-merge.sh failed: %v\n%s", err, string(out))
+	}
+
+	// Branch MUST still exist because the concurrent commit landed after the no-op merge.
+	if _, _, revErr := f.svc.runGit(context.Background(), f.local, nil, "rev-parse", "--verify", "refs/heads/spec/CO-009"); revErr != nil {
+		t.Fatalf("spec/CO-009 was deleted after concurrent commit during unpinned no-op merge: %v\n%s", revErr, string(out))
+	}
+}
+
+func TestRunScript_KillsProcessGroupOnCancel(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX process group test runs on Linux/macOS")
+	}
+	f := newHandoffFixture(t)
+	scriptsDir := t.TempDir()
+	hangScript := "#!/bin/bash\nsleep 30 &\nwait\n"
+	if err := os.WriteFile(filepath.Join(scriptsDir, "hang.sh"), []byte(hangScript), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for _, req := range []string{"worktree-create.sh", "worktree-merge.sh"} {
+		raw, err := os.ReadFile(filepath.Join(f.scriptsDir, req))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(scriptsDir, req), raw, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	svc, err := NewService(Config{
+		RepoRoot:          f.local,
+		Store:             f.store,
+		ScriptsDir:        scriptsDir,
+		DefaultBaseBranch: "main",
+		Env:               f.env,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Millisecond)
+	defer cancel()
+	start := time.Now()
+	_, _, runErr := svc.runScript(ctx, "hang.sh", nil)
+	elapsed := time.Since(start)
+	if !errors.Is(runErr, context.DeadlineExceeded) {
+		t.Fatalf("runScript(hang.sh) err = %v, want DeadlineExceeded", runErr)
+	}
+	if elapsed > 3*time.Second {
+		t.Fatalf("runScript(hang.sh) took %v to cancel, expected prompt process-group kill", elapsed)
+	}
+}
