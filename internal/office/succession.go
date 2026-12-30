@@ -124,6 +124,10 @@ type SuccessionService struct {
 	grantMu      sync.Mutex
 	lastGrantSeq int64
 	grants       map[archiveGrantKey]ArchiveReadGrant
+
+	// Optional test hooks (nil in production).
+	beforeSelectivePublish func()
+	writeAtomic            func(root *os.Root, name string, data []byte, perm os.FileMode) error
 }
 
 // NewSuccessionService creates a validated SuccessionService rooted at workspaceRoot.
@@ -408,15 +412,18 @@ func (s *SuccessionService) ListArchivedFiles(ctx context.Context, seatID, archi
 func (s *SuccessionService) requireArchiveGrant(ctx context.Context, seatID, archiveID, action, relPath string) (string, error) {
 	seat, err := s.store.GetSeat(ctx, seatID)
 	if errors.Is(err, store.ErrNotFound) {
-		_, _ = s.store.AppendEvent(ctx, EventArchiveReadDenied, "archive", archiveID, seatID, ArchiveReadEvent{
+		denyErr := fmt.Errorf("%w: seat %q is not authorized to read archive %q", ErrArchiveReadDenied, seatID, archiveID)
+		if _, logErr := s.store.AppendEvent(ctx, EventArchiveReadDenied, "archive", archiveID, seatID, ArchiveReadEvent{
 			SeatID:    seatID,
 			ArchiveID: archiveID,
 			Action:    action,
 			Path:      relPath,
 			Reason:    "unknown_seat",
 			ReadAt:    s.now().UTC(),
-		})
-		return "", fmt.Errorf("%w: seat %q is not authorized to read archive %q", ErrArchiveReadDenied, seatID, archiveID)
+		}); logErr != nil {
+			return "", errors.Join(denyErr, fmt.Errorf("office: log archive read denied: %w", logErr))
+		}
+		return "", denyErr
 	}
 	if err != nil {
 		return "", fmt.Errorf("office: load seat %q: %w", seatID, err)
@@ -427,7 +434,8 @@ func (s *SuccessionService) requireArchiveGrant(ctx context.Context, seatID, arc
 		return "", err
 	}
 	if !ok {
-		_, _ = s.store.AppendEvent(ctx, EventArchiveReadDenied, "archive", archiveID, seatID, ArchiveReadEvent{
+		denyErr := fmt.Errorf("%w: seat %q has no logged GrantArchiveRead for archive %q", ErrArchiveReadDenied, seatID, archiveID)
+		if _, logErr := s.store.AppendEvent(ctx, EventArchiveReadDenied, "archive", archiveID, seatID, ArchiveReadEvent{
 			SeatID:         seatID,
 			ArchiveID:      archiveID,
 			ConversationID: seat.ConversationID,
@@ -435,8 +443,10 @@ func (s *SuccessionService) requireArchiveGrant(ctx context.Context, seatID, arc
 			Path:           relPath,
 			Reason:         "missing_grant",
 			ReadAt:         s.now().UTC(),
-		})
-		return "", fmt.Errorf("%w: seat %q has no logged GrantArchiveRead for archive %q", ErrArchiveReadDenied, seatID, archiveID)
+		}); logErr != nil {
+			return "", errors.Join(denyErr, fmt.Errorf("office: log archive read denied: %w", logErr))
+		}
+		return "", denyErr
 	}
 	return seat.ConversationID, nil
 }
@@ -627,11 +637,12 @@ func (s *SuccessionService) executeInherit(
 
 	handoverNote := strings.TrimSpace(req.HandoverNote)
 	var prevHandover []byte
+	prevHandoverPerm := os.FileMode(0o644)
 	hadPrevHandover := false
 
 	if handoverNote != "" {
 		var err error
-		prevHandover, hadPrevHandover, err = s.writeOrAppendHandover(req.SeatID, handoverData{
+		prevHandover, prevHandoverPerm, hadPrevHandover, err = s.writeOrAppendHandover(req.SeatID, handoverData{
 			SeatID:            req.SeatID,
 			SuccessionID:      successionID,
 			Mode:              SuccessionInherit,
@@ -653,7 +664,7 @@ func (s *SuccessionService) executeInherit(
 
 	if _, err := s.store.UpsertSeat(ctx, updatedSeat, ceoActor); err != nil {
 		if handoverNote != "" {
-			s.rollbackHandover(req.SeatID, prevHandover, hadPrevHandover)
+			s.rollbackHandover(req.SeatID, prevHandover, prevHandoverPerm, hadPrevHandover)
 		}
 		return SuccessionResult{}, fmt.Errorf("office: update seat %q: %w", req.SeatID, err)
 	}
@@ -672,7 +683,7 @@ func (s *SuccessionService) executeInherit(
 	if err != nil {
 		s.rollbackSeat(ctx, seat)
 		if handoverNote != "" {
-			s.rollbackHandover(req.SeatID, prevHandover, hadPrevHandover)
+			s.rollbackHandover(req.SeatID, prevHandover, prevHandoverPerm, hadPrevHandover)
 		}
 		return SuccessionResult{}, fmt.Errorf("office: record succession %q: %w", successionID, err)
 	}
@@ -862,12 +873,6 @@ func (s *SuccessionService) executeSelective(
 	if err := s.ensureDirSegments([]string{".office", "archives", "desks"}); err != nil {
 		return SuccessionResult{}, err
 	}
-	if err := s.validateDeskTree(req.SeatID); err != nil {
-		return SuccessionResult{}, err
-	}
-	if err := s.verifySelectedFoldersExist(req.SeatID, selectedFolders); err != nil {
-		return SuccessionResult{}, err
-	}
 
 	archiveID, err := s.nextArchiveID(req.SeatID, now)
 	if err != nil {
@@ -882,14 +887,45 @@ func (s *SuccessionService) executeSelective(
 	stagingDeskAbs := filepath.Join(s.workspaceRoot, ".office", "desks", stagingDeskName)
 	stagingArchiveName := ".tmp-archive-" + s.nextID()
 	stagingArchiveAbs := filepath.Join(s.workspaceRoot, ".office", "archives", "desks", stagingArchiveName)
-	backupDeskAbs := filepath.Join(s.workspaceRoot, ".office", "desks", ".tmp-backup-"+s.nextID())
+	backupDeskName := ".tmp-backup-" + s.nextID()
+	backupDeskAbs := filepath.Join(s.workspaceRoot, ".office", "desks", backupDeskName)
 
 	cleanupStaging := func() {
 		_ = os.RemoveAll(stagingDeskAbs)
 		_ = os.RemoveAll(stagingArchiveAbs)
 	}
 
-	if err := s.partitionDeskSelective(req.SeatID, stagingDeskName, stagingArchiveName, selectedFolders, handoverData{
+	deskInfo, statErr := os.Lstat(deskAbs)
+	if errors.Is(statErr, os.ErrNotExist) {
+		return SuccessionResult{}, fmt.Errorf("%w: seat %q desk does not exist for selective folders %v", ErrInvalidSuccession, req.SeatID, selectedFolders)
+	}
+	if statErr != nil {
+		return SuccessionResult{}, fmt.Errorf("office: inspect desk %q: %w", req.SeatID, statErr)
+	}
+	if deskInfo.Mode()&os.ModeSymlink != 0 || deskInfo.Mode()&os.ModeIrregular != 0 || !deskInfo.IsDir() {
+		return SuccessionResult{}, fmt.Errorf("%w: desk %q is not a real directory", ErrUnsafePath, req.SeatID)
+	}
+
+	// Atomically detach the live desk before validating or partitioning so
+	// concurrent path-based writes to deskAbs cannot slip into backupDeskAbs
+	// after partitioning and be silently deleted.
+	if err := os.Rename(deskAbs, backupDeskAbs); err != nil {
+		return SuccessionResult{}, fmt.Errorf("office: detach desk %q for selective partition: %w", req.SeatID, err)
+	}
+	restoreDesk := func() {
+		_ = os.Rename(backupDeskAbs, deskAbs)
+	}
+
+	if err := s.validateDeskTree(backupDeskName); err != nil {
+		restoreDesk()
+		return SuccessionResult{}, err
+	}
+	if err := s.verifySelectedFoldersExist(backupDeskName, selectedFolders); err != nil {
+		restoreDesk()
+		return SuccessionResult{}, err
+	}
+
+	if err := s.partitionDeskSelective(backupDeskName, stagingDeskName, stagingArchiveName, selectedFolders, handoverData{
 		SeatID:            req.SeatID,
 		SuccessionID:      successionID,
 		Mode:              SuccessionSelective,
@@ -912,22 +948,23 @@ func (s *SuccessionService) executeSelective(
 		ArchivedAt:        now,
 	}); err != nil {
 		cleanupStaging()
+		restoreDesk()
 		return SuccessionResult{}, err
+	}
+
+	if s.beforeSelectivePublish != nil {
+		s.beforeSelectivePublish()
 	}
 
 	if err := os.Rename(stagingArchiveAbs, archiveAbs); err != nil {
 		cleanupStaging()
+		restoreDesk()
 		return SuccessionResult{}, fmt.Errorf("office: publish archive %q: %w", archiveID, err)
 	}
-	if err := os.Rename(deskAbs, backupDeskAbs); err != nil {
-		_ = os.RemoveAll(archiveAbs)
-		cleanupStaging()
-		return SuccessionResult{}, fmt.Errorf("office: backup existing desk %q: %w", req.SeatID, err)
-	}
 	if err := os.Rename(stagingDeskAbs, deskAbs); err != nil {
-		_ = os.Rename(backupDeskAbs, deskAbs)
 		_ = os.RemoveAll(archiveAbs)
 		cleanupStaging()
+		restoreDesk()
 		return SuccessionResult{}, fmt.Errorf("office: activate selective desk %q: %w", req.SeatID, err)
 	}
 
@@ -1078,7 +1115,11 @@ func (s *SuccessionService) partitionDeskSelective(
 				return fmt.Errorf("office: read carried-over %s: %w", handoverFilename, readErr)
 			}
 			updated := string(prev) + formatHandoverAppendSection(handover)
-			if err := writeFileInRoot(dstDeskRoot, handoverFilename, []byte(updated), 0o644); err != nil {
+			perm := info.Mode().Perm()
+			if perm == 0 {
+				perm = 0o644
+			}
+			if err := writeFileInRoot(dstDeskRoot, handoverFilename, []byte(updated), perm); err != nil {
 				return fmt.Errorf("office: update carried-over %s: %w", handoverFilename, err)
 			}
 		}
@@ -1451,6 +1492,7 @@ func writeArchiveChatMetadataInRoot(archiveRoot *os.Root, meta archiveChatMetada
 			return "", false, err
 		}
 		if err := copyFileWithinRoot(archiveRoot, chatMetadataFilename, preservedName, info.Mode().Perm()); err != nil {
+			_ = archiveRoot.Remove(preservedName)
 			return "", false, fmt.Errorf("office: preserve predecessor %s: %w", chatMetadataFilename, err)
 		}
 	} else if !errors.Is(statErr, os.ErrNotExist) {
@@ -1590,32 +1632,43 @@ func formatHandoverAppendSection(d handoverData) string {
 	return b.String()
 }
 
-func (s *SuccessionService) writeOrAppendHandover(seatID string, d handoverData, appendIfExists bool) ([]byte, bool, error) {
+func (s *SuccessionService) writeFileAtomic(root *os.Root, name string, data []byte, perm os.FileMode) error {
+	if s.writeAtomic != nil {
+		return s.writeAtomic(root, name, data, perm)
+	}
+	return writeFileAtomicInRoot(root, name, data, perm)
+}
+
+func (s *SuccessionService) writeOrAppendHandover(seatID string, d handoverData, appendIfExists bool) ([]byte, os.FileMode, bool, error) {
 	root, err := s.openSafeDir([]string{".office", "desks", seatID})
 	if err != nil {
-		return nil, false, err
+		return nil, 0, false, err
 	}
 	defer root.Close()
 
 	var prev []byte
+	perm := os.FileMode(0o644)
 	existed := false
 	info, err := root.Lstat(handoverFilename)
 	if err == nil {
 		if info.Mode()&os.ModeSymlink != 0 || info.Mode()&os.ModeIrregular != 0 || !info.Mode().IsRegular() {
-			return nil, false, fmt.Errorf("%w: %s is not a regular file", ErrUnsafePath, handoverFilename)
+			return nil, 0, false, fmt.Errorf("%w: %s is not a regular file", ErrUnsafePath, handoverFilename)
+		}
+		if p := info.Mode().Perm(); p != 0 {
+			perm = p
 		}
 		f, openErr := root.Open(handoverFilename)
 		if openErr != nil {
-			return nil, false, fmt.Errorf("office: read existing %s: %w", handoverFilename, openErr)
+			return nil, 0, false, fmt.Errorf("office: read existing %s: %w", handoverFilename, openErr)
 		}
 		prev, err = io.ReadAll(f)
 		_ = f.Close()
 		if err != nil {
-			return nil, false, fmt.Errorf("office: read existing %s: %w", handoverFilename, err)
+			return nil, 0, false, fmt.Errorf("office: read existing %s: %w", handoverFilename, err)
 		}
 		existed = true
 	} else if !errors.Is(err, os.ErrNotExist) {
-		return nil, false, fmt.Errorf("office: inspect %s: %w", handoverFilename, err)
+		return nil, 0, false, fmt.Errorf("office: inspect %s: %w", handoverFilename, err)
 	}
 
 	var content string
@@ -1625,20 +1678,23 @@ func (s *SuccessionService) writeOrAppendHandover(seatID string, d handoverData,
 		content = formatHandoverMarkdown(d)
 	}
 
-	if err := writeFileInRoot(root, handoverFilename, []byte(content), 0o644); err != nil {
-		return nil, false, fmt.Errorf("office: write %s: %w", handoverFilename, err)
+	if err := s.writeFileAtomic(root, handoverFilename, []byte(content), perm); err != nil {
+		return nil, 0, false, fmt.Errorf("office: write %s: %w", handoverFilename, err)
 	}
-	return prev, existed, nil
+	return prev, perm, existed, nil
 }
 
-func (s *SuccessionService) rollbackHandover(seatID string, prev []byte, existed bool) {
+func (s *SuccessionService) rollbackHandover(seatID string, prev []byte, perm os.FileMode, existed bool) {
 	root, err := s.openSafeDir([]string{".office", "desks", seatID})
 	if err != nil {
 		return
 	}
 	defer root.Close()
 	if existed {
-		_ = writeFileInRoot(root, handoverFilename, prev, 0o644)
+		if perm == 0 {
+			perm = 0o644
+		}
+		_ = s.writeFileAtomic(root, handoverFilename, prev, perm)
 	} else {
 		_ = root.Remove(handoverFilename)
 	}
@@ -1894,7 +1950,7 @@ func isWindowsReservedName(seg string) bool {
 	}
 	base = strings.TrimRight(base, " ")
 	switch strings.ToUpper(base) {
-	case "CON", "PRN", "AUX", "NUL",
+	case "CON", "CONIN$", "CONOUT$", "PRN", "AUX", "NUL",
 		"COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9",
 		"LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9":
 		return true

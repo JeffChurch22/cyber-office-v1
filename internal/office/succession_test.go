@@ -1190,3 +1190,168 @@ func TestSuccession_RollbackRestoresPredecessorMetadataAfterPartialWrite(t *test
 		t.Fatalf("staging desk dir should not remain after rollback, err = %v", err)
 	}
 }
+
+func TestSuccession_SelectiveDetachesDeskBeforePartitioning(t *testing.T) {
+	ctx := context.Background()
+	ws, _, svc := setupSuccessionEnv(t)
+
+	seedDeskFile(t, ws, "backend-lead", "keep/a.md", "keep me")
+	seedDeskFile(t, ws, "backend-lead", "old/b.md", "archive me")
+
+	deskAbs := filepath.Join(ws, ".office", "desks", "backend-lead")
+
+	// A validation failure after detaching must restore the desk with no leftover temp dir.
+	if _, err := svc.ExecuteSuccession(ctx, SuccessionRequest{
+		SeatID:          "backend-lead",
+		Mode:            SuccessionSelective,
+		DecisionBy:      "ceo",
+		SelectedFolders: []string{"does-not-exist"},
+	}); !errors.Is(err, ErrInvalidSuccession) {
+		t.Fatalf("missing selected folder err = %v, want ErrInvalidSuccession", err)
+	}
+	if b, err := os.ReadFile(filepath.Join(deskAbs, "old", "b.md")); err != nil || string(b) != "archive me" {
+		t.Fatalf("desk not restored after failed validation: (%q, %v)", string(b), err)
+	}
+
+	var lateWriteErr error
+	hookRan := false
+	svc.beforeSelectivePublish = func() {
+		hookRan = true
+		lateWriteErr = os.WriteFile(filepath.Join(deskAbs, "late.md"), []byte("must not silently vanish"), 0o644)
+	}
+
+	res, err := svc.ExecuteSuccession(ctx, SuccessionRequest{
+		SeatID:          "backend-lead",
+		Mode:            SuccessionSelective,
+		DecisionBy:      "ceo",
+		SelectedFolders: []string{"keep"},
+		HandoverNote:    "detach before partition",
+	})
+	if err != nil {
+		t.Fatalf("ExecuteSuccession(selective): %v", err)
+	}
+	if !hookRan {
+		t.Fatal("beforeSelectivePublish hook did not run")
+	}
+	if !errors.Is(lateWriteErr, os.ErrNotExist) {
+		t.Fatalf("late write to detached deskAbs returned %v, want os.ErrNotExist (no silent loss)", lateWriteErr)
+	}
+
+	if b, err := os.ReadFile(filepath.Join(deskAbs, "keep", "a.md")); err != nil || string(b) != "keep me" {
+		t.Fatalf("retained keep/a.md = (%q, %v)", string(b), err)
+	}
+	archiveAbs := filepath.Join(ws, filepath.FromSlash(res.ArchivePath))
+	if b, err := os.ReadFile(filepath.Join(archiveAbs, "old", "b.md")); err != nil || string(b) != "archive me" {
+		t.Fatalf("archived old/b.md = (%q, %v)", string(b), err)
+	}
+
+	desksEntries, err := os.ReadDir(filepath.Join(ws, ".office", "desks"))
+	if err != nil {
+		t.Fatalf("ReadDir(desks): %v", err)
+	}
+	for _, entry := range desksEntries {
+		if strings.HasPrefix(entry.Name(), ".tmp-") {
+			t.Fatalf("unexpected leftover temp entry in desks dir: %s", entry.Name())
+		}
+	}
+}
+
+func TestSuccession_InheritHandoverAtomicWritePreservesContentAndMode(t *testing.T) {
+	ctx := context.Background()
+	ws, _, svc := setupSuccessionEnv(t)
+
+	const origContent = "# Original Handover\n\nDo not truncate me.\n"
+	handoverPath := filepath.Join(ws, ".office", "desks", "backend-lead", handoverFilename)
+	if err := os.MkdirAll(filepath.Dir(handoverPath), 0o755); err != nil {
+		t.Fatalf("MkdirAll: %v", err)
+	}
+	if err := os.WriteFile(handoverPath, []byte(origContent), 0o600); err != nil {
+		t.Fatalf("WriteFile(HANDOVER.md): %v", err)
+	}
+	if runtime.GOOS != "windows" {
+		if err := os.Chmod(handoverPath, 0o600); err != nil {
+			t.Fatalf("Chmod: %v", err)
+		}
+	}
+
+	// Simulate an atomic write failure (e.g. disk full / I/O error).
+	injectedErr := errors.New("simulated disk full")
+	var capturedPerm os.FileMode
+	svc.writeAtomic = func(_ *os.Root, _ string, _ []byte, perm os.FileMode) error {
+		capturedPerm = perm
+		return injectedErr
+	}
+
+	_, err := svc.ExecuteSuccession(ctx, SuccessionRequest{
+		SeatID:       "backend-lead",
+		Mode:         SuccessionInherit,
+		DecisionBy:   "ceo",
+		HandoverNote: "this update must fail without damaging HANDOVER.md",
+	})
+	if !errors.Is(err, injectedErr) {
+		t.Fatalf("ExecuteSuccession(inherit) err = %v, want %v", err, injectedErr)
+	}
+	if got, readErr := os.ReadFile(handoverPath); readErr != nil || string(got) != origContent {
+		t.Fatalf("HANDOVER.md after failed write = (%q, %v), want intact %q", string(got), readErr, origContent)
+	}
+	if runtime.GOOS != "windows" && capturedPerm != 0o600 {
+		t.Fatalf("writeAtomic perm = %o, want 600", capturedPerm)
+	}
+
+	// Clear hook and verify normal append uses atomic replacement and preserves mode.
+	svc.writeAtomic = nil
+	if _, err := svc.ExecuteSuccession(ctx, SuccessionRequest{
+		SeatID:       "backend-lead",
+		Mode:         SuccessionInherit,
+		DecisionBy:   "ceo",
+		HandoverNote: "appended safely",
+	}); err != nil {
+		t.Fatalf("ExecuteSuccession(inherit append): %v", err)
+	}
+	updated, err := os.ReadFile(handoverPath)
+	if err != nil {
+		t.Fatalf("ReadFile(updated HANDOVER.md): %v", err)
+	}
+	if !strings.HasPrefix(string(updated), origContent) || !strings.Contains(string(updated), "appended safely") {
+		t.Fatalf("updated HANDOVER.md missing original or appended text: %q", string(updated))
+	}
+	if runtime.GOOS != "windows" {
+		info, err := os.Stat(handoverPath)
+		if err != nil {
+			t.Fatalf("Stat(HANDOVER.md): %v", err)
+		}
+		if info.Mode().Perm() != 0o600 {
+			t.Fatalf("updated HANDOVER.md mode = %o, want 600", info.Mode().Perm())
+		}
+	}
+
+	// Verify rollbackHandover also uses atomic replacement and preserves mode.
+	var rollbackUsedAtomic bool
+	var rollbackPerm os.FileMode
+	svc.writeAtomic = func(root *os.Root, name string, data []byte, perm os.FileMode) error {
+		rollbackUsedAtomic = true
+		rollbackPerm = perm
+		return writeFileAtomicInRoot(root, name, data, perm)
+	}
+	svc.rollbackHandover("backend-lead", []byte(origContent), 0o600, true)
+	if !rollbackUsedAtomic {
+		t.Fatal("rollbackHandover did not use atomic writer")
+	}
+	if runtime.GOOS != "windows" && rollbackPerm != 0o600 {
+		t.Fatalf("rollbackHandover perm = %o, want 600", rollbackPerm)
+	}
+	if got, err := os.ReadFile(handoverPath); err != nil || string(got) != origContent {
+		t.Fatalf("HANDOVER.md after rollback = (%q, %v), want %q", string(got), err, origContent)
+	}
+}
+
+func TestSuccession_RejectsConInConOutReservedNames(t *testing.T) {
+	for _, bad := range []string{"CONIN$", "CONOUT$", "conin$.txt", "conout$.md"} {
+		if err := validateSegment("seat_id", bad); !errors.Is(err, ErrUnsafePath) {
+			t.Fatalf("validateSegment(%q) = %v, want ErrUnsafePath", bad, err)
+		}
+		if _, err := normalizeRelativePath("references/"+bad, false); !errors.Is(err, ErrUnsafePath) {
+			t.Fatalf("normalizeRelativePath(%q) = %v, want ErrUnsafePath", bad, err)
+		}
+	}
+}
