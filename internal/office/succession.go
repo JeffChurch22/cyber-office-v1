@@ -711,7 +711,7 @@ func (s *SuccessionService) executeArchive(
 	successionID, deskRel string,
 	now time.Time,
 ) (SuccessionResult, error) {
-	newConvID, err := s.resolveRotatedConversationID(req.SeatID, seat.ConversationID, req.NewConversationID)
+	newConvID, err := s.resolveRotatedConversationID(ctx, req.SeatID, seat.ConversationID, req.NewConversationID)
 	if err != nil {
 		return SuccessionResult{}, err
 	}
@@ -851,7 +851,7 @@ func (s *SuccessionService) executeSelective(
 	if err != nil {
 		return SuccessionResult{}, err
 	}
-	newConvID, err := s.resolveRotatedConversationID(req.SeatID, seat.ConversationID, req.NewConversationID)
+	newConvID, err := s.resolveRotatedConversationID(ctx, req.SeatID, seat.ConversationID, req.NewConversationID)
 	if err != nil {
 		return SuccessionResult{}, err
 	}
@@ -1266,8 +1266,8 @@ func normalizeRelativePath(raw string, allowTrailingSlash bool) (string, error) 
 
 	parts := strings.Split(slash, "/")
 	for _, seg := range parts {
-		if seg == "" || seg == "." || seg == ".." || strings.ContainsRune(seg, '\\') {
-			return "", fmt.Errorf("%w: path %q contains unsafe segment %q", ErrUnsafePath, raw, seg)
+		if reason := unsafeSegmentReason(seg); reason != "" {
+			return "", fmt.Errorf("%w: path %q contains unsafe segment %q (%s)", ErrUnsafePath, raw, seg, reason)
 		}
 	}
 	return strings.Join(parts, "/"), nil
@@ -1327,21 +1327,57 @@ func pathHasPrefix(s, prefix string, caseInsensitive bool) bool {
 	return strings.HasPrefix(s, prefix)
 }
 
-func (s *SuccessionService) resolveRotatedConversationID(seatID, oldConvID, requested string) (string, error) {
+func (s *SuccessionService) resolveRotatedConversationID(ctx context.Context, seatID, oldConvID, requested string) (string, error) {
+	used, err := s.usedConversationIDs(ctx, seatID, oldConvID)
+	if err != nil {
+		return "", err
+	}
 	trimmed := strings.TrimSpace(requested)
 	if trimmed != "" {
-		if trimmed == oldConvID {
-			return "", fmt.Errorf("%w: new_conversation_id must differ from current conversation_id %q", ErrInvalidSuccession, oldConvID)
+		if used[trimmed] {
+			return "", fmt.Errorf("%w: new_conversation_id %q was already used by seat %q", ErrInvalidSuccession, trimmed, seatID)
 		}
 		return trimmed, nil
 	}
 	for range 8 {
 		candidate := "conv-" + seatID + "-" + s.nextID()
-		if candidate != oldConvID {
+		if !used[candidate] {
 			return candidate, nil
 		}
 	}
 	return "", fmt.Errorf("%w: failed to generate distinct conversation_id", ErrInvalidSuccession)
+}
+
+func (s *SuccessionService) usedConversationIDs(ctx context.Context, seatID, currentConvID string) (map[string]bool, error) {
+	used := make(map[string]bool)
+	if currentConvID != "" {
+		used[currentConvID] = true
+	}
+
+	records, err := s.store.ListSuccessionsBySeat(ctx, seatID)
+	if err != nil {
+		return nil, fmt.Errorf("office: list prior successions for %q: %w", seatID, err)
+	}
+	for _, sc := range records {
+		if sc.OldConversationID != "" {
+			used[sc.OldConversationID] = true
+		}
+		if sc.NewConversationID != "" {
+			used[sc.NewConversationID] = true
+		}
+	}
+
+	s.grantMu.Lock()
+	defer s.grantMu.Unlock()
+	if err := s.syncGrantsLocked(ctx); err != nil {
+		return nil, err
+	}
+	for k := range s.grants {
+		if k.seatID == seatID && k.conversationID != "" {
+			used[k.conversationID] = true
+		}
+	}
+	return used, nil
 }
 
 func (s *SuccessionService) nextArchiveID(seatID string, now time.Time) (string, error) {
@@ -1426,7 +1462,7 @@ func writeArchiveChatMetadataInRoot(archiveRoot *os.Root, meta archiveChatMetada
 		return preservedName, false, fmt.Errorf("office: marshal chat metadata: %w", err)
 	}
 	raw = append(raw, '\n')
-	if err := writeFileInRoot(archiveRoot, chatMetadataFilename, raw, 0o644); err != nil {
+	if err := writeFileAtomicInRoot(archiveRoot, chatMetadataFilename, raw, 0o644); err != nil {
 		return preservedName, false, fmt.Errorf("office: write %s: %w", chatMetadataFilename, err)
 	}
 	return preservedName, true, nil
@@ -1479,11 +1515,13 @@ func (s *SuccessionService) rollbackArchiveMove(deskAbs, archiveAbs, stagingDesk
 	}
 	if deskExisted {
 		if preservedMetaName != "" {
-			if wroteMeta {
-				_ = os.Remove(filepath.Join(archiveAbs, chatMetadataFilename))
-				_ = os.Rename(filepath.Join(archiveAbs, preservedMetaName), filepath.Join(archiveAbs, chatMetadataFilename))
-			} else {
-				_ = os.Remove(filepath.Join(archiveAbs, preservedMetaName))
+			preservedPath := filepath.Join(archiveAbs, preservedMetaName)
+			metaPath := filepath.Join(archiveAbs, chatMetadataFilename)
+			// Always restore the intact predecessor backup rather than deleting it,
+			// so a partial write before an error can never leave a damaged file behind.
+			if err := os.Rename(preservedPath, metaPath); err != nil && !errors.Is(err, os.ErrNotExist) {
+				_ = os.Remove(metaPath)
+				_ = os.Rename(preservedPath, metaPath)
 			}
 		} else if wroteMeta {
 			_ = os.Remove(filepath.Join(archiveAbs, chatMetadataFilename))
@@ -1616,6 +1654,48 @@ func writeFileInRoot(root *os.Root, name string, data []byte, perm os.FileMode) 
 		return err
 	}
 	return f.Close()
+}
+
+// writeFileAtomicInRoot writes data to a unique temporary file inside root and
+// renames it into place so a failed or partial write never damages an existing file.
+func writeFileAtomicInRoot(root *os.Root, name string, data []byte, perm os.FileMode) error {
+	var tmpName string
+	var f *os.File
+	for range 16 {
+		var buf [8]byte
+		if _, err := rand.Read(buf[:]); err != nil {
+			return fmt.Errorf("generate temp filename: %w", err)
+		}
+		candidate := fmt.Sprintf("%s.tmp-%s", name, hex.EncodeToString(buf[:]))
+		opened, err := root.OpenFile(candidate, os.O_CREATE|os.O_WRONLY|os.O_EXCL, perm)
+		if errors.Is(err, os.ErrExist) {
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		tmpName = candidate
+		f = opened
+		break
+	}
+	if f == nil {
+		return fmt.Errorf("could not create unique temp file for %q", name)
+	}
+	cleanup := func() { _ = root.Remove(tmpName) }
+	if _, err := f.Write(data); err != nil {
+		_ = f.Close()
+		cleanup()
+		return err
+	}
+	if err := f.Close(); err != nil {
+		cleanup()
+		return err
+	}
+	if err := root.Rename(tmpName, name); err != nil {
+		cleanup()
+		return err
+	}
+	return nil
 }
 
 // ensureDirSegments creates each segment under workspaceRoot one level at a time
@@ -1780,8 +1860,45 @@ func validateSegment(field, value string) error {
 	if value == "" || strings.TrimSpace(value) != value {
 		return fmt.Errorf("%w: %s %q cannot be empty or have surrounding whitespace", ErrInvalidSuccession, field, value)
 	}
-	if value == "." || value == ".." || strings.ContainsAny(value, "/\\:\x00") {
-		return fmt.Errorf("%w: %s %q must be a single safe path segment", ErrUnsafePath, field, value)
+	if reason := unsafeSegmentReason(value); reason != "" {
+		return fmt.Errorf("%w: %s %q %s", ErrUnsafePath, field, value, reason)
 	}
 	return nil
+}
+
+func unsafeSegmentReason(seg string) string {
+	if seg == "" || seg == "." || seg == ".." {
+		return "must be a single safe path segment"
+	}
+	if strings.ContainsAny(seg, `/\:<>|?*"`) {
+		return "contains forbidden path character"
+	}
+	for _, r := range seg {
+		if r < 0x20 {
+			return "contains control character"
+		}
+	}
+	if strings.HasSuffix(seg, ".") || strings.HasSuffix(seg, " ") {
+		return "must not end with a dot or space"
+	}
+	if isWindowsReservedName(seg) {
+		return "is a Windows reserved device name"
+	}
+	return ""
+}
+
+func isWindowsReservedName(seg string) bool {
+	base := seg
+	if idx := strings.IndexByte(base, '.'); idx >= 0 {
+		base = base[:idx]
+	}
+	base = strings.TrimRight(base, " ")
+	switch strings.ToUpper(base) {
+	case "CON", "PRN", "AUX", "NUL",
+		"COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9",
+		"LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9":
+		return true
+	default:
+		return false
+	}
 }

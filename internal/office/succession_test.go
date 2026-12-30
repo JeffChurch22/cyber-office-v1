@@ -946,3 +946,247 @@ func TestSuccession_ConcurrentOperationsRaceFree(t *testing.T) {
 		t.Fatalf("concurrent operation failed: %v", err)
 	}
 }
+
+func TestSuccession_RejectsConversationIDReusePreventingGrantRevival(t *testing.T) {
+	ctx := context.Background()
+	ws, st, svc := setupSuccessionEnv(t)
+
+	seedDeskFile(t, ws, "backend-lead", "notes/secret.md", "confidential")
+	seedDeskFile(t, ws, "backend-lead", "references/doc.md", "ref doc")
+
+	// 1. Rotate conv-orig-1 -> conv-A (creates archive1).
+	resA, err := svc.ExecuteSuccession(ctx, SuccessionRequest{
+		SeatID:            "backend-lead",
+		Mode:              SuccessionArchive,
+		DecisionBy:        "ceo",
+		NewConversationID: "conv-A",
+	})
+	if err != nil {
+		t.Fatalf("ExecuteSuccession(-> conv-A): %v", err)
+	}
+
+	// 2. Grant archive read on archive1 under conv-A and verify read succeeds.
+	if _, err := svc.GrantArchiveRead(ctx, "backend-lead", resA.ArchiveID, "audit under conv-A"); err != nil {
+		t.Fatalf("GrantArchiveRead(conv-A): %v", err)
+	}
+	got, err := svc.ReadArchivedFile(ctx, "backend-lead", resA.ArchiveID, "notes/secret.md")
+	if err != nil || string(got) != "confidential" {
+		t.Fatalf("ReadArchivedFile under conv-A = (%q, %v), want confidential", string(got), err)
+	}
+
+	// 3. Rotate conv-A -> conv-B; old grant must no longer work.
+	seedDeskFile(t, ws, "backend-lead", "references/doc.md", "ref doc b")
+	if _, err := svc.ExecuteSuccession(ctx, SuccessionRequest{
+		SeatID:            "backend-lead",
+		Mode:              SuccessionArchive,
+		DecisionBy:        "ceo",
+		NewConversationID: "conv-B",
+	}); err != nil {
+		t.Fatalf("ExecuteSuccession(-> conv-B): %v", err)
+	}
+	if _, err := svc.ReadArchivedFile(ctx, "backend-lead", resA.ArchiveID, "notes/secret.md"); !errors.Is(err, ErrArchiveReadDenied) {
+		t.Fatalf("ReadArchivedFile under conv-B err = %v, want ErrArchiveReadDenied", err)
+	}
+
+	// 4. Attempting to rotate back to conv-A (A -> B -> A) in archive mode MUST fail.
+	if _, err := svc.ExecuteSuccession(ctx, SuccessionRequest{
+		SeatID:            "backend-lead",
+		Mode:              SuccessionArchive,
+		DecisionBy:        "ceo",
+		NewConversationID: "conv-A",
+	}); !errors.Is(err, ErrInvalidSuccession) {
+		t.Fatalf("ExecuteSuccession(archive back to conv-A) err = %v, want ErrInvalidSuccession", err)
+	}
+
+	// 5. Attempting to rotate back to conv-A in selective mode MUST also fail.
+	seedDeskFile(t, ws, "backend-lead", "references/doc.md", "ref doc c")
+	if _, err := svc.ExecuteSuccession(ctx, SuccessionRequest{
+		SeatID:            "backend-lead",
+		Mode:              SuccessionSelective,
+		DecisionBy:        "ceo",
+		SelectedFolders:   []string{"references"},
+		NewConversationID: "conv-A",
+	}); !errors.Is(err, ErrInvalidSuccession) {
+		t.Fatalf("ExecuteSuccession(selective back to conv-A) err = %v, want ErrInvalidSuccession", err)
+	}
+
+	// 6. Attempting to reuse the original pre-succession conversation_id MUST also fail.
+	if _, err := svc.ExecuteSuccession(ctx, SuccessionRequest{
+		SeatID:            "backend-lead",
+		Mode:              SuccessionArchive,
+		DecisionBy:        "ceo",
+		NewConversationID: "conv-orig-1",
+	}); !errors.Is(err, ErrInvalidSuccession) {
+		t.Fatalf("ExecuteSuccession(reuse conv-orig-1) err = %v, want ErrInvalidSuccession", err)
+	}
+
+	// 7. Seat remains on conv-B and old archive1 grant is still denied.
+	seat, err := st.GetSeat(ctx, "backend-lead")
+	if err != nil || seat.ConversationID != "conv-B" {
+		t.Fatalf("seat = (%+v, %v), want ConversationID=conv-B", seat, err)
+	}
+	if _, err := svc.ReadArchivedFile(ctx, "backend-lead", resA.ArchiveID, "notes/secret.md"); !errors.Is(err, ErrArchiveReadDenied) {
+		t.Fatalf("ReadArchivedFile after rejected reuse err = %v, want ErrArchiveReadDenied", err)
+	}
+}
+
+func TestSuccession_RejectsWindowsAliasesReservedNamesAndInvalidChars(t *testing.T) {
+	ctx := context.Background()
+	ws, _, svc := setupSuccessionEnv(t)
+
+	seedDeskFile(t, ws, "backend-lead", "references/console.md", "ok console")
+	seedDeskFile(t, ws, "backend-lead", "references/my notes.md", "ok space")
+	seedDeskFile(t, ws, "backend-lead", "references/.hidden", "ok dotfile")
+	seedDeskFile(t, ws, "backend-lead", "references/go/style.md", "go style")
+	seedDeskFile(t, ws, "backend-lead", "scratch/tmp.txt", "scratch")
+
+	// 1. Unsafe seat_id / archive_id segments must fail with ErrUnsafePath.
+	badSegments := []string{
+		"backend-lead.",
+		"backend-lead..",
+		"CON",
+		"con",
+		"PRN",
+		"AUX",
+		"NUL",
+		"NUL.txt",
+		"COM1",
+		"com9.log",
+		"LPT1",
+		"lpt9.tar.gz",
+		"CON .txt",
+		"seat<1",
+		"seat>1",
+		`seat"1`,
+		"seat|1",
+		"seat?1",
+		"seat*1",
+		"seat\x091",
+		"seat\x0a1",
+	}
+	for _, seg := range badSegments {
+		if _, err := svc.ExecuteSuccession(ctx, SuccessionRequest{
+			SeatID:     seg,
+			Mode:       SuccessionArchive,
+			DecisionBy: "ceo",
+		}); !errors.Is(err, ErrUnsafePath) {
+			t.Fatalf("ExecuteSuccession seatID=%q err = %v, want ErrUnsafePath", seg, err)
+		}
+		if _, err := svc.GrantArchiveRead(ctx, seg, "backend-lead-20261227T061500Z", "reason"); !errors.Is(err, ErrUnsafePath) {
+			t.Fatalf("GrantArchiveRead seatID=%q err = %v, want ErrUnsafePath", seg, err)
+		}
+		if _, err := svc.GrantArchiveRead(ctx, "backend-lead", seg, "reason"); !errors.Is(err, ErrUnsafePath) {
+			t.Fatalf("GrantArchiveRead archiveID=%q err = %v, want ErrUnsafePath", seg, err)
+		}
+	}
+
+	// 2. Unsafe selective folder paths (trailing dot/space, reserved device names, invalid Windows chars)
+	// must fail with ErrUnsafePath before touching the desk.
+	badRelPaths := []string{
+		"references.",
+		"references./go",
+		"references/go.",
+		"references /go",
+		"references /",
+		"references/go ",
+		"CON",
+		"references/NUL",
+		"references/com1.txt",
+		"LPT9/style.md",
+		"prn.md",
+		"references/CON .txt",
+		"references/a<b.md",
+		"references/a>b.md",
+		`references/a"b.md`,
+		"references/a|b.md",
+		"references/a?b.md",
+		"references/a*b.md",
+		"references/a\x09b.md",
+	}
+	for _, badPath := range badRelPaths {
+		_, err := svc.ExecuteSuccession(ctx, SuccessionRequest{
+			SeatID:          "backend-lead",
+			Mode:            SuccessionSelective,
+			DecisionBy:      "ceo",
+			SelectedFolders: []string{badPath},
+		})
+		if !errors.Is(err, ErrUnsafePath) && !errors.Is(err, ErrInvalidSuccession) {
+			t.Fatalf("ExecuteSuccession(selective %q) err = %v, want ErrUnsafePath or ErrInvalidSuccession", badPath, err)
+		}
+		// Specifically ensure trailing-dot, internal trailing-space, reserved names, and invalid chars hit ErrUnsafePath.
+		if strings.TrimSpace(badPath) == badPath && !errors.Is(err, ErrUnsafePath) {
+			t.Fatalf("ExecuteSuccession(selective %q) err = %v, want ErrUnsafePath", badPath, err)
+		}
+	}
+
+	// 3. Valid look-alike names (console.md, internal spaces, leading dotfile) still succeed.
+	res, err := svc.ExecuteSuccession(ctx, SuccessionRequest{
+		SeatID:          "backend-lead",
+		Mode:            SuccessionSelective,
+		DecisionBy:      "ceo",
+		SelectedFolders: []string{"references/go"},
+	})
+	if err != nil {
+		t.Fatalf("ExecuteSuccession(selective valid): %v", err)
+	}
+	if _, err := svc.GrantArchiveRead(ctx, "backend-lead", res.ArchiveID, "check safe and unsafe reads"); err != nil {
+		t.Fatalf("GrantArchiveRead: %v", err)
+	}
+
+	for _, okRel := range []string{"references/console.md", "references/my notes.md", "references/.hidden"} {
+		if _, err := svc.ReadArchivedFile(ctx, "backend-lead", res.ArchiveID, okRel); err != nil {
+			t.Fatalf("ReadArchivedFile(%q) failed unexpectedly: %v", okRel, err)
+		}
+	}
+	for _, badPath := range badRelPaths {
+		if _, err := svc.ReadArchivedFile(ctx, "backend-lead", res.ArchiveID, badPath); err == nil {
+			t.Fatalf("ReadArchivedFile(%q) unexpectedly succeeded", badPath)
+		}
+	}
+}
+
+func TestSuccession_RollbackRestoresPredecessorMetadataAfterPartialWrite(t *testing.T) {
+	ws, _, svc := setupSuccessionEnv(t)
+
+	const originalMeta = "{\"predecessor\":\"intact-original-payload\"}\n"
+	const truncatedMeta = "{\"predec"
+	const preservedName = "chat_metadata.predecessor.json"
+
+	deskAbs := filepath.Join(ws, ".office", "desks", "backend-lead")
+	archiveAbs := filepath.Join(ws, ".office", "archives", "desks", "backend-lead-partial")
+	stagingDeskAbs := filepath.Join(ws, ".office", "desks", ".staging-partial")
+
+	if err := os.MkdirAll(archiveAbs, 0o755); err != nil {
+		t.Fatalf("MkdirAll(archiveAbs): %v", err)
+	}
+	if err := os.MkdirAll(stagingDeskAbs, 0o755); err != nil {
+		t.Fatalf("MkdirAll(stagingDeskAbs): %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(archiveAbs, preservedName), []byte(originalMeta), 0o644); err != nil {
+		t.Fatalf("WriteFile(preserved): %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(archiveAbs, chatMetadataFilename), []byte(truncatedMeta), 0o644); err != nil {
+		t.Fatalf("WriteFile(truncated): %v", err)
+	}
+
+	// Simulate rollback after writeArchiveChatMetadataInRoot returned (preservedName, false, err)
+	// following a partial/failed write to chat_metadata.json.
+	svc.rollbackArchiveMove(deskAbs, archiveAbs, stagingDeskAbs, true, preservedName, false)
+
+	got, err := os.ReadFile(filepath.Join(deskAbs, chatMetadataFilename))
+	if err != nil {
+		t.Fatalf("ReadFile(restored chat_metadata.json): %v", err)
+	}
+	if string(got) != originalMeta {
+		t.Fatalf("restored chat_metadata.json = %q, want intact predecessor %q", string(got), originalMeta)
+	}
+	if _, err := os.Lstat(filepath.Join(deskAbs, preservedName)); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("preserved backup %s should not remain after rollback, err = %v", preservedName, err)
+	}
+	if _, err := os.Lstat(archiveAbs); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("archive dir should not remain after rollback, err = %v", err)
+	}
+	if _, err := os.Lstat(stagingDeskAbs); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("staging desk dir should not remain after rollback, err = %v", err)
+	}
+}
