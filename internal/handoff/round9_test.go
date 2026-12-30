@@ -3,6 +3,7 @@ package handoff
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -23,6 +24,7 @@ func TestAbortInProgressMerge_CleansMergeHead(t *testing.T) {
 	f.commitFile(f.local, "conflict.txt", "branch\n", "branch conflict")
 	f.git(f.local, "checkout", "main")
 	f.commitFile(f.local, "conflict.txt", "main\n", "main conflict")
+	preMergeHead := strings.TrimSpace(f.git(f.local, "rev-parse", "--verify", "HEAD^{commit}"))
 
 	// Ignore expected conflict error from git merge.
 	_, _, mergeErr := f.svc.runGit(context.Background(), f.local, nil, "merge", "--no-commit", "--no-ff", "spec/CONFLICT")
@@ -36,7 +38,7 @@ func TestAbortInProgressMerge_CleansMergeHead(t *testing.T) {
 	// Pass an already-canceled context to prove abortInProgressMerge uses a cleanup context.
 	canceledCtx, cancel := context.WithCancel(context.Background())
 	cancel()
-	if err := f.svc.abortInProgressMerge(canceledCtx); err != nil {
+	if err := f.svc.abortInProgressMerge(canceledCtx, preMergeHead); err != nil {
 		t.Fatalf("abortInProgressMerge failed: %v", err)
 	}
 	if _, _, revErr := f.svc.runGit(context.Background(), f.local, nil, "rev-parse", "--verify", "--quiet", "MERGE_HEAD"); revErr == nil {
@@ -100,7 +102,8 @@ func TestMergeIfApproved_AbortsInProgressMergeOnCancel(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(scriptsDir, "worktree-create.sh"), rawCreate, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	hangingMerge := "#!/bin/bash\nset -u\ngit merge --no-commit --no-ff \"spec/$1\" || true\nsleep 30\n"
+	readyFile := filepath.Join(t.TempDir(), "merge-ready")
+	hangingMerge := fmt.Sprintf("#!/bin/bash\nset -u\ngit merge --no-commit --no-ff \"spec/$1\" || true\nif git rev-parse --verify --quiet MERGE_HEAD >/dev/null 2>&1; then\n\tprintf 'ready\\n' > %q\nfi\nsleep 30\n", readyFile)
 	if err := os.WriteFile(filepath.Join(scriptsDir, "worktree-merge.sh"), []byte(hangingMerge), 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -116,14 +119,44 @@ func TestMergeIfApproved_AbortsInProgressMergeOnCancel(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	mergeCtx, cancel := context.WithTimeout(ctx, 300*time.Millisecond)
+	mergeCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	_, err = svc.MergeIfApproved(mergeCtx, "CO-009")
-	if err == nil {
-		t.Fatal("expected MergeIfApproved to fail on timeout")
+	done := make(chan error, 1)
+	go func() {
+		_, mergeErr := svc.MergeIfApproved(mergeCtx, "CO-009")
+		done <- mergeErr
+	}()
+
+	watchdog := time.NewTimer(10 * time.Second)
+	defer watchdog.Stop()
+	ticker := time.NewTicker(10 * time.Millisecond)
+	defer ticker.Stop()
+waitReady:
+	for {
+		if _, statErr := os.Stat(readyFile); statErr == nil {
+			cancel()
+			break waitReady
+		}
+		select {
+		case earlyErr := <-done:
+			t.Fatalf("MergeIfApproved exited before MERGE_HEAD was ready: %v", earlyErr)
+		case <-watchdog.C:
+			cancel()
+			t.Fatal("timed out waiting for stub merge script to create MERGE_HEAD")
+		case <-ticker.C:
+		}
 	}
-	if !errors.Is(err, context.DeadlineExceeded) {
-		t.Fatalf("expected DeadlineExceeded, got: %v", err)
+
+	select {
+	case err = <-done:
+	case <-time.After(10 * time.Second):
+		t.Fatal("timed out waiting for canceled MergeIfApproved to return")
+	}
+	if err == nil {
+		t.Fatal("expected MergeIfApproved to fail on cancel")
+	}
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context.Canceled, got: %v", err)
 	}
 
 	if _, _, revErr := f.svc.runGit(ctx, f.local, nil, "rev-parse", "--verify", "--quiet", "MERGE_HEAD"); revErr == nil {
@@ -168,8 +201,13 @@ func TestWorktreeCreate_SymlinkAndCanonicalizeEdgeCases(t *testing.T) {
 	if err != nil {
 		t.Fatalf("second symlinked worktree-create failed (must be idempotent): %v", err)
 	}
-	if out1 != out2 {
-		t.Fatalf("symlinked worktree-create mismatch: run1=%q run2=%q", out1, out2)
+	realRealTrees, err := filepath.EvalSymlinks(realTrees)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantPath := filepath.Join(realRealTrees, "sym-spec")
+	if out1 != wantPath || out2 != wantPath {
+		t.Fatalf("symlinked worktree-create mismatch: run1=%q run2=%q want=%q", out1, out2, wantPath)
 	}
 
 	// 2. Unit-test strip_trailing_slashes + canonicalize_dir directly for all remaining edge cases.

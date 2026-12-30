@@ -167,7 +167,7 @@ if git merge "$MERGE_TARGET" --no-ff -m "$MERGE_MSG"; then
             if [ "$CAN_CLEANUP" -eq 1 ] && [ -n "$CURRENT_BRANCH_SHA" ]; then
                 # Atomic compare-and-delete: fails immediately if a concurrent
                 # commit advanced refs/heads/<branch> past DELETE_OLD_SHA.
-                if git update-ref -d "refs/heads/${BRANCH_NAME}" "$DELETE_OLD_SHA" 2>/dev/null; then
+                if git update-ref --no-deref -d "refs/heads/${BRANCH_NAME}" "$DELETE_OLD_SHA" 2>/dev/null; then
                     echo -e "${GREEN}✓ Branch ${BRANCH_NAME} deleted${NC}"
                 else
                     echo -e "${YELLOW}Warning: Branch ${BRANCH_NAME} advanced concurrently (expected ${DELETE_OLD_SHA}); preserving branch.${NC}"

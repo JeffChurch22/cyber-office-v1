@@ -1489,7 +1489,7 @@ func (s *Service) MergeIfApproved(ctx context.Context, ticketID string, opts ...
 			// A canceled/killed worktree-merge.sh cannot run its own `git merge --abort`.
 			// Clean up any in-progress merge while the repo lock is still held so
 			// later merges are not blocked by MERGE_HEAD/conflict files.
-			abortErr := s.abortInProgressMerge(ctx)
+			abortErr := s.abortInProgressMerge(ctx, preMergeHead)
 			var retErr error
 			if lostErr := getRenewLoss(); lostErr != nil {
 				retErr = lostErr
@@ -1687,7 +1687,7 @@ func (s *Service) retireMergedBranchAndWorktree(ctx context.Context, ticketID, e
 
 	// Atomic compare-and-delete: fails without losing commits if refs/heads/<branch>
 	// advanced concurrently past expectedSHA.
-	if _, _, delErr := s.runGit(ctx, s.repoRoot, nil, "update-ref", "-d", branchRef, expectedSHA); delErr != nil {
+	if _, _, delErr := s.runGit(ctx, s.repoRoot, nil, "update-ref", "--no-deref", "-d", branchRef, expectedSHA); delErr != nil {
 		if ctx != nil && ctx.Err() != nil {
 			return ctx.Err()
 		}

@@ -2583,7 +2583,7 @@ func TestWorktreeMergeScript_AtomicCompareAndDeleteProtectsConcurrentBranchAdvan
 		// compare-and-delete ref guard are exercised deterministically.
 		var matchExpr string
 		if triggerOn == "update-ref" {
-			matchExpr = `[ "$1" = "update-ref" ] && [ "$2" = "-d" ]`
+			matchExpr = `[ "$1" = "update-ref" ] && [ "$2" = "--no-deref" ] && [ "$3" = "-d" ]`
 		} else {
 			matchExpr = `[ "$1" = "rev-parse" ] && [ "$4" = "refs/heads/spec/CO-009^{commit}" ]`
 		}

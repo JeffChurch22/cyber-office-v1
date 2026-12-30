@@ -89,7 +89,8 @@ canonicalize_dir() {
     local p="$1"
     if [ -d "$p" ]; then
         local resolved
-        if resolved=$(CDPATH="" cd -- "$p" >/dev/null 2>&1 && pwd -P); then
+        if resolved=$(CDPATH="" cd -P -- "$p" >/dev/null 2>&1 && pwd -P && printf x); then
+            resolved="${resolved%$'\n'x}"
             if command -v cygpath >/dev/null 2>&1; then
                 resolved=$(cygpath -m -- "$resolved")
             else
@@ -172,14 +173,18 @@ canonicalize_dir() {
 }
 
 SPEC_NAME=$1
-WORKTREES_DIR=$(strip_trailing_slashes "${KAIRON_WORKTREES_DIR:-.worktrees}")
+WORKTREES_DIR=$(strip_trailing_slashes "${KAIRON_WORKTREES_DIR:-.worktrees}"; printf x)
+WORKTREES_DIR="${WORKTREES_DIR%$'\n'x}"
 case "$WORKTREES_DIR" in
     */) WORKTREE_PATH="${WORKTREES_DIR}${SPEC_NAME}" ;;
     *)  WORKTREE_PATH="${WORKTREES_DIR}/${SPEC_NAME}" ;;
 esac
 BRANCH_NAME="spec/${SPEC_NAME}"
 
-CANON_WORKTREES_DIR=$(strip_trailing_slashes "$(canonicalize_dir "$WORKTREES_DIR")")
+CANON_RAW=$(canonicalize_dir "$WORKTREES_DIR"; printf x)
+CANON_RAW="${CANON_RAW%$'\n'x}"
+CANON_WORKTREES_DIR=$(strip_trailing_slashes "$CANON_RAW"; printf x)
+CANON_WORKTREES_DIR="${CANON_WORKTREES_DIR%$'\n'x}"
 case "$CANON_WORKTREES_DIR" in
     */) FULL_WORKTREE_PATH="${CANON_WORKTREES_DIR}${SPEC_NAME}" ;;
     *)  FULL_WORKTREE_PATH="${CANON_WORKTREES_DIR}/${SPEC_NAME}" ;;
@@ -251,6 +256,14 @@ OUTPUT=$(git worktree add --no-track "$WORKTREE_PATH" -b "$BRANCH_NAME" "$START_
 EXIT_CODE=$?
 echo "$OUTPUT" | grep -v "^$" >&2
 if [ $EXIT_CODE -eq 0 ]; then
+    CANON_RAW=$(canonicalize_dir "$WORKTREES_DIR"; printf x)
+    CANON_RAW="${CANON_RAW%$'\n'x}"
+    CANON_WORKTREES_DIR=$(strip_trailing_slashes "$CANON_RAW"; printf x)
+    CANON_WORKTREES_DIR="${CANON_WORKTREES_DIR%$'\n'x}"
+    case "$CANON_WORKTREES_DIR" in
+        */) FULL_WORKTREE_PATH="${CANON_WORKTREES_DIR}${SPEC_NAME}" ;;
+        *)  FULL_WORKTREE_PATH="${CANON_WORKTREES_DIR}/${SPEC_NAME}" ;;
+    esac
     echo -e "${GREEN}✓ Worktree created at ${WORKTREE_PATH} on branch ${BRANCH_NAME}${NC}" >&2
     echo "$FULL_WORKTREE_PATH"
 else
