@@ -21,13 +21,13 @@ Follow these rules in all GitHub issues, PR descriptions, code reviews, comments
 Follow these steps for every issue:
 
 1. Build the issue on a feature branch using TDD and the rules in this file (no silent deferral or deviation).
-2. Open the PR as `shaggy-cyber-office[bot]` to kick off reviews (Griffin, CodeRabbit, Jeff).
-3. Check every review comment on its merits. Fix real bugs and push back with evidence on wrong or out-of-scope suggestions until reviews come back clean and approved.
+2. Open the PR as `co-backend-lead[bot]` or `co-frontend-lead[bot]` to kick off dual review (**Griffin** and **Shaggy**).
+3. **Dual-review gate:** After each pushed `head_sha`, wait until **both** `griffin-cyber-office[bot]` and `shaggy-cyber-office[bot]` have submitted a review on that exact `head_sha` before fixing anything (`scripts/review_gate.py`). Then fix both reviewers' findings in one batched round (or push back with evidence on wrong/out-of-scope comments). Automated non-human review loops cap at **10 rounds** (`max_retries: 10`, `max_qa_retries: 10`); after round 10, escalate to Jeff. If either reviewer is silent for more than **2 hours**, alert Jeff once per `head_sha`.
 4. Before merging or closing the issue, post a plain-English **Results Write-Up** (following the style rule above) that covers:
    - What changed, what was added, and what was deleted
    - What the code reviews found (what was fixed vs. pushed back on)
    - Final test results and final changes ready for merge
-5. Never merge the PR or close the issue on your own. Jeff is the final merge gate.
+5. **Boss delegated merge gate:** `@boss` (`co-boss[bot]`) may merge the PR and close its linked issue **only** when all three gates pass on the exact `head_sha`: (a) `co-qa` verdict is `PASS` (no agent may override a QA veto), (b) both Griffin and Shaggy have approved cleanly with zero unaddressed threads, and (c) the plain-English **Results Write-Up** is posted. Otherwise, escalate to Jeff.
 
 ## Historical artifacts (do not edit)
 
