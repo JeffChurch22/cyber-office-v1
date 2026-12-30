@@ -46,6 +46,9 @@ func (s *Store) CreateContractorGrant(ctx context.Context, grant ContractorGrant
 			return err
 		}
 		if grant.Status == ContractorGrantActive {
+			if err := s.expireDueGrantsForTicketTx(ctx, tx, grant.TicketID, now, nowStr, actor); err != nil {
+				return err
+			}
 			if err := requireNoActiveGrantForTicketTx(ctx, tx, grant.TicketID); err != nil {
 				return err
 			}
@@ -211,11 +214,25 @@ func (s *Store) ActivatePendingContractorGrant(
 		if err := requireContractorSeatTx(ctx, tx, existing.ContractorID); err != nil {
 			return err
 		}
+		if err := s.expireDueGrantsForTicketTx(ctx, tx, existing.TicketID, now, nowStr, actor); err != nil {
+			return err
+		}
 		if err := requireNoActiveGrantForTicketTx(ctx, tx, existing.TicketID); err != nil {
 			return err
 		}
 
 		if existing.KnockID != "" {
+			var knockStatus string
+			kErr := tx.QueryRowContext(ctx, `SELECT status FROM knocks WHERE id = ?`, existing.KnockID).Scan(&knockStatus)
+			if errors.Is(kErr, sql.ErrNoRows) {
+				return fmt.Errorf("%w: linked knock %q not found", ErrInvalidInput, existing.KnockID)
+			}
+			if kErr != nil {
+				return fmt.Errorf("store: inspect knock %q: %w", existing.KnockID, kErr)
+			}
+			if knockStatus != "pending" {
+				return fmt.Errorf("%w: linked knock %q is in status %q, want pending", ErrInvalidInput, existing.KnockID, knockStatus)
+			}
 			res, err := tx.ExecContext(
 				ctx,
 				`UPDATE knocks SET status = 'waved_in', resolution_note = 'CEO approved contractor engagement', resolved_by = 'ceo', resolved_at = ? WHERE id = ? AND status = 'pending'`,
@@ -482,6 +499,158 @@ func (s *Store) RevokeContractorGrantByID(ctx context.Context, grantID, actor, r
 	})
 }
 
+// ExpireContractorGrantByID transitions one active contractor grant to expired
+// when its expires_at <= at (defaulting to the store clock when at is zero),
+// reconciles its contractor seat status, and appends contractor.grant_expired.
+// Returns true if the row transitioned from active to expired.
+func (s *Store) ExpireContractorGrantByID(ctx context.Context, grantID string, at time.Time, actor string) (bool, error) {
+	if strings.TrimSpace(grantID) == "" {
+		return false, fmt.Errorf("%w: grant_id is required", ErrInvalidInput)
+	}
+	if strings.TrimSpace(actor) == "" {
+		return false, fmt.Errorf("%w: actor is required", ErrInvalidInput)
+	}
+
+	now := at.UTC()
+	if at.IsZero() {
+		now = s.now().UTC()
+	}
+	nowStr := formatTime(now)
+
+	transitioned := false
+	err := s.withTx(ctx, func(tx *sql.Tx) error {
+		existing, err := scanContractorGrant(tx.QueryRowContext(
+			ctx,
+			`SELECT `+contractorGrantSelectCols+` FROM contractor_grants WHERE id = ?`,
+			grantID,
+		))
+		if err != nil {
+			if errors.Is(err, ErrNotFound) {
+				return nil
+			}
+			return err
+		}
+		if existing.Status != ContractorGrantActive || existing.ExpiresAt.IsZero() || now.Before(existing.ExpiresAt) {
+			return nil
+		}
+
+		res, err := tx.ExecContext(
+			ctx,
+			`UPDATE contractor_grants SET status = ?, updated_at = ? WHERE id = ? AND status = ? AND expires_at != '' AND expires_at <= ?`,
+			ContractorGrantExpired, nowStr, grantID, ContractorGrantActive, nowStr,
+		)
+		if err != nil {
+			return fmt.Errorf("store: expire contractor grant %q: %w", grantID, err)
+		}
+		rows, _ := res.RowsAffected()
+		if rows == 0 {
+			return nil
+		}
+		transitioned = true
+
+		if err := syncContractorSeatStatusTx(ctx, tx, existing.ContractorID, nowStr); err != nil {
+			return err
+		}
+
+		_, err = s.appendEventTx(ctx, tx, "contractor.grant_expired", "ticket", existing.TicketID, actor, map[string]any{
+			"ticket_id":      existing.TicketID,
+			"grant_ids":      []string{existing.ID},
+			"contractor_ids": []string{existing.ContractorID},
+			"expired_at":     nowStr,
+		})
+		return err
+	})
+	return transitioned, err
+}
+
+// ExpireDueContractorGrantsForTicket transitions any active grants for ticketID
+// whose expires_at <= at (defaulting to the store clock when at is zero) to
+// status='expired', frees the active-ticket unique index slot, reconciles
+// affected contractor seats, and appends contractor.grant_expired.
+func (s *Store) ExpireDueContractorGrantsForTicket(ctx context.Context, ticketID string, at time.Time, actor string) ([]ContractorGrant, error) {
+	if strings.TrimSpace(ticketID) == "" {
+		return nil, fmt.Errorf("%w: ticket_id is required", ErrInvalidInput)
+	}
+	if strings.TrimSpace(actor) == "" {
+		return nil, fmt.Errorf("%w: actor is required", ErrInvalidInput)
+	}
+
+	now := at.UTC()
+	if at.IsZero() {
+		now = s.now().UTC()
+	}
+	nowStr := formatTime(now)
+
+	var expired []ContractorGrant
+	err := s.withTx(ctx, func(tx *sql.Tx) error {
+		var err error
+		expired, err = s.expireDueGrantsForTicketListTx(ctx, tx, ticketID, now, nowStr, actor)
+		return err
+	})
+	return expired, err
+}
+
+func (s *Store) expireDueGrantsForTicketTx(ctx context.Context, tx *sql.Tx, ticketID string, now time.Time, nowStr, actor string) error {
+	_, err := s.expireDueGrantsForTicketListTx(ctx, tx, ticketID, now, nowStr, actor)
+	return err
+}
+
+func (s *Store) expireDueGrantsForTicketListTx(ctx context.Context, tx *sql.Tx, ticketID string, now time.Time, nowStr, actor string) ([]ContractorGrant, error) {
+	rows, err := tx.QueryContext(
+		ctx,
+		`SELECT `+contractorGrantSelectCols+` FROM contractor_grants
+		 WHERE ticket_id = ? AND status = ? AND expires_at != '' AND expires_at <= ?
+		 ORDER BY created_at ASC, id ASC`,
+		ticketID, ContractorGrantActive, nowStr,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("store: query due contractor grants for %q: %w", ticketID, err)
+	}
+	due, err := scanContractorGrantRows(rows)
+	_ = rows.Close()
+	if err != nil {
+		return nil, err
+	}
+	if len(due) == 0 {
+		return nil, nil
+	}
+
+	if _, err := tx.ExecContext(
+		ctx,
+		`UPDATE contractor_grants SET status = ?, updated_at = ?
+		 WHERE ticket_id = ? AND status = ? AND expires_at != '' AND expires_at <= ?`,
+		ContractorGrantExpired, nowStr, ticketID, ContractorGrantActive, nowStr,
+	); err != nil {
+		return nil, fmt.Errorf("store: expire due contractor grants for %q: %w", ticketID, err)
+	}
+
+	seenContractors := make(map[string]bool, len(due))
+	grantIDs := make([]string, 0, len(due))
+	contractorIDs := make([]string, 0, len(due))
+	for i := range due {
+		due[i].Status = ContractorGrantExpired
+		due[i].UpdatedAt = now
+		grantIDs = append(grantIDs, due[i].ID)
+		if !seenContractors[due[i].ContractorID] {
+			seenContractors[due[i].ContractorID] = true
+			contractorIDs = append(contractorIDs, due[i].ContractorID)
+			if err := syncContractorSeatStatusTx(ctx, tx, due[i].ContractorID, nowStr); err != nil {
+				return nil, err
+			}
+		}
+	}
+
+	if _, err := s.appendEventTx(ctx, tx, "contractor.grant_expired", "ticket", ticketID, actor, map[string]any{
+		"ticket_id":      ticketID,
+		"grant_ids":      grantIDs,
+		"contractor_ids": contractorIDs,
+		"expired_at":     nowStr,
+	}); err != nil {
+		return nil, err
+	}
+	return due, nil
+}
+
 // FinalizeContractorRevocation records the archive path on revoked grants and
 // appends the contractor.access_revoked event in the same transaction.
 func (s *Store) FinalizeContractorRevocation(
@@ -510,7 +679,7 @@ func (s *Store) FinalizeContractorRevocation(
 			for _, id := range grantIDs {
 				if _, err := tx.ExecContext(
 					ctx,
-					`UPDATE contractor_grants SET archive_path = ?, updated_at = ? WHERE id = ? AND worktree_path != ''`,
+					`UPDATE contractor_grants SET archive_path = ?, updated_at = ? WHERE id = ? AND worktree_path != '' AND archive_path = ''`,
 					archivePath, nowStr, id,
 				); err != nil {
 					return fmt.Errorf("store: record archive path on grant %q: %w", id, err)
@@ -622,10 +791,10 @@ func syncContractorSeatStatusTx(ctx context.Context, tx *sql.Tx, contractorID, n
 	err := tx.QueryRowContext(
 		ctx,
 		`SELECT ticket_id FROM contractor_grants
-		 WHERE contractor_id = ? AND status = ?
+		 WHERE contractor_id = ? AND status = ? AND (expires_at = '' OR expires_at > ?)
 		 ORDER BY created_at DESC, id DESC
 		 LIMIT 1`,
-		contractorID, ContractorGrantActive,
+		contractorID, ContractorGrantActive, nowStr,
 	).Scan(&remainingTicketID)
 	if err == nil {
 		if _, err := tx.ExecContext(

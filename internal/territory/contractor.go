@@ -15,7 +15,6 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/jbrinkman/kairon/internal/store"
@@ -73,8 +72,6 @@ type ContractorManager struct {
 	bossBudgetCapUSD float64
 	grantTTL         time.Duration
 	now              func() time.Time
-
-	mu sync.Mutex
 }
 
 // NewContractorManager validates cfg and constructs a ContractorManager.
@@ -161,8 +158,11 @@ func (m *ContractorManager) Engage(
 		return EngagementResult{}, fmt.Errorf("%w: approver %q must be \"boss\" or \"ceo\"", ErrInvalidGrant, approvedBy)
 	}
 
-	m.mu.Lock()
-	defer m.mu.Unlock()
+	unlockTicket, err := lockTicketOperation(ctx, m.workspaceRoot, ticketID)
+	if err != nil {
+		return EngagementResult{}, err
+	}
+	defer unlockTicket()
 
 	seat, err := m.store.GetSeat(ctx, contractorID)
 	if err != nil {
@@ -179,6 +179,12 @@ func (m *ContractorManager) Engage(
 		if errors.Is(err, store.ErrNotFound) {
 			return EngagementResult{}, fmt.Errorf("%w: ticket %q not found", ErrInvalidGrant, ticketID)
 		}
+		return EngagementResult{}, err
+	}
+
+	now := m.now().UTC()
+	newlyExpired, err := m.store.ExpireDueContractorGrantsForTicket(ctx, ticketID, now, "system")
+	if err != nil {
 		return EngagementResult{}, err
 	}
 
@@ -241,8 +247,13 @@ func (m *ContractorManager) Engage(
 	if err != nil {
 		return EngagementResult{}, err
 	}
-	expiresAt := m.now().UTC().Add(m.grantTTL)
+	expiresAt := now.Add(m.grantTTL)
 	relWT := contractorWorktreeRelPath(ticketID)
+
+	preserveExisting, err := m.shouldPreserveOpenWorktree(ctx, ticketID, len(newlyExpired) > 0)
+	if err != nil {
+		return EngagementResult{}, err
+	}
 
 	grant := store.ContractorGrant{
 		ID:               grantID,
@@ -265,15 +276,7 @@ func (m *ContractorManager) Engage(
 		return EngagementResult{}, err
 	}
 
-	absWT, err := prepareCleanWorktree(m.workspaceRoot, ticketID)
-	if err != nil {
-		if rbErr := m.store.RevokeContractorGrantByID(ctx, grantID, approvedBy, "worktree_setup_failed"); rbErr != nil && !errors.Is(rbErr, store.ErrNotFound) {
-			return EngagementResult{}, errors.Join(err, rbErr)
-		}
-		return EngagementResult{}, err
-	}
-
-	stored, err := m.store.GetContractorGrant(ctx, grantID)
+	absWT, stored, err := m.prepareAndVerifyWorktree(ctx, grantID, ticketID, approvedBy, preserveExisting)
 	if err != nil {
 		return EngagementResult{}, err
 	}
@@ -304,8 +307,22 @@ func (m *ContractorManager) ApprovePendingGrant(ctx context.Context, grantID, ap
 		return EngagementResult{}, fmt.Errorf("%w: grant_id is required", ErrInvalidGrant)
 	}
 
-	m.mu.Lock()
-	defer m.mu.Unlock()
+	initialPending, err := m.store.GetContractorGrant(ctx, grantID)
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			return EngagementResult{}, fmt.Errorf("%w: %s", ErrGrantNotFound, grantID)
+		}
+		return EngagementResult{}, err
+	}
+	if err := validateSegment("ticket_id", initialPending.TicketID); err != nil {
+		return EngagementResult{}, err
+	}
+
+	unlockTicket, err := lockTicketOperation(ctx, m.workspaceRoot, initialPending.TicketID)
+	if err != nil {
+		return EngagementResult{}, err
+	}
+	defer unlockTicket()
 
 	pending, err := m.store.GetContractorGrant(ctx, grantID)
 	if err != nil {
@@ -323,6 +340,13 @@ func (m *ContractorManager) ApprovePendingGrant(ctx context.Context, grantID, ap
 	if err := validateSegment("ticket_id", pending.TicketID); err != nil {
 		return EngagementResult{}, err
 	}
+
+	now := m.now().UTC()
+	newlyExpired, err := m.store.ExpireDueContractorGrantsForTicket(ctx, pending.TicketID, now, "system")
+	if err != nil {
+		return EngagementResult{}, err
+	}
+
 	if existing, err := m.store.GetActiveContractorGrantByTicket(ctx, pending.TicketID); err == nil {
 		return EngagementResult{}, fmt.Errorf("%w: ticket %q already has active grant %q", ErrGrantAlreadyActive, pending.TicketID, existing.ID)
 	} else if !errors.Is(err, store.ErrNotFound) {
@@ -333,24 +357,29 @@ func (m *ContractorManager) ApprovePendingGrant(ctx context.Context, grantID, ap
 	if err != nil {
 		return EngagementResult{}, err
 	}
-	expiresAt := m.now().UTC().Add(m.grantTTL)
+	expiresAt := now.Add(m.grantTTL)
 	relWT := contractorWorktreeRelPath(pending.TicketID)
+
+	preserveExisting, err := m.shouldPreserveOpenWorktree(ctx, pending.TicketID, len(newlyExpired) > 0)
+	if err != nil {
+		return EngagementResult{}, err
+	}
 
 	// Acquire the unique active grant slot in SQLite BEFORE touching disk so a
 	// losing concurrent approval never deletes the winning grant's worktree.
-	activated, _, err := m.store.ActivatePendingContractorGrant(ctx, grantID, tokenHash, relWT, expiresAt, approvedBy)
+	_, _, err = m.store.ActivatePendingContractorGrant(ctx, grantID, tokenHash, relWT, expiresAt, approvedBy)
 	if err != nil {
 		if errors.Is(err, store.ErrConflict) {
 			return EngagementResult{}, fmt.Errorf("%w: %v", ErrGrantAlreadyActive, err)
 		}
+		if errors.Is(err, store.ErrInvalidInput) {
+			return EngagementResult{}, fmt.Errorf("%w: %v", ErrInvalidGrant, err)
+		}
 		return EngagementResult{}, err
 	}
 
-	absWT, err := prepareCleanWorktree(m.workspaceRoot, pending.TicketID)
+	absWT, activated, err := m.prepareAndVerifyWorktree(ctx, grantID, pending.TicketID, approvedBy, preserveExisting)
 	if err != nil {
-		if rbErr := m.store.RevokeContractorGrantByID(ctx, grantID, approvedBy, "worktree_setup_failed"); rbErr != nil && !errors.Is(rbErr, store.ErrNotFound) {
-			return EngagementResult{}, errors.Join(err, rbErr)
-		}
 		return EngagementResult{}, err
 	}
 
@@ -381,26 +410,74 @@ func (m *ContractorManager) RevokeOnClose(ctx context.Context, ticketID string) 
 		return RevocationResult{}, err
 	}
 
-	m.mu.Lock()
-	defer m.mu.Unlock()
+	unlockTicket, err := lockTicketOperation(ctx, m.workspaceRoot, ticketID)
+	if err != nil {
+		return RevocationResult{}, err
+	}
+	defer unlockTicket()
 
 	// Step 1: Immediately revoke grants in SQLite so concurrent PathAuthorizer
 	// calls fail closed before archiving and worktree removal begin.
-	revoked, err := m.store.RevokeContractorGrantsForTicket(ctx, ticketID, "system")
-	if err != nil {
-		if errors.Is(err, store.ErrNotFound) {
-			return RevocationResult{}, fmt.Errorf("%w: no active or pending contractor grants for ticket %q", ErrGrantNotFound, ticketID)
-		}
-		return RevocationResult{}, err
+	revoked, revokeErr := m.store.RevokeContractorGrantsForTicket(ctx, ticketID, "system")
+	if revokeErr != nil && !errors.Is(revokeErr, store.ErrNotFound) {
+		return RevocationResult{}, revokeErr
 	}
 
-	grantIDs := make([]string, 0, len(revoked))
-	worktreeGrantIDs := make([]string, 0, len(revoked))
-	contractorIDs := make([]string, 0, len(revoked))
-	seenContractors := make(map[string]bool, len(revoked))
+	// Collect any previously revoked or expired worktree-owning grants that still
+	// lack an archive_path so failed close cleanups and expired open worktrees
+	// can be archived and cleaned up idempotently.
+	allGrants, listErr := m.store.ListContractorGrantsByTicket(ctx, ticketID)
+	if listErr != nil {
+		return RevocationResult{}, listErr
+	}
+	var unarchivedWorktreeGrants []store.ContractorGrant
+	for _, g := range allGrants {
+		if (g.Status == store.ContractorGrantRevoked || g.Status == store.ContractorGrantExpired) &&
+			g.WorktreePath != "" && g.ArchivePath == "" {
+			unarchivedWorktreeGrants = append(unarchivedWorktreeGrants, g)
+		}
+	}
+
+	absWT, exists, inspectErr := inspectContractorWorktree(m.workspaceRoot, ticketID)
+	if errors.Is(revokeErr, store.ErrNotFound) {
+		if len(unarchivedWorktreeGrants) == 0 && (!exists || len(allGrants) == 0) {
+			if inspectErr != nil {
+				return RevocationResult{}, inspectErr
+			}
+			return RevocationResult{}, fmt.Errorf("%w: no active or pending contractor grants for ticket %q", ErrGrantNotFound, ticketID)
+		}
+	}
+
+	grantIDs := make([]string, 0, len(revoked)+len(unarchivedWorktreeGrants))
+	archiveGrantIDs := make([]string, 0, len(revoked)+len(unarchivedWorktreeGrants))
+	seenGrantID := make(map[string]bool, len(revoked)+len(unarchivedWorktreeGrants))
+	worktreeGrantIDs := make([]string, 0, len(revoked)+len(unarchivedWorktreeGrants))
+	contractorIDs := make([]string, 0, len(revoked)+len(unarchivedWorktreeGrants))
+	seenContractors := make(map[string]bool, len(revoked)+len(unarchivedWorktreeGrants))
+
 	for _, g := range revoked {
 		grantIDs = append(grantIDs, g.ID)
+		if !seenGrantID[g.ID] {
+			seenGrantID[g.ID] = true
+			archiveGrantIDs = append(archiveGrantIDs, g.ID)
+		}
 		if g.WorktreePath != "" {
+			worktreeGrantIDs = append(worktreeGrantIDs, g.ID)
+		}
+		if !seenContractors[g.ContractorID] {
+			seenContractors[g.ContractorID] = true
+			contractorIDs = append(contractorIDs, g.ContractorID)
+		}
+	}
+	for _, g := range unarchivedWorktreeGrants {
+		if errors.Is(revokeErr, store.ErrNotFound) {
+			grantIDs = append(grantIDs, g.ID)
+		}
+		if !seenGrantID[g.ID] {
+			seenGrantID[g.ID] = true
+			archiveGrantIDs = append(archiveGrantIDs, g.ID)
+		}
+		if !containsString(worktreeGrantIDs, g.ID) {
 			worktreeGrantIDs = append(worktreeGrantIDs, g.ID)
 		}
 		if !seenContractors[g.ContractorID] {
@@ -417,13 +494,14 @@ func (m *ContractorManager) RevokeOnClose(ctx context.Context, ticketID string) 
 
 	// Step 2: Archive and delete .worktrees/contractor-<ticket>/ if it exists.
 	var cleanupErr error
-	absWT, exists, inspectErr := inspectContractorWorktree(m.workspaceRoot, ticketID)
 	if inspectErr != nil {
 		cleanupErr = inspectErr
 	} else if exists {
-		archiveTag := grantIDs[0]
+		archiveTag := ticketID
 		if len(worktreeGrantIDs) > 0 {
 			archiveTag = worktreeGrantIDs[0]
+		} else if len(archiveGrantIDs) > 0 {
+			archiveTag = archiveGrantIDs[0]
 		}
 		archiveName := fmt.Sprintf(
 			"contractor-%s-%s-%s.zip",
@@ -453,7 +531,7 @@ func (m *ContractorManager) RevokeOnClose(ctx context.Context, ticketID string) 
 	ev, finErr := m.store.FinalizeContractorRevocation(
 		ctx,
 		ticketID,
-		grantIDs,
+		archiveGrantIDs,
 		contractorIDs,
 		result.ArchiveRelPath,
 		result.WorktreeRemoved,
@@ -601,7 +679,7 @@ func (m *ContractorManager) lookupAndValidateToken(ctx context.Context, tokenHas
 	if ticketID != "" && grant.TicketID != ticketID {
 		return store.ContractorGrant{}, fmt.Errorf("%w: grant is for ticket %q, not %q", ErrGrantMismatch, grant.TicketID, ticketID)
 	}
-	if err := m.validateGrantState(grant); err != nil {
+	if err := m.validateGrantState(ctx, grant); err != nil {
 		return store.ContractorGrant{}, err
 	}
 	return grant, nil
@@ -626,16 +704,22 @@ func (m *ContractorManager) lookupActiveGrantForTicket(ctx context.Context, seat
 	if grant.ContractorID != seatID {
 		return store.ContractorGrant{}, fmt.Errorf("%w: active grant belongs to %q, not %q", ErrGrantMismatch, grant.ContractorID, seatID)
 	}
-	if err := m.validateGrantState(grant); err != nil {
+	if err := m.validateGrantState(ctx, grant); err != nil {
 		return store.ContractorGrant{}, err
 	}
 	return grant, nil
 }
 
-func (m *ContractorManager) validateGrantState(grant store.ContractorGrant) error {
+func (m *ContractorManager) validateGrantState(ctx context.Context, grant store.ContractorGrant) error {
 	switch grant.Status {
 	case store.ContractorGrantActive:
-		if !m.now().UTC().Before(grant.ExpiresAt) {
+		now := m.now().UTC()
+		if !now.Before(grant.ExpiresAt) {
+			expireCtx := ctx
+			if expireCtx == nil {
+				expireCtx = context.Background()
+			}
+			_, _ = m.store.ExpireContractorGrantByID(expireCtx, grant.ID, now, "system")
 			return fmt.Errorf("%w: grant %q expired at %s", ErrGrantExpired, grant.ID, grant.ExpiresAt.UTC().Format(time.RFC3339))
 		}
 		return nil
@@ -864,7 +948,90 @@ func writeZipFileEntry(root *os.Root, osRel, slashRel string, _ os.FileInfo, zw 
 	return nil
 }
 
-func prepareCleanWorktree(wsRoot, ticketID string) (string, error) {
+// shouldPreserveOpenWorktree returns true when an open ticket's most recent
+// worktree-owning grant expired without closing (archive_path == ""), so
+// renewing access on the open ticket preserves in-progress files.
+func (m *ContractorManager) shouldPreserveOpenWorktree(ctx context.Context, ticketID string, newlyExpired bool) (bool, error) {
+	if newlyExpired {
+		return true, nil
+	}
+	grants, err := m.store.ListContractorGrantsByTicket(ctx, ticketID)
+	if err != nil {
+		return false, err
+	}
+	for i := len(grants) - 1; i >= 0; i-- {
+		g := grants[i]
+		if g.WorktreePath == "" {
+			continue
+		}
+		if g.Status == store.ContractorGrantExpired && g.ArchivePath == "" {
+			return true, nil
+		}
+		return false, nil
+	}
+	return false, nil
+}
+
+// prepareAndVerifyWorktree verifies grant ownership before touching disk,
+// prepares the worktree (preserving open-ticket files on expiry renewal, and
+// refusing to wipe non-empty un-archived leftover folders), and re-verifies
+// grantID is still active before returning.
+func (m *ContractorManager) prepareAndVerifyWorktree(
+	ctx context.Context,
+	grantID, ticketID, actor string,
+	preserveExisting bool,
+) (string, store.ContractorGrant, error) {
+	before, err := m.store.GetContractorGrant(ctx, grantID)
+	if err != nil {
+		return "", store.ContractorGrant{}, err
+	}
+	if before.Status != store.ContractorGrantActive {
+		return "", store.ContractorGrant{}, grantInactiveError(before)
+	}
+
+	absWT, err := prepareWorktree(m.workspaceRoot, ticketID, preserveExisting)
+	if err != nil {
+		if rbErr := m.store.RevokeContractorGrantByID(ctx, grantID, actor, "worktree_setup_failed"); rbErr != nil && !errors.Is(rbErr, store.ErrNotFound) {
+			return "", store.ContractorGrant{}, errors.Join(err, rbErr)
+		}
+		return "", store.ContractorGrant{}, err
+	}
+
+	stored, err := m.store.GetContractorGrant(ctx, grantID)
+	if err != nil {
+		return "", store.ContractorGrant{}, err
+	}
+	if stored.Status != store.ContractorGrantActive {
+		// Clean up only if no newer active grant owns the ticket worktree.
+		if _, activeErr := m.store.GetActiveContractorGrantByTicket(ctx, ticketID); errors.Is(activeErr, store.ErrNotFound) {
+			_ = removeContractorWorktree(m.workspaceRoot, ticketID, absWT)
+		}
+		return "", store.ContractorGrant{}, grantInactiveError(stored)
+	}
+	return absWT, stored, nil
+}
+
+func grantInactiveError(grant store.ContractorGrant) error {
+	switch grant.Status {
+	case store.ContractorGrantRevoked:
+		return fmt.Errorf("%w: grant %q was revoked during setup", ErrGrantRevoked, grant.ID)
+	case store.ContractorGrantExpired:
+		return fmt.Errorf("%w: grant %q expired during setup", ErrGrantExpired, grant.ID)
+	default:
+		return fmt.Errorf("%w: grant %q is in status %q", ErrInvalidGrant, grant.ID, grant.Status)
+	}
+}
+
+func containsString(slice []string, target string) bool {
+	for _, s := range slice {
+		if s == target {
+			return true
+		}
+	}
+	return false
+}
+
+func prepareWorktree(wsRoot, ticketID string, preserveExisting bool) (string, error) {
 	wtRoot, err := ensureRealDir(wsRoot, ".worktrees")
 	if err != nil {
 		return "", err
@@ -876,6 +1043,16 @@ func prepareCleanWorktree(wsRoot, ticketID string) (string, error) {
 	if err == nil {
 		if info.Mode()&os.ModeSymlink != 0 || info.Mode()&os.ModeIrregular != 0 || !info.IsDir() {
 			return "", deny("refusing non-directory or symlink contractor worktree %q", wtPath)
+		}
+		if preserveExisting {
+			return wtPath, nil
+		}
+		entries, readErr := os.ReadDir(wtPath)
+		if readErr != nil {
+			return "", fmt.Errorf("territory: inspect existing contractor worktree %q: %w", wtPath, readErr)
+		}
+		if len(entries) > 0 {
+			return "", fmt.Errorf("territory: refusing to wipe non-empty un-archived contractor worktree %q; run RevokeOnClose first", wtPath)
 		}
 		if err := os.RemoveAll(wtPath); err != nil {
 			return "", fmt.Errorf("territory: clean stale contractor worktree %q: %w", wtPath, err)
