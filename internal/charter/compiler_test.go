@@ -99,12 +99,12 @@ func TestCompileCharterOutputsAgentPermissionsAndTerritory(t *testing.T) {
 	}
 	for _, wantAllow := range []string{
 		"read_file(.office/desks/backend-lead/**)",
-		"read_file(.worktrees/*/**)",
+		"read_file(.worktrees/CO-012/**)",
 		"write_file(.office/desks/backend-lead/**)",
-		"write_file(.worktrees/*/cmd/**)",
-		"write_file(.worktrees/*/internal/**)",
-		"write_file(.worktrees/*/go.mod)",
-		"write_file(.worktrees/*/go.sum)",
+		"write_file(.worktrees/CO-012/cmd/**)",
+		"write_file(.worktrees/CO-012/internal/**)",
+		"write_file(.worktrees/CO-012/go.mod)",
+		"write_file(.worktrees/CO-012/go.sum)",
 		"command(go test)",
 		"command(go vet)",
 		"command(git status)",
@@ -117,21 +117,29 @@ func TestCompileCharterOutputsAgentPermissionsAndTerritory(t *testing.T) {
 		"command(git merge)",
 		"command(gh pr merge)",
 		"read_file(web/**)",
-		"read_file(.worktrees/*/web/**)",
+		"read_file(.worktrees/CO-012/web/**)",
+		"read_file(.office/desks/backend-lead/web/**)",
 		"write_file(web/**)",
-		"write_file(.worktrees/*/web/**)",
+		"write_file(.worktrees/CO-012/web/**)",
+		"write_file(.office/desks/backend-lead/web/**)",
 		"read_file(tests/**)",
-		"read_file(.worktrees/*/tests/**)",
+		"read_file(.worktrees/CO-012/tests/**)",
+		"read_file(.office/desks/backend-lead/tests/**)",
 		"write_file(tests/**)",
-		"write_file(.worktrees/*/tests/**)",
+		"write_file(.worktrees/CO-012/tests/**)",
+		"write_file(.office/desks/backend-lead/tests/**)",
 		"read_file(charters/**)",
-		"read_file(.worktrees/*/charters/**)",
+		"read_file(.worktrees/CO-012/charters/**)",
+		"read_file(.office/desks/backend-lead/charters/**)",
 		"write_file(charters/**)",
-		"write_file(.worktrees/*/charters/**)",
+		"write_file(.worktrees/CO-012/charters/**)",
+		"write_file(.office/desks/backend-lead/charters/**)",
 		"read_file(**/*.pem)",
-		"read_file(.worktrees/*/**/*.pem)",
+		"read_file(.worktrees/CO-012/**/*.pem)",
+		"read_file(.office/desks/backend-lead/**/*.pem)",
 		"write_file(**/*.pem)",
-		"write_file(.worktrees/*/**/*.pem)",
+		"write_file(.worktrees/CO-012/**/*.pem)",
+		"write_file(.office/desks/backend-lead/**/*.pem)",
 		"read_url(*)",
 		"execute_url(*)",
 		"mcp(*)",
@@ -405,4 +413,121 @@ func TestBuildPermissionsRejectsPeerDeskAllowForDifferentSeatID(t *testing.T) {
 	if _, err := Compile(c, CompileOptions{SeatID: "backend-lead-2"}); err == nil {
 		t.Fatalf("expected peer-desk permissions_allow error when SeatID differs from c.Role")
 	}
+}
+
+func TestRound4CompilerZoneParityAndDenies(t *testing.T) {
+	t.Run("active tickets bind worktrees when AllowedWorktrees is empty", func(t *testing.T) {
+		c, err := ParseCharter([]byte(validBackendLeadCharterYAML))
+		if err != nil {
+			t.Fatal(err)
+		}
+		compiled, err := Compile(c, CompileOptions{
+			WorkspaceRoot: t.TempDir(),
+			SeatID:        "backend-lead",
+			ActiveTickets: []string{"CO-012"},
+		})
+		if err != nil {
+			t.Fatalf("Compile: %v", err)
+		}
+		allow := compiled.Permissions.Permissions.Allow
+		if slices.Contains(allow, "write_file(.worktrees/*/internal/**)") {
+			t.Errorf("permissions.allow %v must not use unbound wildcard when ActiveTickets is set", allow)
+		}
+		if !slices.Contains(allow, "write_file(.worktrees/CO-012/internal/**)") {
+			t.Errorf("permissions.allow %v missing .worktrees/CO-012/internal/**", allow)
+		}
+	})
+
+	t.Run("single-segment wildcards are not widened to recursive **", func(t *testing.T) {
+		c, err := ParseCharter([]byte(validBackendLeadCharterYAML))
+		if err != nil {
+			t.Fatal(err)
+		}
+		c.Territory.ReadGlobs = []string{"*", "?"}
+		compiled, err := Compile(c, CompileOptions{
+			WorkspaceRoot: t.TempDir(),
+			SeatID:        "backend-lead",
+			ActiveTickets: []string{"CO-012"},
+		})
+		if err != nil {
+			t.Fatalf("Compile: %v", err)
+		}
+		allow := compiled.Permissions.Permissions.Allow
+		if slices.Contains(allow, "read_file(.worktrees/CO-012/**)") {
+			t.Errorf("permissions.allow %v widened single-segment * or ? to recursive **", allow)
+		}
+		for _, want := range []string{"read_file(.worktrees/CO-012/*)", "read_file(.worktrees/CO-012/?)"} {
+			if !slices.Contains(allow, want) {
+				t.Errorf("permissions.allow %v missing %q", allow, want)
+			}
+		}
+	})
+
+	t.Run("forbidden globs and deny_permissions anchored to worktree and desk", func(t *testing.T) {
+		c, err := ParseCharter([]byte(validBackendLeadCharterYAML))
+		if err != nil {
+			t.Fatal(err)
+		}
+		c.Territory.ForbiddenGlobs = append(c.Territory.ForbiddenGlobs, "secret/**")
+		c.Forbidden = append(c.Forbidden, ForbiddenRule{
+			ID:              "deny-internal-secret",
+			Description:     "No writes to internal secret.",
+			DenyPermissions: []string{"write_file(internal/secret/**)"},
+		})
+		compiled, err := Compile(c, CompileOptions{
+			WorkspaceRoot: t.TempDir(),
+			SeatID:        "backend-1",
+			ActiveTickets: []string{"CO-012"},
+		})
+		if err != nil {
+			t.Fatalf("Compile: %v", err)
+		}
+		deny := compiled.Permissions.Permissions.Deny
+		for _, want := range []string{
+			"read_file(.worktrees/CO-012/secret/**)",
+			"write_file(.worktrees/CO-012/secret/**)",
+			"read_file(.office/desks/backend-1/secret/**)",
+			"write_file(.office/desks/backend-1/secret/**)",
+			"write_file(.worktrees/CO-012/internal/secret/**)",
+			"write_file(.office/desks/backend-1/internal/secret/**)",
+		} {
+			if !slices.Contains(deny, want) {
+				t.Errorf("permissions.deny %v missing %q", deny, want)
+			}
+		}
+	})
+
+	t.Run("own desk allow works when SeatID != Role", func(t *testing.T) {
+		c, err := ParseCharter([]byte(validBackendLeadCharterYAML))
+		if err != nil {
+			t.Fatal(err)
+		}
+		c.PermissionsAllow = append(c.PermissionsAllow, "read_file(.office/desks/backend-1/notes.md)")
+		compiled, err := Compile(c, CompileOptions{
+			WorkspaceRoot: t.TempDir(),
+			SeatID:        "backend-1",
+			ActiveTickets: []string{"CO-012"},
+		})
+		if err != nil {
+			t.Fatalf("Compile with own-desk SeatID=backend-1 failed: %v", err)
+		}
+		if !slices.Contains(compiled.Permissions.Permissions.Allow, "read_file(.office/desks/backend-1/notes.md)") {
+			t.Errorf("missing own-desk rule in %v", compiled.Permissions.Permissions.Allow)
+		}
+	})
+
+	t.Run("rejects unassigned worktree in write_globs", func(t *testing.T) {
+		c, err := ParseCharter([]byte(validBackendLeadCharterYAML))
+		if err != nil {
+			t.Fatal(err)
+		}
+		c.Territory.WriteGlobs = append(c.Territory.WriteGlobs, ".worktrees/CO-999/internal/**")
+		if _, err := Compile(c, CompileOptions{
+			WorkspaceRoot: t.TempDir(),
+			SeatID:        "backend-lead",
+			ActiveTickets: []string{"CO-012"},
+		}); err == nil {
+			t.Fatalf("expected error for unassigned worktree CO-999 in write_globs")
+		}
+	})
 }

@@ -531,3 +531,143 @@ func TestEnforcerEnforcesDenyPermissionsOnlyRulesAndRejectsUnknownActions(t *tes
 		t.Errorf("AuthorizeAction(pr.merg) err = %v, want ErrActionForbidden", err)
 	}
 }
+
+func TestRound4EnforcerDenyPermissionsAndToolMapping(t *testing.T) {
+	realWS := t.TempDir()
+	// Create symlinked workspace root to test NewEnforcer canonicalization.
+	symRootParent := t.TempDir()
+	symWS := filepath.Join(symRootParent, "ws-link")
+	if err := os.Symlink(realWS, symWS); err != nil {
+		t.Fatalf("symlink workspace root: %v", err)
+	}
+
+	for _, rel := range []string{
+		".office/desks/backend-lead/secrets/token.txt",
+		".office/handoff/CO-012/secrets/token.txt",
+		".worktrees/CO-012/internal/secret/key.go",
+		".worktrees/CO-012/internal/ok.go",
+		".worktrees/CO-012/secrets/key",
+	} {
+		full := filepath.Join(realWS, filepath.FromSlash(rel))
+		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(full, []byte("x"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// In-worktree symlink: internal/alias -> internal/secret
+	aliasLink := filepath.Join(realWS, ".worktrees", "CO-012", "internal", "alias")
+	if err := os.Symlink(filepath.Join(realWS, ".worktrees", "CO-012", "internal", "secret"), aliasLink); err != nil {
+		t.Fatalf("symlink internal/alias: %v", err)
+	}
+
+	c, err := ParseCharter([]byte(validBackendLeadCharterYAML))
+	if err != nil {
+		t.Fatalf("ParseCharter: %v", err)
+	}
+	c.Tools = append(c.Tools, "search_web")
+	var keptForbidden []ForbiddenRule
+	for _, fr := range c.Forbidden {
+		if fr.ID != "no-web-search" {
+			keptForbidden = append(keptForbidden, fr)
+		}
+	}
+	c.Forbidden = append(keptForbidden, ForbiddenRule{
+		ID:          "r4-deny-rules",
+		Description: "Round 4 deny permissions test rules.",
+		DenyPermissions: []string{
+			"write_file(internal/secret/**)",
+			"read_file(secrets/**)",
+			"command(git merge)",
+			"unsandboxed(*)",
+			"read_url(https://internal.example)",
+			"execute_url(*)",
+		},
+	})
+
+	compiled, err := Compile(c, CompileOptions{
+		WorkspaceRoot: symWS,
+		SeatID:        "backend-lead",
+		ActiveTickets: []string{"CO-012"},
+	})
+	if err != nil {
+		t.Fatalf("Compile: %v", err)
+	}
+	enf, err := NewEnforcer(compiled)
+	if err != nil {
+		t.Fatalf("NewEnforcer: %v", err)
+	}
+	ctx := context.Background()
+
+	// Finding 1a: Symlink inside worktree must not bypass write_file(internal/secret/**).
+	if err := enf.AuthorizePath(ctx, acp.FileOpWrite, filepath.Join(symWS, ".worktrees", "CO-012", "internal", "alias", "key.go")); !errors.Is(err, ErrActionForbidden) {
+		t.Errorf("AuthorizePath(symlink internal/alias/key.go) err = %v, want ErrActionForbidden", err)
+	}
+
+	// Finding 1d: Desk and handoff relative subRel stripping for deny_permissions.
+	deskSecret := filepath.Join(realWS, ".office", "desks", "backend-lead", "secrets", "token.txt")
+	if err := enf.AuthorizePath(ctx, acp.FileOpRead, deskSecret); !errors.Is(err, ErrActionForbidden) {
+		t.Errorf("AuthorizePath(desk secrets/token.txt) err = %v, want ErrActionForbidden", err)
+	}
+	handoffSecret := filepath.Join(realWS, ".office", "handoff", "CO-012", "secrets", "token.txt")
+	if err := enf.AuthorizePath(ctx, acp.FileOpRead, handoffSecret); !errors.Is(err, ErrActionForbidden) {
+		t.Errorf("AuthorizePath(handoff secrets/token.txt) err = %v, want ErrActionForbidden", err)
+	}
+
+	// Finding 1b: AuthorizePermission must normalize/resolve file targets.
+	for _, bypass := range []string{
+		"read_file(internal/../secrets/key)",
+		"read_file(./secrets/key)",
+		"read_file(.worktrees/CO-012/secrets/key)",
+		"read_file(" + filepath.ToSlash(filepath.Join(realWS, ".worktrees", "CO-012", "secrets", "key")) + ")",
+		"read_file(" + filepath.ToSlash(filepath.Join(symWS, ".worktrees", "CO-012", "secrets", "key")) + ")",
+		"write_file(internal/alias/key.go)",
+	} {
+		if err := enf.AuthorizePermission(bypass); !errors.Is(err, ErrActionForbidden) {
+			t.Errorf("AuthorizePermission(%q) err = %v, want ErrActionForbidden", bypass, err)
+		}
+	}
+
+	// Finding 1c: Command normalization and shell separator splitting.
+	for _, cmd := range []string{
+		"command(git  merge x)",
+		"command(git\tmerge x)",
+		"command(git merge;ls)",
+		"command(cd x && git merge y)",
+		"command(true || git merge y)",
+		"command(echo hi | git merge y)",
+	} {
+		if err := enf.AuthorizePermission(cmd); !errors.Is(err, ErrActionForbidden) {
+			t.Errorf("AuthorizePermission(%q) err = %v, want ErrActionForbidden", cmd, err)
+		}
+	}
+	// Non-matching command prefix must stay allowed.
+	if err := enf.AuthorizePermission("command(git merge-base HEAD main)"); err != nil {
+		t.Errorf("AuthorizePermission(git merge-base) unexpected err: %v", err)
+	}
+
+	// Finding 1c: URL boundary matching.
+	for _, u := range []string{
+		"read_url(https://internal.example)",
+		"read_url(https://internal.example/admin)",
+		"read_url(https://internal.example?foo=1)",
+		"read_url(https://internal.example#frag)",
+		"read_url(https://internal.example:8443/api)",
+	} {
+		if err := enf.AuthorizePermission(u); !errors.Is(err, ErrActionForbidden) {
+			t.Errorf("AuthorizePermission(%q) err = %v, want ErrActionForbidden", u, err)
+		}
+	}
+	if err := enf.AuthorizePermission("read_url(https://internal.example.evil.com/admin)"); err != nil {
+		t.Errorf("AuthorizePermission(evil subdomain lookalike) unexpected err: %v", err)
+	}
+
+	// Finding 4: Over-denial in tool mapping.
+	if err := enf.AuthorizeTool("run_command"); err != nil {
+		t.Errorf("AuthorizeTool(run_command) with only unsandboxed(*) denied: unexpected err %v", err)
+	}
+	if err := enf.AuthorizeTool("search_web"); err != nil {
+		t.Errorf("AuthorizeTool(search_web) with only execute_url(*) denied: unexpected err %v", err)
+	}
+}

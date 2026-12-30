@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"path"
 	"path/filepath"
 	"strings"
 
@@ -82,8 +83,12 @@ func NewEnforcer(compiled *CompiledCharter) (*Enforcer, error) {
 		})
 	}
 	wsRoot := compiled.TerritoryPolicy.WorkspaceRoot
-	if abs, absErr := filepath.Abs(wsRoot); absErr == nil {
-		wsRoot = abs
+	if strings.TrimSpace(wsRoot) != "" {
+		resolvedRoot, resolveErr := territory.ResolveRealPath(wsRoot)
+		if resolveErr != nil {
+			return nil, fmt.Errorf("%w: resolve workspace root %q: %v", ErrInvalidCharter, wsRoot, resolveErr)
+		}
+		wsRoot = resolvedRoot
 	}
 
 	return &Enforcer{
@@ -134,8 +139,17 @@ func (e *Enforcer) AuthorizePath(ctx context.Context, op acp.FileOp, p string) e
 	if err := e.pathAuth.AuthorizePath(ctx, op, p); err != nil {
 		return err
 	}
-	if rule, denied := e.matchDeniedPathPermission(op, p); denied {
+	resolved, err := territory.ResolveRealPath(p)
+	if err != nil {
+		return fmt.Errorf("%w: %w: resolve path %q: %v", acp.ErrPathDenied, ErrActionForbidden, p, err)
+	}
+	if rule, denied := e.matchDeniedPathPermission(op, resolved); denied {
 		return fmt.Errorf("%w: %w: path %q denied by %s", acp.ErrPathDenied, ErrActionForbidden, p, rule)
+	}
+	if resolved != p {
+		if rule, denied := e.matchDeniedPathPermission(op, p); denied {
+			return fmt.Errorf("%w: %w: path %q denied by %s", acp.ErrPathDenied, ErrActionForbidden, p, rule)
+		}
 	}
 	return nil
 }
@@ -236,7 +250,7 @@ func (e *Enforcer) AuthorizePermission(rule string) error {
 		if dr.action != action {
 			continue
 		}
-		if matchDenyPermissionTarget(dr.action, dr.target, target) {
+		if e.matchDenyPermissionTarget(dr.action, dr.target, target) {
 			return fmt.Errorf("%w: permission %q is denied by rule %q for role %q", ErrActionForbidden, trimmed, dr.raw, e.role)
 		}
 	}
@@ -257,12 +271,8 @@ func (e *Enforcer) matchDeniedToolPermission(toolName string) (string, bool) {
 			if toolName == "write_file" || toolName == "edit_file" {
 				return dr.raw, true
 			}
-		case "command", "unsandboxed":
+		case "command":
 			if toolName == "run_command" {
-				return dr.raw, true
-			}
-		case "read_url", "execute_url":
-			if toolName == "search_web" {
 				return dr.raw, true
 			}
 		case "mcp":
@@ -303,32 +313,220 @@ func (e *Enforcer) matchDeniedPathPermission(op acp.FileOp, p string) (string, b
 func (e *Enforcer) relativePathCandidates(p string) []string {
 	cleaned := filepath.Clean(p)
 	var out []string
+	seen := make(map[string]bool)
+	add := func(s string) {
+		s = strings.TrimPrefix(s, "./")
+		if s == "" || s == "." || seen[s] {
+			return
+		}
+		seen[s] = true
+		out = append(out, s)
+	}
+	addWithZoneStrip := func(slash string) {
+		add(slash)
+		if sub, ok := stripZonePrefix(slash); ok {
+			add(sub)
+		}
+	}
+
 	if e.workspaceRoot != "" {
 		if rel, err := filepath.Rel(e.workspaceRoot, cleaned); err == nil && rel != "." && !strings.HasPrefix(rel, "..") {
-			slash := filepath.ToSlash(rel)
-			out = append(out, slash)
-			parts := strings.SplitN(slash, "/", 3)
-			if len(parts) == 3 && parts[0] == ".worktrees" {
-				out = append(out, parts[2])
-			}
+			addWithZoneStrip(filepath.ToSlash(rel))
 		}
 	}
 	if len(out) == 0 {
-		out = append(out, filepath.ToSlash(cleaned))
+		addWithZoneStrip(filepath.ToSlash(cleaned))
 	}
 	return out
 }
 
-func matchDenyPermissionTarget(action, denyTarget, reqTarget string) bool {
+func stripZonePrefix(slash string) (string, bool) {
+	parts := strings.SplitN(slash, "/", 4)
+	if len(parts) >= 3 && strings.EqualFold(parts[0], ".worktrees") && parts[1] != "" {
+		return strings.Join(parts[2:], "/"), true
+	}
+	if len(parts) >= 4 && strings.EqualFold(parts[0], ".office") &&
+		(strings.EqualFold(parts[1], "desks") || strings.EqualFold(parts[1], "handoff")) &&
+		parts[2] != "" {
+		return parts[3], true
+	}
+	return "", false
+}
+
+func (e *Enforcer) permissionPathCandidates(reqTarget string) []string {
+	norm := strings.ReplaceAll(strings.TrimSpace(reqTarget), "\\", "/")
+	cleaned := strings.TrimPrefix(path.Clean(norm), "./")
+	seen := make(map[string]bool)
+	var out []string
+	add := func(s string) {
+		s = strings.TrimPrefix(strings.ReplaceAll(s, "\\", "/"), "./")
+		if s == "" || s == "." || seen[s] {
+			return
+		}
+		seen[s] = true
+		out = append(out, s)
+		if sub, ok := stripZonePrefix(s); ok && !seen[sub] {
+			seen[sub] = true
+			out = append(out, sub)
+		}
+	}
+
+	add(cleaned)
+
+	// Detect absolute paths (POSIX leading '/' or Windows drive prefix).
+	isAbs := filepath.IsAbs(reqTarget) || strings.HasPrefix(norm, "/") ||
+		(len(norm) >= 2 && ((norm[0] >= 'a' && norm[0] <= 'z') || (norm[0] >= 'A' && norm[0] <= 'Z')) && norm[1] == ':')
+	hasGlob := strings.ContainsAny(cleaned, "*?[]")
+
+	if isAbs {
+		target := filepath.FromSlash(norm)
+		if !hasGlob {
+			if resolved, err := territory.ResolveRealPath(target); err == nil {
+				for _, cand := range e.relativePathCandidates(resolved) {
+					add(cand)
+				}
+			}
+		}
+		for _, cand := range e.relativePathCandidates(target) {
+			add(cand)
+		}
+	} else if e.workspaceRoot != "" && !hasGlob && !strings.HasPrefix(cleaned, "..") {
+		// Check direct workspace-relative path (e.g. .worktrees/CO-012/internal/alias/key.go).
+		if resolved, err := territory.ResolveRealPath(filepath.Join(e.workspaceRoot, filepath.FromSlash(cleaned))); err == nil {
+			for _, cand := range e.relativePathCandidates(resolved) {
+				add(cand)
+			}
+		}
+		// Check inside active worktrees when request omits .worktrees/<wt>/ prefix
+		// (e.g. internal/alias/key.go where internal/alias is a symlink inside CO-012).
+		if _, hasZone := stripZonePrefix(cleaned); !hasZone {
+			wtDir := filepath.Join(e.workspaceRoot, ".worktrees")
+			if entries, err := os.ReadDir(wtDir); err == nil {
+				for _, ent := range entries {
+					if !ent.IsDir() {
+						continue
+					}
+					candidate := filepath.Join(wtDir, ent.Name(), filepath.FromSlash(cleaned))
+					if _, statErr := os.Lstat(candidate); statErr != nil {
+						continue
+					}
+					if resolved, rErr := territory.ResolveRealPath(candidate); rErr == nil {
+						for _, cand := range e.relativePathCandidates(resolved) {
+							add(cand)
+						}
+					}
+				}
+			}
+		}
+	}
+	return out
+}
+
+func (e *Enforcer) matchDenyPermissionTarget(action, denyTarget, reqTarget string) bool {
 	if denyTarget == "*" {
 		return true
 	}
-	if action == "read_file" || action == "write_file" {
-		normDeny := strings.ReplaceAll(denyTarget, "\\", "/")
-		normReq := strings.ReplaceAll(reqTarget, "\\", "/")
-		return strings.EqualFold(normDeny, normReq) || matchGlobCaseInsensitive(normDeny, normReq)
+	switch action {
+	case "read_file", "write_file":
+		normDeny := strings.TrimPrefix(path.Clean(strings.ReplaceAll(strings.TrimSpace(denyTarget), "\\", "/")), "./")
+		for _, cand := range e.permissionPathCandidates(reqTarget) {
+			if strings.EqualFold(normDeny, cand) || matchGlobCaseInsensitive(normDeny, cand) {
+				return true
+			}
+		}
+		return false
+	case "command", "unsandboxed":
+		normDeny := normalizeCommandSegment(denyTarget)
+		if normDeny == "" {
+			return false
+		}
+		for _, seg := range splitShellSegments(reqTarget) {
+			normSeg := normalizeCommandSegment(seg)
+			if normSeg == normDeny || strings.HasPrefix(normSeg, normDeny+" ") {
+				return true
+			}
+		}
+		return false
+	case "read_url", "execute_url":
+		return matchURLDenyPrefix(denyTarget, reqTarget)
+	default:
+		normDeny := normalizeCommandSegment(denyTarget)
+		normReq := normalizeCommandSegment(reqTarget)
+		return normReq == normDeny || strings.HasPrefix(normReq, normDeny+" ")
 	}
-	return strings.EqualFold(denyTarget, reqTarget) || strings.HasPrefix(strings.ToLower(reqTarget), strings.ToLower(denyTarget)+" ")
+}
+
+func normalizeCommandSegment(s string) string {
+	return strings.ToLower(strings.Join(strings.Fields(s), " "))
+}
+
+func splitShellSegments(cmd string) []string {
+	var segments []string
+	var cur strings.Builder
+	var quote byte
+	flush := func() {
+		if s := strings.TrimSpace(cur.String()); s != "" {
+			segments = append(segments, s)
+		}
+		cur.Reset()
+	}
+	for i := 0; i < len(cmd); i++ {
+		ch := cmd[i]
+		if quote != 0 {
+			if ch == '\\' && quote == '"' && i+1 < len(cmd) {
+				cur.WriteByte(ch)
+				i++
+				cur.WriteByte(cmd[i])
+				continue
+			}
+			if ch == quote {
+				quote = 0
+			}
+			cur.WriteByte(ch)
+			continue
+		}
+		if ch == '\'' || ch == '"' {
+			quote = ch
+			cur.WriteByte(ch)
+			continue
+		}
+		switch ch {
+		case ';', '\n', '\r':
+			flush()
+		case '&':
+			if i+1 < len(cmd) && cmd[i+1] == '&' {
+				flush()
+				i++
+			} else {
+				flush()
+			}
+		case '|':
+			flush()
+			if i+1 < len(cmd) && cmd[i+1] == '|' {
+				i++
+			}
+		default:
+			cur.WriteByte(ch)
+		}
+	}
+	flush()
+	return segments
+}
+
+func matchURLDenyPrefix(denyTarget, reqTarget string) bool {
+	d := strings.ToLower(strings.TrimRight(strings.TrimSpace(denyTarget), "/"))
+	r := strings.ToLower(strings.TrimSpace(reqTarget))
+	if d == "" || r == "" {
+		return false
+	}
+	if r == d {
+		return true
+	}
+	if !strings.HasPrefix(r, d) {
+		return false
+	}
+	next := r[len(d)]
+	return next == '/' || next == '?' || next == '#' || next == ':'
 }
 
 // AuthorizeSubagent enforces subagents.allowed, subagents.max_depth, and

@@ -238,8 +238,18 @@ func (c Charter) Validate() error {
 	if err := validateGlobList("territory.read_globs", c.Territory.ReadGlobs, false); err != nil {
 		return err
 	}
+	for _, rg := range c.Territory.ReadGlobs {
+		if err := validateZonePath("territory.read_globs", rg, tRole); err != nil {
+			return err
+		}
+	}
 	if err := validateGlobList("territory.write_globs", c.Territory.WriteGlobs, true); err != nil {
 		return err
+	}
+	for _, wg := range c.Territory.WriteGlobs {
+		if err := validateZonePath("territory.write_globs", wg, tRole); err != nil {
+			return err
+		}
 	}
 	if err := validateGlobList("territory.forbidden_globs", c.Territory.ForbiddenGlobs, false); err != nil {
 		return err
@@ -287,7 +297,7 @@ func (c Charter) Validate() error {
 			return err
 		}
 		if action, target, ok := splitPermissionRule(rule); ok && (action == "read_file" || action == "write_file") {
-			if err := validateAllowFileTarget(rule, action, target, c.Role, tRole); err != nil {
+			if err := validateAllowFileTarget(rule, action, target, tRole); err != nil {
 				return err
 			}
 		}
@@ -363,6 +373,23 @@ func (c Charter) Validate() error {
 		}
 		if fg, covered := findCoveringForbiddenGlob(target, mergedForbiddenGlobs); covered {
 			return fmt.Errorf("%w: permissions_allow %q targets forbidden glob %q", ErrForbiddenConflict, rule, fg)
+		}
+		// Desk ownership is deferred to compiler.go where the effective SeatID is known.
+		norm := strings.ReplaceAll(target, "\\", "/")
+		if strings.HasPrefix(strings.ToLower(norm), ".office/desks/") {
+			continue
+		}
+		// Non-desk file targets must be covered by the role's declared territory globs.
+		subTarget := norm
+		if sub, ok := stripZonePrefix(norm); ok {
+			subTarget = sub
+		}
+		allowed := c.Territory.ReadGlobs
+		if action == "write_file" {
+			allowed = c.Territory.WriteGlobs
+		}
+		if !isCoveredByAnyGlob(subTarget, allowed) && !isCoveredByAnyGlob(norm, allowed) {
+			return fmt.Errorf("%w: permissions_allow %q is outside declared territory globs %v", ErrInvalidCharter, rule, allowed)
 		}
 	}
 	return nil
@@ -616,7 +643,37 @@ func validateSafeText(field, value string, isPersonality bool) error {
 	return nil
 }
 
-func validateAllowFileTarget(rule, action, target, seatID string, tRole territory.Role) error {
+func validateZonePath(field, target string, tRole territory.Role) error {
+	norm := strings.TrimSuffix(strings.ReplaceAll(strings.TrimSpace(target), "\\", "/"), "/")
+	lower := strings.ToLower(norm)
+	if lower == ".office" || strings.HasPrefix(lower, ".office/") {
+		if !strings.HasPrefix(lower, ".office/desks/") {
+			return fmt.Errorf("%w: %s glob %q targets restricted .office zone (only own desk .office/desks/<seat>/... is allowed)", ErrInvalidCharter, field, target)
+		}
+		if tRole == territory.RoleContractor {
+			return fmt.Errorf("%w: contractor role cannot access desk via %s %q", ErrInvalidCharter, field, target)
+		}
+		rest := strings.TrimPrefix(lower, ".office/desks/")
+		deskSeg := strings.SplitN(rest, "/", 2)[0]
+		if deskSeg == "" || strings.ContainsAny(deskSeg, "*?[]") {
+			return fmt.Errorf("%w: %s glob %q must specify a concrete seat desk folder", ErrInvalidCharter, field, target)
+		}
+		return nil
+	}
+	if lower == ".worktrees" || strings.HasPrefix(lower, ".worktrees/") {
+		if lower == ".worktrees" {
+			return fmt.Errorf("%w: %s glob %q must specify a ticket worktree segment", ErrInvalidCharter, field, target)
+		}
+		rest := strings.TrimPrefix(lower, ".worktrees/")
+		parts := strings.SplitN(rest, "/", 2)
+		if parts[0] == "" || strings.ContainsAny(parts[0], "*?[]") || len(parts) < 2 || parts[1] == "" {
+			return fmt.Errorf("%w: %s glob %q must target a path inside a specific worktree (.worktrees/<wt>/<path>)", ErrInvalidCharter, field, target)
+		}
+	}
+	return nil
+}
+
+func validateAllowFileTarget(rule, action, target string, tRole territory.Role) error {
 	if action == "write_file" && (tRole == territory.RoleQAVerifier || tRole == territory.RoleAuditor) {
 		return fmt.Errorf("%w: read-only territory role %q cannot declare %q in permissions_allow", ErrInvalidCharter, tRole, rule)
 	}
@@ -629,27 +686,38 @@ func validateAllowFileTarget(rule, action, target, seatID string, tRole territor
 	if action == "write_file" && isBlanketGlob(target) {
 		return fmt.Errorf("%w: permissions_allow %q cannot use blanket write glob", ErrInvalidCharter, rule)
 	}
-	// Block peer-desk references in permissions_allow (case-insensitive check).
-	lower := strings.ToLower(target)
-	if strings.HasPrefix(lower, ".office/desks/") {
-		rest := strings.TrimPrefix(lower, ".office/desks/")
-		deskSeg := strings.SplitN(rest, "/", 2)[0]
-		if tRole == territory.RoleContractor {
-			return fmt.Errorf("%w: contractor role cannot access desk via permissions_allow %q", ErrInvalidCharter, rule)
-		}
-		if deskSeg != strings.ToLower(seatID) {
-			return fmt.Errorf("%w: permissions_allow %q targets peer desk %q (expected %q)", ErrInvalidCharter, rule, deskSeg, seatID)
-		}
+	if err := validateZonePath("permissions_allow", target, tRole); err != nil {
+		return err
 	}
 	return nil
 }
 
+func isCoveredByAnyGlob(candidate string, patterns []string) bool {
+	normCand := strings.ReplaceAll(strings.TrimSpace(candidate), "\\", "/")
+	for _, pat := range patterns {
+		normPat := strings.ReplaceAll(strings.TrimSpace(pat), "\\", "/")
+		if strings.EqualFold(normPat, normCand) || matchGlobCaseInsensitive(normPat, normCand) {
+			return true
+		}
+		if isBlanketGlob(normPat) && strings.Contains(normPat, "**") {
+			return true
+		}
+	}
+	return false
+}
+
 func findCoveringForbiddenGlob(candidate string, forbidden []string) (string, bool) {
 	normCand := strings.ReplaceAll(strings.TrimSpace(candidate), "\\", "/")
+	candidates := []string{normCand}
+	if sub, ok := stripZonePrefix(normCand); ok {
+		candidates = append(candidates, sub)
+	}
 	for _, fg := range forbidden {
 		normFG := strings.ReplaceAll(strings.TrimSpace(fg), "\\", "/")
-		if strings.EqualFold(normFG, normCand) || matchGlobCaseInsensitive(normFG, normCand) {
-			return fg, true
+		for _, cand := range candidates {
+			if strings.EqualFold(normFG, cand) || matchGlobCaseInsensitive(normFG, cand) {
+				return fg, true
+			}
 		}
 	}
 	return "", false

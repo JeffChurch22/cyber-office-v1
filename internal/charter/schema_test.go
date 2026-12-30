@@ -498,8 +498,6 @@ func TestValidateRejectsEscapingPermissionsAllowAndCaseFoldedConflicts(t *testin
 		"write_file(../web/app.ts)",
 		"write_file(./internal/a.go)",
 		`write_file(web\app.ts)`,
-		"read_file(.office/desks/frontend-lead/notes.md)",
-		"write_file(.office/desks/FRONTEND-LEAD/notes.md)",
 	}
 	for _, rule := range escapeRules {
 		t.Run(rule, func(t *testing.T) {
@@ -510,6 +508,22 @@ func TestValidateRejectsEscapingPermissionsAllowAndCaseFoldedConflicts(t *testin
 			c.PermissionsAllow = append(c.PermissionsAllow, rule)
 			if err := c.Validate(); err == nil {
 				t.Fatalf("Validate() accepted escaping permissions_allow %q", rule)
+			}
+		})
+	}
+	// Peer-desk ownership checks are deferred to Compile where the effective SeatID is known.
+	for _, rule := range []string{
+		"read_file(.office/desks/frontend-lead/notes.md)",
+		"write_file(.office/desks/FRONTEND-LEAD/notes.md)",
+	} {
+		t.Run("compile_rejects_peer_desk_"+rule, func(t *testing.T) {
+			c, err := ParseCharter([]byte(validBackendLeadCharterYAML))
+			if err != nil {
+				t.Fatal(err)
+			}
+			c.PermissionsAllow = append(c.PermissionsAllow, rule)
+			if _, err := Compile(c, CompileOptions{SeatID: "backend-lead"}); err == nil {
+				t.Fatalf("Compile() accepted peer-desk permissions_allow %q", rule)
 			}
 		})
 	}
@@ -668,4 +682,49 @@ func TestValidateRejectsNonLowerTierDownTierModels(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestRound4SchemaZoneAndTerritoryValidation(t *testing.T) {
+	t.Run("rejects .office and .office/desks and .office/handoff globs", func(t *testing.T) {
+		for _, bad := range []string{
+			".office/**",
+			".office/desks",
+			".office/desks/**",
+			".office/handoff/**",
+			".OFFICE/DESKS/**",
+		} {
+			c, err := ParseCharter([]byte(validBackendLeadCharterYAML))
+			if err != nil {
+				t.Fatal(err)
+			}
+			c.Territory.WriteGlobs = append(c.Territory.WriteGlobs, bad)
+			if err := c.Validate(); !errors.Is(err, ErrInvalidCharter) {
+				t.Errorf("Validate(write_globs += %q) err = %v, want ErrInvalidCharter", bad, err)
+			}
+		}
+	})
+
+	t.Run("rejects permissions_allow file target outside role territory", func(t *testing.T) {
+		c, err := ParseCharter([]byte(validBackendLeadCharterYAML))
+		if err != nil {
+			t.Fatal(err)
+		}
+		c.Territory.ReadGlobs = []string{"docs/**"}
+		c.PermissionsAllow = []string{"read_file(internal/secret/**)"}
+		if err := c.Validate(); !errors.Is(err, ErrInvalidCharter) {
+			t.Fatalf("expected ErrInvalidCharter for out-of-territory permissions_allow, got %v", err)
+		}
+	})
+
+	t.Run("rejects unanchored forbidden glob matching desk-prefixed permissions_allow", func(t *testing.T) {
+		c, err := ParseCharter([]byte(validBackendLeadCharterYAML))
+		if err != nil {
+			t.Fatal(err)
+		}
+		c.Territory.ForbiddenGlobs = append(c.Territory.ForbiddenGlobs, "secrets/**")
+		c.PermissionsAllow = []string{"read_file(.office/desks/backend-lead/secrets/key.pem)"}
+		if err := c.Validate(); !errors.Is(err, ErrForbiddenConflict) {
+			t.Fatalf("expected ErrForbiddenConflict for desk-prefixed forbidden permissions_allow, got %v", err)
+		}
+	})
 }
