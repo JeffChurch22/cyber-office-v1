@@ -593,6 +593,9 @@ func (s *Store) CreateHandoff(ctx context.Context, handoff Handoff, actor string
 
 	var ev Event
 	err := s.withTx(ctx, func(tx *sql.Tx) error {
+		if err := s.ensureNoActiveTicketMergeClaimTx(ctx, tx, handoff.TicketID, nowStr); err != nil {
+			return err
+		}
 		_, err := tx.ExecContext(ctx, `
 			INSERT INTO handoffs (
 				id, ticket_id, seat_id, base_git_sha, head_sha, spec_version,
@@ -613,6 +616,885 @@ func (s *Store) CreateHandoff(ctx context.Context, handoff Handoff, actor string
 	return ev, err
 }
 
+// SubmitHandoff atomically checks that no active handoff locks the ticket,
+// supersedes any prior qa_failed handoffs, inserts the new handoff row, and
+// appends all corresponding events in a single immediate SQLite transaction.
+func (s *Store) SubmitHandoff(ctx context.Context, handoff Handoff, actor string) (Event, []string, error) {
+	return s.SubmitHandoffAtomic(ctx, handoff, actor, nil, nil)
+}
+
+// SubmitHandoffAtomic atomically checks that no active handoff locks the ticket,
+// supersedes any prior qa_failed handoffs (and optionally any crashed incomplete
+// "submitted" row confirmed by canSupersedeIncomplete that has zero QA verdicts
+// or CEO overrides), inserts the new handoff row, runs beforeCommit while still
+// holding the SQLite write lock, and commits all mutations atomically.
+func (s *Store) SubmitHandoffAtomic(
+	ctx context.Context,
+	handoff Handoff,
+	actor string,
+	canSupersedeIncomplete func(existing Handoff, ticketHandoffs []Handoff) (bool, error),
+	beforeCommit func(supersededIDs []string) error,
+) (Event, []string, error) {
+	if strings.TrimSpace(handoff.ID) == "" || strings.TrimSpace(handoff.TicketID) == "" ||
+		strings.TrimSpace(handoff.SeatID) == "" || strings.TrimSpace(handoff.BaseGitSHA) == "" ||
+		strings.TrimSpace(handoff.HeadSHA) == "" {
+		return Event{}, nil, fmt.Errorf("%w: handoff id, ticket_id, seat_id, base_git_sha, and head_sha are required", ErrInvalidInput)
+	}
+	if strings.TrimSpace(actor) == "" {
+		return Event{}, nil, fmt.Errorf("%w: actor is required", ErrInvalidInput)
+	}
+	if handoff.Status == "" {
+		handoff.Status = "submitted"
+	}
+
+	now := s.now().UTC()
+	handoff.CreatedAt = now
+	handoff.UpdatedAt = now
+	nowStr := formatTime(now)
+
+	type supersedeTarget struct {
+		id         string
+		fromStatus string
+		reason     string
+	}
+
+	var (
+		ev            Event
+		supersededIDs []string
+	)
+	err := s.withTx(ctx, func(tx *sql.Tx) error {
+		if err := s.ensureNoActiveTicketMergeClaimTx(ctx, tx, handoff.TicketID, nowStr); err != nil {
+			return err
+		}
+
+		rows, err := tx.QueryContext(ctx, `
+			SELECT id, ticket_id, seat_id, base_git_sha, head_sha, spec_version,
+			       qa_check_cmd, staged_artifact_or_url, diff_stat, handoff_path,
+			       status, created_at, updated_at
+			FROM handoffs
+			WHERE ticket_id = ?
+			ORDER BY created_at ASC, id ASC
+		`, handoff.TicketID)
+		if err != nil {
+			return fmt.Errorf("store: list handoffs for %q: %w", handoff.TicketID, err)
+		}
+		var existingRows []Handoff
+		for rows.Next() {
+			h, err := scanHandoff(rows)
+			if err != nil {
+				_ = rows.Close()
+				return fmt.Errorf("store: scan handoff lock check: %w", err)
+			}
+			existingRows = append(existingRows, h)
+		}
+		if err := rows.Err(); err != nil {
+			_ = rows.Close()
+			return err
+		}
+		if err := rows.Close(); err != nil {
+			return err
+		}
+
+		var targets []supersedeTarget
+		for _, existing := range existingRows {
+			switch existing.Status {
+			case "superseded":
+				continue
+			case "qa_failed":
+				targets = append(targets, supersedeTarget{id: existing.ID, fromStatus: "qa_failed"})
+			case "submitted":
+				if canSupersedeIncomplete != nil {
+					var verdictCount, overrideCount int
+					if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM qa_verdicts WHERE handoff_id = ?`, existing.ID).Scan(&verdictCount); err != nil {
+						return fmt.Errorf("store: count verdicts for %q: %w", existing.ID, err)
+					}
+					if err := tx.QueryRowContext(ctx, `
+						SELECT COUNT(*) FROM ceo_overrides
+						WHERE handoff_id = ?
+						   OR (ticket_id = ? AND head_sha = ? AND (handoff_id IS NULL OR handoff_id = ''))
+					`, existing.ID, existing.TicketID, existing.HeadSHA).Scan(&overrideCount); err != nil {
+						return fmt.Errorf("store: count overrides for %q: %w", existing.ID, err)
+					}
+					if verdictCount == 0 && overrideCount == 0 {
+						incomplete, checkErr := canSupersedeIncomplete(existing, existingRows)
+						if checkErr != nil {
+							return checkErr
+						}
+						if incomplete {
+							targets = append(targets, supersedeTarget{
+								id:         existing.ID,
+								fromStatus: "submitted",
+								reason:     "crashed_incomplete_submission",
+							})
+							continue
+						}
+					}
+				}
+				return fmt.Errorf("%w: ticket %q already has handoff %q in status %q", ErrConflict, handoff.TicketID, existing.ID, existing.Status)
+			default:
+				return fmt.Errorf("%w: ticket %q already has handoff %q in status %q", ErrConflict, handoff.TicketID, existing.ID, existing.Status)
+			}
+		}
+
+		supIDs := make([]string, 0, len(targets))
+		for _, target := range targets {
+			if _, err := tx.ExecContext(
+				ctx,
+				`UPDATE handoffs SET status = 'superseded', updated_at = ? WHERE id = ?`,
+				nowStr, target.id,
+			); err != nil {
+				return fmt.Errorf("store: supersede handoff %q: %w", target.id, err)
+			}
+			payload := map[string]string{
+				"handoff_id":  target.id,
+				"from_status": target.fromStatus,
+				"to_status":   "superseded",
+			}
+			if target.reason != "" {
+				payload["reason"] = target.reason
+			}
+			if _, err := s.appendEventTx(ctx, tx, "handoff.status_changed", "handoff", target.id, actor, payload); err != nil {
+				return err
+			}
+			supIDs = append(supIDs, target.id)
+		}
+		supersededIDs = supIDs
+
+		_, err = tx.ExecContext(ctx, `
+			INSERT INTO handoffs (
+				id, ticket_id, seat_id, base_git_sha, head_sha, spec_version,
+				qa_check_cmd, staged_artifact_or_url, diff_stat, handoff_path,
+				status, created_at, updated_at
+			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		`,
+			handoff.ID, handoff.TicketID, handoff.SeatID, handoff.BaseGitSHA, handoff.HeadSHA,
+			handoff.SpecVersion, handoff.QACheckCmd, handoff.StagedArtifactOrURL,
+			handoff.DiffStat, handoff.HandoffPath, handoff.Status, nowStr, nowStr,
+		)
+		if err != nil {
+			return fmt.Errorf("store: create handoff %q: %w", handoff.ID, err)
+		}
+		ev, err = s.appendEventTx(ctx, tx, "handoff.submitted", "handoff", handoff.ID, actor, handoff)
+		if err != nil {
+			return err
+		}
+		if beforeCommit != nil {
+			if err := beforeCommit(supIDs); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		return Event{}, nil, err
+	}
+	return ev, supersededIDs, nil
+}
+
+// RevertHandoffSubmission atomically marks a failed submission as superseded
+// and restores previously superseded qa_failed handoffs in one transaction.
+func (s *Store) RevertHandoffSubmission(ctx context.Context, newHandoffID string, restoreQAFailedIDs []string, actor string) error {
+	if strings.TrimSpace(newHandoffID) == "" || strings.TrimSpace(actor) == "" {
+		return fmt.Errorf("%w: handoff_id and actor are required", ErrInvalidInput)
+	}
+	nowStr := formatTime(s.now().UTC())
+	return s.withTx(ctx, func(tx *sql.Tx) error {
+		if err := s.ensureNoActiveHandoffMergeClaimTx(ctx, tx, newHandoffID, nowStr); err != nil {
+			return err
+		}
+		var (
+			newTicketID string
+			prevStatus  string
+		)
+		err := tx.QueryRowContext(ctx, `SELECT ticket_id, status FROM handoffs WHERE id = ?`, newHandoffID).Scan(&newTicketID, &prevStatus)
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return fmt.Errorf("store: read handoff %q for revert: %w", newHandoffID, err)
+		}
+		newExists := err == nil
+		if newExists {
+			if err := s.ensureNoActiveTicketMergeClaimTx(ctx, tx, newTicketID, nowStr); err != nil {
+				return err
+			}
+			if prevStatus == "merged" {
+				return fmt.Errorf("%w: handoff %q is already merged", ErrConflict, newHandoffID)
+			}
+		}
+
+		type restoreTarget struct {
+			id     string
+			status string
+		}
+		targets := make([]restoreTarget, 0, len(restoreQAFailedIDs))
+		for _, id := range restoreQAFailedIDs {
+			if err := s.ensureNoActiveHandoffMergeClaimTx(ctx, tx, id, nowStr); err != nil {
+				return err
+			}
+			var tktID, st string
+			if err := tx.QueryRowContext(ctx, `SELECT ticket_id, status FROM handoffs WHERE id = ?`, id).Scan(&tktID, &st); err != nil {
+				return fmt.Errorf("store: read superseded handoff %q: %w", id, err)
+			}
+			if err := s.ensureNoActiveTicketMergeClaimTx(ctx, tx, tktID, nowStr); err != nil {
+				return err
+			}
+			if st == "merged" {
+				return fmt.Errorf("%w: handoff %q is already merged", ErrConflict, id)
+			}
+			targets = append(targets, restoreTarget{id: id, status: st})
+		}
+
+		if newExists && prevStatus != "superseded" {
+			if _, err := tx.ExecContext(
+				ctx,
+				`UPDATE handoffs SET status = 'superseded', updated_at = ? WHERE id = ?`,
+				nowStr, newHandoffID,
+			); err != nil {
+				return fmt.Errorf("store: revert handoff %q: %w", newHandoffID, err)
+			}
+			if _, err := s.appendEventTx(ctx, tx, "handoff.status_changed", "handoff", newHandoffID, actor, map[string]string{
+				"handoff_id":  newHandoffID,
+				"from_status": prevStatus,
+				"to_status":   "superseded",
+			}); err != nil {
+				return err
+			}
+		}
+		for _, target := range targets {
+			if target.status == "qa_failed" {
+				continue
+			}
+			if _, err := tx.ExecContext(
+				ctx,
+				`UPDATE handoffs SET status = 'qa_failed', updated_at = ? WHERE id = ?`,
+				nowStr, target.id,
+			); err != nil {
+				return fmt.Errorf("store: restore handoff %q to qa_failed: %w", target.id, err)
+			}
+			if _, err := s.appendEventTx(ctx, tx, "handoff.status_changed", "handoff", target.id, actor, map[string]string{
+				"handoff_id":  target.id,
+				"from_status": target.status,
+				"to_status":   "qa_failed",
+			}); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+}
+
+// mergeClaimGraceWindow computes the bounded grace window past expires_at
+// for a claim row. If expires_at is not after claimed_at, grace is 0 so
+// corrupt rows never wedge the ticket.
+func mergeClaimGraceWindow(claimedAt, expiresAt time.Time, maxGrace time.Duration) time.Duration {
+	if maxGrace <= 0 {
+		maxGrace = defaultMaxMergeClaimLiveOwnerGrace
+	}
+	span := expiresAt.Sub(claimedAt)
+	if span <= 0 {
+		return 0
+	}
+	if span > maxGrace {
+		return maxGrace
+	}
+	return span
+}
+
+// isMergeClaimProtected reports whether a handoff_merge_claims row blocks
+// reclamation or pruning at now. Active (unexpired) claims always block.
+// Expired claims block only while ownerPID > 0, isOwnerAlive reports true,
+// both claimed_at and expires_at parse cleanly, and now is strictly before
+// expires_at + min(expires_at - claimed_at, maxGrace). Unparseable timestamps
+// never wedge a ticket.
+func isMergeClaimProtected(
+	now time.Time,
+	ownerPID int,
+	claimedAtStr, expiresAtStr string,
+	isOwnerAlive func(pid int) bool,
+	maxGrace time.Duration,
+) (protected bool, active bool) {
+	expiresAt, expErr := parseTime(expiresAtStr)
+	if expErr != nil {
+		return false, false
+	}
+	if now.Before(expiresAt) {
+		return true, true
+	}
+	if isOwnerAlive == nil || ownerPID <= 0 {
+		return false, false
+	}
+	claimedAt, clErr := parseTime(claimedAtStr)
+	if clErr != nil {
+		return false, false
+	}
+	grace := mergeClaimGraceWindow(claimedAt, expiresAt, maxGrace)
+	if grace <= 0 || !now.Before(expiresAt.Add(grace)) {
+		return false, false
+	}
+	if isOwnerAlive(ownerPID) {
+		return true, false
+	}
+	return false, false
+}
+
+func (s *Store) ensureNoActiveTicketMergeClaimTx(ctx context.Context, tx *sql.Tx, ticketID, nowStr string) error {
+	now, parseErr := parseTime(nowStr)
+	if parseErr != nil {
+		now = s.now().UTC()
+	}
+	aliveFn, maxGrace := s.mergeClaimOwnerPolicy()
+
+	var (
+		claimedHandoffID string
+		ownerPID         int
+		claimedAtStr     string
+		expiresAtStr     string
+	)
+	claimErr := tx.QueryRowContext(
+		ctx,
+		`SELECT handoff_id, owner_pid, claimed_at, expires_at FROM handoff_merge_claims WHERE ticket_id = ? LIMIT 1`,
+		ticketID,
+	).Scan(&claimedHandoffID, &ownerPID, &claimedAtStr, &expiresAtStr)
+	if errors.Is(claimErr, sql.ErrNoRows) {
+		return nil
+	}
+	if claimErr != nil {
+		return fmt.Errorf("store: check merge claim for ticket %q: %w", ticketID, claimErr)
+	}
+	if protected, active := isMergeClaimProtected(now, ownerPID, claimedAtStr, expiresAtStr, aliveFn, maxGrace); protected {
+		if active {
+			return fmt.Errorf("%w: ticket %q has an active merge claim for handoff %q", ErrConflict, ticketID, claimedHandoffID)
+		}
+		return fmt.Errorf("%w: ticket %q merge claim for handoff %q is still held by live pid %d", ErrConflict, ticketID, claimedHandoffID, ownerPID)
+	}
+	if _, delErr := tx.ExecContext(
+		ctx,
+		`DELETE FROM handoff_merge_claims WHERE ticket_id = ?`,
+		ticketID,
+	); delErr != nil {
+		return fmt.Errorf("store: prune expired merge claim for ticket %q: %w", ticketID, delErr)
+	}
+	return nil
+}
+
+func (s *Store) ensureNoActiveHandoffMergeClaimTx(ctx context.Context, tx *sql.Tx, handoffID, nowStr string) error {
+	now, parseErr := parseTime(nowStr)
+	if parseErr != nil {
+		now = s.now().UTC()
+	}
+	aliveFn, maxGrace := s.mergeClaimOwnerPolicy()
+
+	var (
+		claimedTicketID string
+		ownerPID        int
+		claimedAtStr    string
+		expiresAtStr    string
+	)
+	claimErr := tx.QueryRowContext(
+		ctx,
+		`SELECT ticket_id, owner_pid, claimed_at, expires_at FROM handoff_merge_claims WHERE handoff_id = ? LIMIT 1`,
+		handoffID,
+	).Scan(&claimedTicketID, &ownerPID, &claimedAtStr, &expiresAtStr)
+	if errors.Is(claimErr, sql.ErrNoRows) {
+		return nil
+	}
+	if claimErr != nil {
+		return fmt.Errorf("store: check merge claim for handoff %q: %w", handoffID, claimErr)
+	}
+	if protected, active := isMergeClaimProtected(now, ownerPID, claimedAtStr, expiresAtStr, aliveFn, maxGrace); protected {
+		if active {
+			return fmt.Errorf("%w: handoff %q has an active merge claim", ErrConflict, handoffID)
+		}
+		return fmt.Errorf("%w: handoff %q merge claim is still held by live pid %d", ErrConflict, handoffID, ownerPID)
+	}
+	if _, delErr := tx.ExecContext(
+		ctx,
+		`DELETE FROM handoff_merge_claims WHERE handoff_id = ?`,
+		handoffID,
+	); delErr != nil {
+		return fmt.Errorf("store: prune expired merge claim for handoff %q: %w", handoffID, delErr)
+	}
+	return nil
+}
+
+// MergeSnapshot carries the transaction-consistent ticket, handoffs, QA
+// verdicts, and CEO overrides loaded inside ClaimHandoffMerge.
+type MergeSnapshot struct {
+	Ticket    Ticket
+	Handoffs  []Handoff
+	Verdicts  []QAVerdict
+	Overrides []CEOOverride
+}
+
+// MergeClaimDecision identifies the approved handoff and actor chosen inside
+// ClaimHandoffMerge's short Phase 1 validation callback.
+type MergeClaimDecision struct {
+	HandoffID string
+	Actor     string
+}
+
+// ClaimHandoffMerge runs Phase 1 of a two-phase merge in a short BEGIN IMMEDIATE
+// SQLite transaction (zero subprocesses): it rejects competing active claims,
+// reclaims any expired claim for ticketID whose owner process is no longer alive
+// (when isOwnerAlive is non-nil), loads a consistent MergeSnapshot, invokes
+// selectAndApprove to validate exact-head approval in memory, and inserts a
+// short-lived row into handoff_merge_claims.
+//
+// Callbacks MUST NOT invoke other *Store methods or spawn subprocesses.
+func (s *Store) ClaimHandoffMerge(
+	ctx context.Context,
+	ticketID, claimID string,
+	ownerPID int,
+	leaseTTL time.Duration,
+	isOwnerAlive func(pid int) bool,
+	selectAndApprove func(snap MergeSnapshot) (MergeClaimDecision, error),
+) (MergeClaim, error) {
+	if strings.TrimSpace(ticketID) == "" || strings.TrimSpace(claimID) == "" {
+		return MergeClaim{}, fmt.Errorf("%w: ticket_id and claim_id are required", ErrInvalidInput)
+	}
+	if leaseTTL <= 0 {
+		return MergeClaim{}, fmt.Errorf("%w: leaseTTL must be positive", ErrInvalidInput)
+	}
+	if selectAndApprove == nil {
+		return MergeClaim{}, fmt.Errorf("%w: selectAndApprove callback is required", ErrInvalidInput)
+	}
+
+	policyAlive, maxGrace := s.mergeClaimOwnerPolicy()
+	effectiveAlive := isOwnerAlive
+	if effectiveAlive == nil {
+		effectiveAlive = policyAlive
+	}
+
+	var claim MergeClaim
+	err := s.withTx(ctx, func(tx *sql.Tx) error {
+		now := s.now().UTC()
+		nowStr := formatTime(now)
+		expiresAt := now.Add(leaseTTL)
+		expiresStr := formatTime(expiresAt)
+
+		var (
+			existingHandoffID  string
+			existingOwnerPID   int
+			existingClaimedStr string
+			existingExpiresStr string
+		)
+		err := tx.QueryRowContext(
+			ctx,
+			`SELECT handoff_id, owner_pid, claimed_at, expires_at FROM handoff_merge_claims WHERE ticket_id = ?`,
+			ticketID,
+		).Scan(&existingHandoffID, &existingOwnerPID, &existingClaimedStr, &existingExpiresStr)
+		if err == nil {
+			if protected, active := isMergeClaimProtected(now, existingOwnerPID, existingClaimedStr, existingExpiresStr, effectiveAlive, maxGrace); protected {
+				if active {
+					return fmt.Errorf("%w: ticket %q already has an active merge claim for handoff %q", ErrConflict, ticketID, existingHandoffID)
+				}
+				return fmt.Errorf("%w: ticket %q merge claim for handoff %q is still held by live pid %d", ErrConflict, ticketID, existingHandoffID, existingOwnerPID)
+			}
+			// Expired (or unparseable/past-grace) stale claim: reclaim cleanly.
+			if _, delErr := tx.ExecContext(ctx, `DELETE FROM handoff_merge_claims WHERE ticket_id = ?`, ticketID); delErr != nil {
+				return fmt.Errorf("store: reclaim expired merge claim for %q: %w", ticketID, delErr)
+			}
+		} else if !errors.Is(err, sql.ErrNoRows) {
+			return fmt.Errorf("store: check merge claim for %q: %w", ticketID, err)
+		}
+
+		tkt, err := scanTicket(tx.QueryRowContext(ctx, ticketSelectQuery, ticketID))
+		if err != nil {
+			return fmt.Errorf("store: load ticket %q: %w", ticketID, err)
+		}
+
+		handoffs, err := listHandoffsByTicketTx(ctx, tx, ticketID)
+		if err != nil {
+			return err
+		}
+		verdicts, err := listQAVerdictsByTicketTx(ctx, tx, ticketID)
+		if err != nil {
+			return err
+		}
+		overrides, err := listCEOOverridesByTicketTx(ctx, tx, ticketID)
+		if err != nil {
+			return err
+		}
+
+		decision, err := selectAndApprove(MergeSnapshot{
+			Ticket:    tkt,
+			Handoffs:  handoffs,
+			Verdicts:  verdicts,
+			Overrides: overrides,
+		})
+		if err != nil {
+			return err
+		}
+		if strings.TrimSpace(decision.HandoffID) == "" || strings.TrimSpace(decision.Actor) == "" {
+			return fmt.Errorf("%w: handoff_id and actor are required", ErrInvalidInput)
+		}
+
+		var rowTicketID, prevStatus string
+		err = tx.QueryRowContext(
+			ctx,
+			`SELECT ticket_id, status FROM handoffs WHERE id = ?`,
+			decision.HandoffID,
+		).Scan(&rowTicketID, &prevStatus)
+		if errors.Is(err, sql.ErrNoRows) {
+			return ErrNotFound
+		}
+		if err != nil {
+			return fmt.Errorf("store: read handoff %q: %w", decision.HandoffID, err)
+		}
+		if rowTicketID != ticketID {
+			return fmt.Errorf("%w: handoff %q belongs to ticket %q, not %q", ErrInvalidInput, decision.HandoffID, rowTicketID, ticketID)
+		}
+		if prevStatus == "merged" || prevStatus == "superseded" {
+			return fmt.Errorf("%w: handoff %q cannot transition from %q to merged", ErrConflict, decision.HandoffID, prevStatus)
+		}
+
+		if _, err := tx.ExecContext(ctx, `
+			INSERT INTO handoff_merge_claims (
+				ticket_id, handoff_id, claim_id, actor, owner_pid, claimed_at, expires_at
+			) VALUES (?, ?, ?, ?, ?, ?, ?)
+		`, ticketID, decision.HandoffID, claimID, decision.Actor, ownerPID, nowStr, expiresStr); err != nil {
+			return fmt.Errorf("store: insert merge claim for %q: %w", ticketID, err)
+		}
+
+		claim = MergeClaim{
+			TicketID:  ticketID,
+			HandoffID: decision.HandoffID,
+			ClaimID:   claimID,
+			Actor:     decision.Actor,
+			OwnerPID:  ownerPID,
+			ClaimedAt: now,
+			ExpiresAt: expiresAt,
+		}
+		return nil
+	})
+	return claim, err
+}
+
+// RenewHandoffMergeClaim extends expires_at for an active owned merge claim in
+// a short BEGIN IMMEDIATE transaction. Returns ErrConflict if the claim no
+// longer exists, belongs to a different claimID, or has already expired.
+func (s *Store) RenewHandoffMergeClaim(
+	ctx context.Context,
+	ticketID, handoffID, claimID string,
+	leaseTTL time.Duration,
+) (time.Time, error) {
+	if strings.TrimSpace(ticketID) == "" || strings.TrimSpace(handoffID) == "" || strings.TrimSpace(claimID) == "" {
+		return time.Time{}, fmt.Errorf("%w: ticket_id, handoff_id, and claim_id are required", ErrInvalidInput)
+	}
+	if leaseTTL <= 0 {
+		return time.Time{}, fmt.Errorf("%w: leaseTTL must be positive", ErrInvalidInput)
+	}
+
+	var newExpires time.Time
+	err := s.withTx(ctx, func(tx *sql.Tx) error {
+		now := s.now().UTC()
+		nowStr := formatTime(now)
+		newExpires = now.Add(leaseTTL)
+		newExpiresStr := formatTime(newExpires)
+
+		res, err := tx.ExecContext(
+			ctx,
+			`UPDATE handoff_merge_claims
+			 SET expires_at = ?
+			 WHERE ticket_id = ? AND handoff_id = ? AND claim_id = ? AND expires_at > ?`,
+			newExpiresStr, ticketID, handoffID, claimID, nowStr,
+		)
+		if err != nil {
+			return fmt.Errorf("store: renew merge claim %q for %q: %w", claimID, ticketID, err)
+		}
+		rows, err := res.RowsAffected()
+		if err != nil {
+			return err
+		}
+		if rows == 0 {
+			return fmt.Errorf("%w: merge claim %q for ticket %q handoff %q is no longer active", ErrConflict, claimID, ticketID, handoffID)
+		}
+		return nil
+	})
+	if err != nil {
+		return time.Time{}, err
+	}
+	return newExpires, nil
+}
+
+// ReleaseHandoffMergeClaim releases an owned merge claim on error or cancellation.
+// Only the matching (ticket_id, handoff_id, claim_id) row is deleted.
+func (s *Store) ReleaseHandoffMergeClaim(ctx context.Context, ticketID, handoffID, claimID string) error {
+	if strings.TrimSpace(ticketID) == "" || strings.TrimSpace(handoffID) == "" || strings.TrimSpace(claimID) == "" {
+		return fmt.Errorf("%w: ticket_id, handoff_id, and claim_id are required", ErrInvalidInput)
+	}
+	return s.withTx(ctx, func(tx *sql.Tx) error {
+		if _, err := tx.ExecContext(
+			ctx,
+			`DELETE FROM handoff_merge_claims WHERE ticket_id = ? AND handoff_id = ? AND claim_id = ?`,
+			ticketID, handoffID, claimID,
+		); err != nil {
+			return fmt.Errorf("store: release merge claim %q for %q: %w", claimID, ticketID, err)
+		}
+		return nil
+	})
+}
+
+// FinalizeHandoffMerge runs Phase 2 of a two-phase merge in a short BEGIN IMMEDIATE
+// SQLite transaction: it verifies the caller still owns claimID, re-verifies no
+// conflicting terminal status or post-expiry QA FAIL landed (when requireNoQAFail
+// is true), deletes the claim, marks the handoff merged, and appends both
+// handoff.status_changed and merge.completed events atomically.
+func (s *Store) FinalizeHandoffMerge(
+	ctx context.Context,
+	ticketID, handoffID, claimID, actor string,
+	requireNoQAFail bool,
+	mergePayload any,
+) (Event, error) {
+	if strings.TrimSpace(ticketID) == "" || strings.TrimSpace(handoffID) == "" ||
+		strings.TrimSpace(claimID) == "" || strings.TrimSpace(actor) == "" {
+		return Event{}, fmt.Errorf("%w: ticket_id, handoff_id, claim_id, and actor are required", ErrInvalidInput)
+	}
+
+	var mergeEv Event
+	err := s.withTx(ctx, func(tx *sql.Tx) error {
+		nowStr := formatTime(s.now().UTC())
+		var foundClaimID string
+		err := tx.QueryRowContext(
+			ctx,
+			`SELECT claim_id FROM handoff_merge_claims WHERE ticket_id = ? AND handoff_id = ?`,
+			ticketID, handoffID,
+		).Scan(&foundClaimID)
+		if errors.Is(err, sql.ErrNoRows) || (err == nil && foundClaimID != claimID) {
+			return fmt.Errorf("%w: merge claim %q for ticket %q handoff %q is no longer active", ErrConflict, claimID, ticketID, handoffID)
+		}
+		if err != nil {
+			return fmt.Errorf("store: verify merge claim %q: %w", claimID, err)
+		}
+
+		var rowTicketID, prevStatus, headSHA string
+		err = tx.QueryRowContext(
+			ctx,
+			`SELECT ticket_id, status, head_sha FROM handoffs WHERE id = ?`,
+			handoffID,
+		).Scan(&rowTicketID, &prevStatus, &headSHA)
+		if errors.Is(err, sql.ErrNoRows) {
+			return ErrNotFound
+		}
+		if err != nil {
+			return fmt.Errorf("store: read handoff %q: %w", handoffID, err)
+		}
+		if rowTicketID != ticketID {
+			return fmt.Errorf("%w: handoff %q belongs to ticket %q, not %q", ErrInvalidInput, handoffID, rowTicketID, ticketID)
+		}
+		if prevStatus == "merged" || prevStatus == "superseded" {
+			return fmt.Errorf("%w: handoff %q cannot transition from %q to merged", ErrConflict, handoffID, prevStatus)
+		}
+		if requireNoQAFail {
+			if prevStatus == "qa_failed" {
+				return fmt.Errorf("%w: handoff %q was marked qa_failed before merge finalization", ErrConflict, handoffID)
+			}
+			var failCount int
+			if err := tx.QueryRowContext(
+				ctx,
+				`SELECT COUNT(*) FROM qa_verdicts WHERE handoff_id = ? AND head_sha = ? AND verdict = 'FAIL'`,
+				handoffID, headSHA,
+			).Scan(&failCount); err != nil {
+				return fmt.Errorf("store: verify QA fail verdicts for %q: %w", handoffID, err)
+			}
+			if failCount > 0 {
+				return fmt.Errorf("%w: handoff %q has a QA FAIL verdict at %s", ErrConflict, handoffID, headSHA)
+			}
+		}
+
+		if _, err := tx.ExecContext(
+			ctx,
+			`DELETE FROM handoff_merge_claims WHERE ticket_id = ? AND handoff_id = ? AND claim_id = ?`,
+			ticketID, handoffID, claimID,
+		); err != nil {
+			return fmt.Errorf("store: delete merge claim %q: %w", claimID, err)
+		}
+		if _, err := tx.ExecContext(
+			ctx,
+			`UPDATE handoffs SET status = 'merged', updated_at = ? WHERE id = ?`,
+			nowStr, handoffID,
+		); err != nil {
+			return fmt.Errorf("store: mark handoff %q merged: %w", handoffID, err)
+		}
+		if _, err := s.appendEventTx(ctx, tx, "handoff.status_changed", "handoff", handoffID, actor, map[string]string{
+			"handoff_id":  handoffID,
+			"from_status": prevStatus,
+			"to_status":   "merged",
+		}); err != nil {
+			return err
+		}
+		mergeEv, err = s.appendEventTx(ctx, tx, "merge.completed", "ticket", ticketID, actor, mergePayload)
+		return err
+	})
+	return mergeEv, err
+}
+
+// RollbackHandoffManifest executes fn while holding the SQLite write lock only
+// if the handoff row identified by handoffID did not commit. This prevents a
+// failed Submit rollback from overwriting or removing a newer submission's
+// manifest written by another Service instance.
+func (s *Store) RollbackHandoffManifest(ctx context.Context, handoffID string, fn func() error) (bool, error) {
+	if strings.TrimSpace(handoffID) == "" || fn == nil {
+		return false, fmt.Errorf("%w: handoff_id and fn are required", ErrInvalidInput)
+	}
+	var rolledBack bool
+	err := s.withTx(ctx, func(tx *sql.Tx) error {
+		var existing string
+		qErr := tx.QueryRowContext(ctx, `SELECT id FROM handoffs WHERE id = ?`, handoffID).Scan(&existing)
+		if qErr == nil {
+			return nil
+		}
+		if !errors.Is(qErr, sql.ErrNoRows) {
+			return fmt.Errorf("store: check handoff %q before manifest rollback: %w", handoffID, qErr)
+		}
+		rolledBack = true
+		return fn()
+	})
+	return rolledBack, err
+}
+
+func listHandoffsByTicketTx(ctx context.Context, tx *sql.Tx, ticketID string) ([]Handoff, error) {
+	rows, err := tx.QueryContext(ctx, `
+		SELECT id, ticket_id, seat_id, base_git_sha, head_sha, spec_version,
+		       qa_check_cmd, staged_artifact_or_url, diff_stat, handoff_path,
+		       status, created_at, updated_at
+		FROM handoffs WHERE ticket_id = ? ORDER BY created_at ASC, id ASC
+	`, ticketID)
+	if err != nil {
+		return nil, fmt.Errorf("store: list handoffs for %q: %w", ticketID, err)
+	}
+	defer rows.Close()
+
+	out := make([]Handoff, 0)
+	for rows.Next() {
+		h, err := scanHandoff(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, h)
+	}
+	return out, rows.Err()
+}
+
+func listQAVerdictsByTicketTx(ctx context.Context, tx *sql.Tx, ticketID string) ([]QAVerdict, error) {
+	rows, err := tx.QueryContext(ctx, `
+		SELECT id, handoff_id, ticket_id, head_sha, verdict,
+		       reviewer_seat_id, summary, evidence_json, created_at
+		FROM qa_verdicts WHERE ticket_id = ? ORDER BY created_at ASC, id ASC
+	`, ticketID)
+	if err != nil {
+		return nil, fmt.Errorf("store: list qa verdicts for %q: %w", ticketID, err)
+	}
+	defer rows.Close()
+
+	out := make([]QAVerdict, 0)
+	for rows.Next() {
+		var (
+			v           QAVerdict
+			evidenceStr string
+			createdStr  string
+		)
+		if err := rows.Scan(
+			&v.ID, &v.HandoffID, &v.TicketID, &v.HeadSHA, &v.Verdict,
+			&v.ReviewerSeatID, &v.Summary, &evidenceStr, &createdStr,
+		); err != nil {
+			return nil, fmt.Errorf("store: scan qa verdict: %w", err)
+		}
+		v.EvidenceJSON = json.RawMessage(evidenceStr)
+		if v.CreatedAt, err = parseTime(createdStr); err != nil {
+			return nil, err
+		}
+		out = append(out, v)
+	}
+	return out, rows.Err()
+}
+
+func listCEOOverridesByTicketTx(ctx context.Context, tx *sql.Tx, ticketID string) ([]CEOOverride, error) {
+	rows, err := tx.QueryContext(ctx, `
+		SELECT id, ticket_id, handoff_id, head_sha, actor, reason, created_at
+		FROM ceo_overrides WHERE ticket_id = ? ORDER BY created_at ASC, id ASC
+	`, ticketID)
+	if err != nil {
+		return nil, fmt.Errorf("store: list ceo overrides for %q: %w", ticketID, err)
+	}
+	defer rows.Close()
+
+	out := make([]CEOOverride, 0)
+	for rows.Next() {
+		var (
+			o          CEOOverride
+			handoffID  sql.NullString
+			createdStr string
+		)
+		if err := rows.Scan(&o.ID, &o.TicketID, &handoffID, &o.HeadSHA, &o.Actor, &o.Reason, &createdStr); err != nil {
+			return nil, fmt.Errorf("store: scan ceo override: %w", err)
+		}
+		o.HandoffID = handoffID.String
+		if o.CreatedAt, err = parseTime(createdStr); err != nil {
+			return nil, err
+		}
+		out = append(out, o)
+	}
+	return out, rows.Err()
+}
+
+// CompleteHandoffMerge atomically marks a handoff row as merged and appends
+// both handoff.status_changed and merge.completed events in one transaction.
+func (s *Store) CompleteHandoffMerge(ctx context.Context, handoffID, ticketID, actor string, mergePayload any) (Event, error) {
+	if strings.TrimSpace(handoffID) == "" || strings.TrimSpace(ticketID) == "" {
+		return Event{}, fmt.Errorf("%w: handoff_id and ticket_id are required", ErrInvalidInput)
+	}
+	if strings.TrimSpace(actor) == "" {
+		return Event{}, fmt.Errorf("%w: actor is required", ErrInvalidInput)
+	}
+
+	nowStr := formatTime(s.now().UTC())
+	var mergeEv Event
+	err := s.withTx(ctx, func(tx *sql.Tx) error {
+		if err := s.ensureNoActiveTicketMergeClaimTx(ctx, tx, ticketID, nowStr); err != nil {
+			return err
+		}
+		if err := s.ensureNoActiveHandoffMergeClaimTx(ctx, tx, handoffID, nowStr); err != nil {
+			return err
+		}
+
+		var rowTicketID, prevStatus string
+		err := tx.QueryRowContext(
+			ctx,
+			`SELECT ticket_id, status FROM handoffs WHERE id = ?`,
+			handoffID,
+		).Scan(&rowTicketID, &prevStatus)
+		if errors.Is(err, sql.ErrNoRows) {
+			return ErrNotFound
+		}
+		if err != nil {
+			return fmt.Errorf("store: read handoff %q: %w", handoffID, err)
+		}
+		if rowTicketID != ticketID {
+			return fmt.Errorf("%w: handoff %q belongs to ticket %q, not %q", ErrInvalidInput, handoffID, rowTicketID, ticketID)
+		}
+		if prevStatus == "merged" || prevStatus == "superseded" {
+			return fmt.Errorf("%w: handoff %q cannot transition from %q to merged", ErrConflict, handoffID, prevStatus)
+		}
+
+		if _, err := tx.ExecContext(
+			ctx,
+			`UPDATE handoffs SET status = 'merged', updated_at = ? WHERE id = ?`,
+			nowStr, handoffID,
+		); err != nil {
+			return fmt.Errorf("store: mark handoff %q merged: %w", handoffID, err)
+		}
+		if _, err := s.appendEventTx(ctx, tx, "handoff.status_changed", "handoff", handoffID, actor, map[string]string{
+			"handoff_id":  handoffID,
+			"from_status": prevStatus,
+			"to_status":   "merged",
+		}); err != nil {
+			return err
+		}
+		mergeEv, err = s.appendEventTx(ctx, tx, "merge.completed", "ticket", ticketID, actor, mergePayload)
+		return err
+	})
+	return mergeEv, err
+}
+
 // UpdateHandoffStatus updates a handoff's status and logs a handoff.status_changed event in the same transaction.
 func (s *Store) UpdateHandoffStatus(ctx context.Context, handoffID, status, actor string) (Event, error) {
 	if strings.TrimSpace(handoffID) == "" || strings.TrimSpace(status) == "" {
@@ -626,6 +1508,10 @@ func (s *Store) UpdateHandoffStatus(ctx context.Context, handoffID, status, acto
 
 	var ev Event
 	err := s.withTx(ctx, func(tx *sql.Tx) error {
+		if err := s.ensureNoActiveHandoffMergeClaimTx(ctx, tx, handoffID, nowStr); err != nil {
+			return err
+		}
+
 		var prevStatus string
 		err := tx.QueryRowContext(ctx, `SELECT status FROM handoffs WHERE id = ?`, handoffID).Scan(&prevStatus)
 		if errors.Is(err, sql.ErrNoRows) {
@@ -633,6 +1519,9 @@ func (s *Store) UpdateHandoffStatus(ctx context.Context, handoffID, status, acto
 		}
 		if err != nil {
 			return fmt.Errorf("store: read handoff %q: %w", handoffID, err)
+		}
+		if prevStatus == "merged" {
+			return fmt.Errorf("%w: handoff %q is already merged", ErrConflict, handoffID)
 		}
 
 		if _, err := tx.ExecContext(
@@ -707,12 +1596,23 @@ func (s *Store) RecordQAVerdict(ctx context.Context, verdict QAVerdict, actor st
 	verdict.EvidenceJSON = json.RawMessage(evidenceStr)
 
 	now := s.now().UTC()
+	nowStr := formatTime(now)
 	verdict.CreatedAt = now
 
 	var ev Event
 	err = s.withTx(ctx, func(tx *sql.Tx) error {
 		if err := verifyHandoffMatchTx(ctx, tx, verdict.HandoffID, verdict.TicketID, verdict.HeadSHA); err != nil {
 			return err
+		}
+		if err := s.ensureNoActiveHandoffMergeClaimTx(ctx, tx, verdict.HandoffID, nowStr); err != nil {
+			return err
+		}
+		var hStatus string
+		if err := tx.QueryRowContext(ctx, `SELECT status FROM handoffs WHERE id = ?`, verdict.HandoffID).Scan(&hStatus); err != nil {
+			return fmt.Errorf("store: read handoff status %q: %w", verdict.HandoffID, err)
+		}
+		if hStatus == "merged" || hStatus == "superseded" {
+			return fmt.Errorf("%w: cannot record QA verdict for handoff %q in terminal status %q", ErrConflict, verdict.HandoffID, hStatus)
 		}
 		_, err := tx.ExecContext(ctx, `
 			INSERT INTO qa_verdicts (

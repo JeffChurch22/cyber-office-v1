@@ -180,3 +180,14 @@ type CEOState struct {
 	LastPresenceAt time.Time `json:"last_presence_at"`
 	UpdatedAt      time.Time `json:"updated_at"`
 }
+
+// MergeClaim represents an active two-phase merge lease for a ticket/handoff.
+type MergeClaim struct {
+	TicketID  string    `json:"ticket_id"`
+	HandoffID string    `json:"handoff_id"`
+	ClaimID   string    `json:"claim_id"`
+	Actor     string    `json:"actor"`
+	OwnerPID  int       `json:"owner_pid"`
+	ClaimedAt time.Time `json:"claimed_at"`
+	ExpiresAt time.Time `json:"expires_at"`
+}
