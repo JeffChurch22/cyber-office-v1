@@ -1,20 +1,23 @@
 #!/usr/bin/env python3
 """Dual-review gate checker for Cyber Office PRs.
 
-Checks open PRs on JeffChurch22/cyber-office-v1 against the exact head_sha:
-  - WAITING_FOR_BOTH: at least one required reviewer has not submitted yet (< 2h).
+Checks eligible open PRs (non-draft, targeting main, authored by a lead bot)
+on JeffChurch22/cyber-office-v1 against the exact head_sha:
+  - WAITING_FOR_BOTH: at least one required reviewer lacks a decisive review (< 2h).
   - STALE_ALERT:      at least one required reviewer is silent >= 2 hours (one-shot alert).
-  - READY_TO_FIX:     both submitted and at least one requested changes (batched fix round).
-  - ESCALATE_MAX_LOOPS: batched changes requested at or above loop limit (10).
+  - READY_TO_FIX:     blocking CHANGES_REQUESTED or unresolved threads need a fix round.
+  - ESCALATE_MAX_LOOPS: automated non-human review/QA rounds hit loop limit (10).
   - WAITING_FOR_APPROVAL: both submitted, none requested changes, not all APPROVED.
-  - WAITING_FOR_QA_OR_WRITEUP: both APPROVED, waiting on co-qa PASS or Results Write-Up.
-  - READY_TO_MERGE:   both APPROVED + co-qa PASS + Results Write-Up posted (Boss may merge).
+  - WAITING_FOR_QA_OR_WRITEUP: both APPROVED, clean threads, waiting on co-qa PASS or Results Write-Up.
+  - READY_TO_MERGE:   both APPROVED + zero blocking reviews + zero unresolved threads
+                      + co-qa PASS + valid head_sha-bound Results Write-Up (Boss may merge).
 """
 
 from __future__ import annotations
 
 import argparse
 import json
+import re
 import subprocess
 import sys
 import tempfile
@@ -26,11 +29,49 @@ REQUIRED_REVIEWERS = (
     "griffin-cyber-office[bot]",
     "shaggy-cyber-office[bot]",
 )
+ALLOWED_PR_AUTHORS = (
+    "co-backend-lead[bot]",
+    "co-frontend-lead[bot]",
+)
+ALLOWED_WRITEUP_AUTHORS = (
+    "co-backend-lead[bot]",
+    "co-frontend-lead[bot]",
+    "co-boss[bot]",
+    "JeffChurch22",
+)
+HUMAN_USERS = ("JeffChurch22",)
+QA_REVIEWER_LOGINS = frozenset({"qa", "co-qa", "co-qa[bot]"})
+DECISIVE_STATES = frozenset({"APPROVED", "CHANGES_REQUESTED"})
+DEFAULT_BASE_BRANCH = "main"
 MAX_NON_HUMAN_LOOPS = 10
 STALE_AFTER_SECONDS = 2 * 60 * 60
 DEFAULT_REPO = "JeffChurch22/cyber-office-v1"
 DEFAULT_BROKER = Path(r"C:\Users\jeffl\CyberOfficeGitHub\co_github.py")
 DEFAULT_STATE_FILE = Path(".office/audits/review_gate_alerts.json")
+
+_PR_URL_RE = re.compile(r"/pull/(\d+)(?:$|[/?#])")
+_WRITEUP_HEADING_RE = re.compile(r"(?im)^#{1,4}\s*(?:[^\n]*\b)?Results Write-Up\b")
+_CHANGES_SECTION_RE = re.compile(r"(?is)\b(?:what\s+changed|changes|added\b.*\bdeleted)\b")
+_REVIEW_SECTION_RE = re.compile(r"(?is)\b(?:code\s+review|review\s+outcomes?|reviews?\s+found|pushed\s+back)\b")
+_TESTS_SECTION_RE = re.compile(r"(?is)\b(?:final\s+test\s+results?|test\s+results?)\b")
+
+_GRAPHQL_THREADS_QUERY = """
+query($owner: String!, $name: String!, $number: Int!, $after: String) {
+  repository(owner: $owner, name: $name) {
+    pullRequest(number: $number) {
+      reviewThreads(first: 100, after: $after) {
+        pageInfo {
+          hasNextPage
+          endCursor
+        }
+        nodes {
+          isResolved
+        }
+      }
+    }
+  }
+}
+"""
 
 
 def parse_iso(ts: str) -> datetime:
@@ -44,32 +85,73 @@ def parse_iso(ts: str) -> datetime:
     return dt.astimezone(timezone.utc)
 
 
+def parse_iso_optional(ts: Any) -> datetime | None:
+    """Parse an ISO-8601 timestamp, returning None when missing or invalid."""
+    if not isinstance(ts, str) or not ts.strip():
+        return None
+    try:
+        return parse_iso(ts)
+    except ValueError:
+        return None
+
+
+def latest_decisive_reviews_by_user(
+    reviews: list[dict[str, Any]],
+    head_sha: str,
+) -> dict[str, dict[str, Any]]:
+    """Return each reviewer's latest decisive (APPROVED/CHANGES_REQUESTED) review for head_sha."""
+    latest: dict[str, dict[str, Any]] = {}
+    for rev in reviews:
+        if rev.get("commit_id") != head_sha:
+            continue
+        state = (rev.get("state") or "").upper()
+        if state not in DECISIVE_STATES:
+            continue
+        submitted_raw = rev.get("submitted_at") or ""
+        submitted_dt = parse_iso_optional(submitted_raw)
+        if submitted_dt is None:
+            continue
+        user = rev.get("user") or {}
+        login = user.get("login") or ""
+        if not login:
+            continue
+        prev = latest.get(login)
+        prev_dt = parse_iso_optional(prev["submitted_at"]) if prev else None
+        if prev is None or prev_dt is None or (submitted_dt, rev.get("id") or 0) >= (prev_dt, prev.get("review_id") or 0):
+            latest[login] = {
+                "login": login,
+                "state": state,
+                "submitted_at": submitted_raw,
+                "review_id": rev.get("id"),
+                "url": rev.get("html_url") or "",
+            }
+    return latest
+
+
 def latest_reviews_for_sha(
     reviews: list[dict[str, Any]],
     head_sha: str,
     required_reviewers: tuple[str, ...] = REQUIRED_REVIEWERS,
 ) -> dict[str, dict[str, Any]]:
-    """Return the latest review submitted by each required reviewer for head_sha."""
-    latest: dict[str, dict[str, Any]] = {}
+    """Return the latest decisive review submitted by each required reviewer for head_sha."""
+    by_user = latest_decisive_reviews_by_user(reviews, head_sha)
     required_set = set(required_reviewers)
-    for rev in reviews:
-        if rev.get("commit_id") != head_sha:
-            continue
-        user = rev.get("user") or {}
-        login = user.get("login") or ""
-        if login not in required_set:
-            continue
-        submitted = rev.get("submitted_at") or ""
-        prev = latest.get(login)
-        if prev is None or parse_iso(submitted) >= parse_iso(prev.get("submitted_at") or "1970-01-01T00:00:00Z"):
-            latest[login] = {
-                "login": login,
-                "state": (rev.get("state") or "").upper(),
-                "submitted_at": submitted,
-                "review_id": rev.get("id"),
-                "url": rev.get("html_url") or "",
-            }
-    return latest
+    return {login: entry for login, entry in by_user.items() if login in required_set}
+
+
+def blocking_change_requests_for_sha(
+    reviews: list[dict[str, Any]],
+    head_sha: str,
+    required_reviewers: tuple[str, ...] = REQUIRED_REVIEWERS,
+) -> list[dict[str, Any]]:
+    """Return non-required reviewers whose latest decisive review on head_sha is CHANGES_REQUESTED."""
+    by_user = latest_decisive_reviews_by_user(reviews, head_sha)
+    required_set = set(required_reviewers)
+    return [
+        entry
+        for login, entry in sorted(by_user.items())
+        if login not in required_set and entry["state"] == "CHANGES_REQUESTED"
+    ]
 
 
 def evaluate_pr_state(
@@ -79,8 +161,10 @@ def evaluate_pr_state(
     reviews: list[dict[str, Any]],
     *,
     now: datetime,
+    repo: str = DEFAULT_REPO,
     qa_passed: bool = False,
     writeup_posted: bool = False,
+    unresolved_threads: int = 0,
     loop_count: int = 0,
     max_loops: int = MAX_NON_HUMAN_LOOPS,
     stale_after_seconds: int = STALE_AFTER_SECONDS,
@@ -88,16 +172,20 @@ def evaluate_pr_state(
 ) -> dict[str, Any]:
     """Compute the dual-review gate state for a single PR snapshot."""
     latest = latest_reviews_for_sha(reviews, head_sha, required_reviewers)
+    non_required_blocks = blocking_change_requests_for_sha(reviews, head_sha, required_reviewers)
     missing = [r for r in required_reviewers if r not in latest]
     age_seconds = max(0, int((now - pushed_at).total_seconds()))
-    alert_key = f"{pr_number}:{head_sha}"
+    alert_key = f"{repo}#{pr_number}:{head_sha}"
 
     result: dict[str, Any] = {
+        "repo": repo,
         "pr_number": pr_number,
         "head_sha": head_sha,
         "age_seconds": age_seconds,
         "missing_reviewers": missing,
         "submitted_reviewers": latest,
+        "blocking_reviewers": [entry["login"] for entry in non_required_blocks],
+        "unresolved_threads": unresolved_threads,
         "loop_count": loop_count,
         "max_loops": max_loops,
         "qa_passed": qa_passed,
@@ -110,11 +198,17 @@ def evaluate_pr_state(
         return result
 
     states = {r: latest[r]["state"] for r in required_reviewers}
-    if any(st == "CHANGES_REQUESTED" for st in states.values()):
+    if any(st == "CHANGES_REQUESTED" for st in states.values()) or non_required_blocks:
         result["state"] = "ESCALATE_MAX_LOOPS" if loop_count >= max_loops else "READY_TO_FIX"
         return result
 
     if all(st == "APPROVED" for st in states.values()):
+        if unresolved_threads > 0:
+            result["state"] = "ESCALATE_MAX_LOOPS" if loop_count >= max_loops else "READY_TO_FIX"
+            return result
+        if not qa_passed and loop_count >= max_loops:
+            result["state"] = "ESCALATE_MAX_LOOPS"
+            return result
         result["state"] = "READY_TO_MERGE" if (qa_passed and writeup_posted) else "WAITING_FOR_QA_OR_WRITEUP"
         return result
 
@@ -122,20 +216,40 @@ def evaluate_pr_state(
     return result
 
 
-def load_alert_state(state_file: Path) -> set[str]:
+def load_gate_state(state_file: Path) -> tuple[set[str], dict[str, str]]:
+    """Load persisted alerted keys and first-seen head timestamps."""
     if not state_file.is_file():
-        return set()
+        return set(), {}
     try:
         data = json.loads(state_file.read_text(encoding="utf-8"))
-        return set(data.get("alerted_keys") or [])
+        if not isinstance(data, dict):
+            return set(), {}
+        alerted = {str(k) for k in (data.get("alerted_keys") or [])}
+        raw_seen = data.get("first_seen") or {}
+        first_seen = {str(k): str(v) for k, v in raw_seen.items()} if isinstance(raw_seen, dict) else {}
+        return alerted, first_seen
     except (json.JSONDecodeError, OSError):
-        return set()
+        return set(), {}
+
+
+def save_gate_state(state_file: Path, alerted_keys: set[str], first_seen: dict[str, str]) -> None:
+    """Persist alerted keys and first-seen head timestamps."""
+    state_file.parent.mkdir(parents=True, exist_ok=True)
+    payload = {
+        "alerted_keys": sorted(alerted_keys),
+        "first_seen": dict(sorted(first_seen.items())),
+    }
+    state_file.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+
+
+def load_alert_state(state_file: Path) -> set[str]:
+    alerted, _ = load_gate_state(state_file)
+    return alerted
 
 
 def save_alert_state(state_file: Path, alerted_keys: set[str]) -> None:
-    state_file.parent.mkdir(parents=True, exist_ok=True)
-    payload = {"alerted_keys": sorted(alerted_keys)}
-    state_file.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+    _, first_seen = load_gate_state(state_file)
+    save_gate_state(state_file, alerted_keys, first_seen)
 
 
 def filter_new_alerts(results: list[dict[str, Any]], alerted_keys: set[str]) -> list[dict[str, Any]]:
@@ -143,39 +257,208 @@ def filter_new_alerts(results: list[dict[str, Any]], alerted_keys: set[str]) -> 
     return [r for r in results if r.get("state") == "STALE_ALERT" and r.get("alert_key") not in alerted_keys]
 
 
-def has_results_writeup(comments: list[dict[str, Any]]) -> bool:
-    return any("Results Write-Up" in (c.get("body") or "") for c in comments)
+def _mentions_sha(body: str, head_sha: str) -> bool:
+    sha = head_sha.strip()
+    if not sha:
+        return False
+    tokens = {sha}
+    if len(sha) >= 7:
+        tokens.add(sha[:7])
+    for tok in tokens:
+        if re.search(rf"(?<![0-9a-fA-F]){re.escape(tok)}(?![0-9a-fA-F])", body, flags=re.IGNORECASE):
+            return True
+    return False
 
 
-def count_fix_loops(reviews: list[dict[str, Any]]) -> int:
-    """Count distinct commit_ids that received at least one CHANGES_REQUESTED review."""
-    shas = {
-        rev.get("commit_id")
-        for rev in reviews
-        if (rev.get("state") or "").upper() == "CHANGES_REQUESTED" and rev.get("commit_id")
-    }
+def has_results_writeup(
+    comments: list[dict[str, Any]],
+    *,
+    head_sha: str,
+    allowed_authors: tuple[str, ...] | None = None,
+) -> bool:
+    """Return True when a comment is a valid Results Write-Up bound to head_sha."""
+    allowed_set = {a.lower() for a in allowed_authors} if allowed_authors else None
+    for c in comments:
+        body = c.get("body") or ""
+        if not body:
+            continue
+        if allowed_set is not None:
+            login = ((c.get("user") or {}).get("login") or "").lower()
+            if login not in allowed_set:
+                continue
+        if not _WRITEUP_HEADING_RE.search(body):
+            continue
+        if not _mentions_sha(body, head_sha):
+            continue
+        if (
+            _CHANGES_SECTION_RE.search(body)
+            and _REVIEW_SECTION_RE.search(body)
+            and _TESTS_SECTION_RE.search(body)
+        ):
+            return True
+    return False
+
+
+def latest_human_interaction_time(
+    reviews: list[dict[str, Any]],
+    comments: list[dict[str, Any]],
+    human_users: tuple[str, ...] = HUMAN_USERS,
+) -> datetime | None:
+    """Find the most recent review or comment timestamp from a human user."""
+    human_set = {u.lower() for u in human_users}
+    latest: datetime | None = None
+    for rev in reviews:
+        login = ((rev.get("user") or {}).get("login") or "").lower()
+        if login not in human_set:
+            continue
+        dt = parse_iso_optional(rev.get("submitted_at"))
+        if dt and (latest is None or dt > latest):
+            latest = dt
+    for c in comments:
+        login = ((c.get("user") or {}).get("login") or "").lower()
+        if login not in human_set:
+            continue
+        dt = parse_iso_optional(c.get("created_at"))
+        if dt and (latest is None or dt > latest):
+            latest = dt
+    return latest
+
+
+def count_fix_loops(
+    reviews: list[dict[str, Any]],
+    comments: list[dict[str, Any]] | None = None,
+    *,
+    human_users: tuple[str, ...] = HUMAN_USERS,
+    qa_fail_shas: set[str] | None = None,
+) -> int:
+    """Count distinct automated non-human review/QA rounds since the last human interaction."""
+    human_set = {u.lower() for u in human_users}
+    reset_at = latest_human_interaction_time(reviews, comments or [], human_users)
+    shas: set[str] = set()
+    for rev in reviews:
+        if (rev.get("state") or "").upper() != "CHANGES_REQUESTED":
+            continue
+        commit_id = rev.get("commit_id")
+        if not commit_id:
+            continue
+        login = ((rev.get("user") or {}).get("login") or "").lower()
+        if not login or login in human_set:
+            continue
+        dt = parse_iso_optional(rev.get("submitted_at"))
+        if dt is None:
+            continue
+        if reset_at is not None and dt <= reset_at:
+            continue
+        shas.add(commit_id)
+    if qa_fail_shas:
+        shas.update(s for s in qa_fail_shas if s)
     return len(shas)
 
 
-def load_qa_verdicts(verdicts_dir: Path) -> dict[str, bool]:
-    """Map head_sha -> True when a local QA verdict file records PASS."""
-    by_sha: dict[str, bool] = {}
+def _extract_pr_number(data: dict[str, Any]) -> int | None:
+    raw = data.get("pr_number")
+    if isinstance(raw, int) and not isinstance(raw, bool):
+        return raw
+    if isinstance(raw, str) and raw.strip().isdigit():
+        return int(raw.strip())
+    pr_url = data.get("pr_url")
+    if isinstance(pr_url, str):
+        match = _PR_URL_RE.search(pr_url)
+        if match:
+            return int(match.group(1))
+    return None
+
+
+def load_qa_verdicts_detailed(verdicts_dir: Path) -> dict[tuple[int, str], dict[str, Any]]:
+    """Map (pr_number, head_sha) -> newest QA verdict record (FAIL wins timestamp ties)."""
+    by_key: dict[tuple[int, str], dict[str, Any]] = {}
     if not verdicts_dir.is_dir():
-        return by_sha
-    for path in verdicts_dir.glob("*.json"):
+        return by_key
+    for path in sorted(verdicts_dir.glob("*.json")):
         try:
             data = json.loads(path.read_text(encoding="utf-8"))
         except (json.JSONDecodeError, OSError):
             continue
+        if not isinstance(data, dict):
+            continue
         sha = data.get("head_sha")
-        if sha:
-            by_sha[sha] = (data.get("verdict") or "").upper() == "PASS"
-    return by_sha
+        if not isinstance(sha, str) or not sha.strip():
+            continue
+        verdict = (data.get("verdict") or "").strip().upper() if isinstance(data.get("verdict"), str) else ""
+        if verdict not in {"PASS", "FAIL"}:
+            continue
+        reviewer = (data.get("reviewer") or "").strip().lower() if isinstance(data.get("reviewer"), str) else ""
+        if reviewer not in QA_REVIEWER_LOGINS:
+            continue
+        pr_number = _extract_pr_number(data)
+        if pr_number is None:
+            continue
+        reviewed_dt = parse_iso_optional(data.get("reviewed_at"))
+        if reviewed_dt is None:
+            continue
+
+        key = (pr_number, sha.strip())
+        candidate = {
+            "pr_number": pr_number,
+            "head_sha": sha.strip(),
+            "verdict": verdict,
+            "reviewer": reviewer,
+            "reviewed_at": data.get("reviewed_at"),
+            "_dt": reviewed_dt,
+        }
+        prev = by_key.get(key)
+        if prev is None:
+            by_key[key] = candidate
+            continue
+        if reviewed_dt > prev["_dt"] or (reviewed_dt == prev["_dt"] and verdict == "FAIL"):
+            by_key[key] = candidate
+    return by_key
+
+
+def load_qa_verdicts(verdicts_dir: Path) -> dict[tuple[int, str], bool]:
+    """Map (pr_number, head_sha) -> True when the winning QA verdict is PASS."""
+    detailed = load_qa_verdicts_detailed(verdicts_dir)
+    return {key: rec["verdict"] == "PASS" for key, rec in detailed.items()}
+
+
+def qa_fail_shas_for_pr(
+    verdicts_detailed: dict[tuple[int, str], dict[str, Any]],
+    pr_number: int,
+    reset_at: datetime | None = None,
+) -> set[str]:
+    """Return head_shas with a winning QA FAIL verdict for pr_number since reset_at."""
+    fails: set[str] = set()
+    for (num, sha), rec in verdicts_detailed.items():
+        if num != pr_number or rec.get("verdict") != "FAIL":
+            continue
+        dt = rec.get("_dt")
+        if reset_at is not None and dt is not None and dt <= reset_at:
+            continue
+        fails.add(sha)
+    return fails
+
+
+def is_eligible_pr(
+    pr: dict[str, Any],
+    allowed_authors: tuple[str, ...] = ALLOWED_PR_AUTHORS,
+    base_branch: str = DEFAULT_BASE_BRANCH,
+) -> bool:
+    """Return True when a PR is in scope for delegated dual-review gating."""
+    if pr.get("draft", False):
+        return False
+    base_ref = (pr.get("base") or {}).get("ref") or ""
+    if base_ref != base_branch:
+        return False
+    author = (pr.get("user") or {}).get("login") or ""
+    return author in set(allowed_authors)
 
 
 def unwrap_broker_response(payload: Any) -> Any:
-    """Unwrap co_github.py api envelope {'body': ..., 'status': ...} when present."""
+    """Unwrap co_github.py api envelope {'body': ..., 'status': ...} and validate HTTP 2xx."""
     if isinstance(payload, dict) and "status" in payload and "body" in payload:
+        status = payload["status"]
+        if isinstance(status, bool) or not isinstance(status, int) or not (200 <= status <= 299):
+            raise RuntimeError(f"Broker API returned HTTP {status}: {payload['body']}")
         return payload["body"]
     return payload
 
@@ -190,6 +473,76 @@ def broker_api_get(broker: Path, seat: str, endpoint: str) -> Any:
     if proc.returncode != 0:
         raise RuntimeError(f"Broker GET {endpoint} failed ({proc.returncode}): {proc.stderr.strip()}")
     return unwrap_broker_response(json.loads(proc.stdout))
+
+
+def broker_api_get_paginated(broker: Path, seat: str, endpoint: str, per_page: int = 100) -> list[Any]:
+    """Fetch all pages of a GitHub REST list endpoint via the seat broker."""
+    items: list[Any] = []
+    page = 1
+    sep = "&" if "?" in endpoint else "?"
+    while True:
+        paged_endpoint = f"{endpoint}{sep}per_page={per_page}&page={page}"
+        batch = broker_api_get(broker, seat, paged_endpoint)
+        if not isinstance(batch, list):
+            raise RuntimeError(f"Expected list response from {paged_endpoint}, got {type(batch).__name__}")
+        items.extend(batch)
+        if len(batch) < per_page:
+            break
+        page += 1
+    return items
+
+
+def broker_api_post(broker: Path, seat: str, endpoint: str, payload: dict[str, Any]) -> Any:
+    with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False, encoding="utf-8") as tmp:
+        json.dump(payload, tmp)
+        tmp_path = Path(tmp.name)
+    try:
+        proc = subprocess.run(
+            [sys.executable, str(broker), "api", seat, "POST", endpoint, "--input", str(tmp_path)],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if proc.returncode != 0:
+            raise RuntimeError(f"Broker POST {endpoint} failed ({proc.returncode}): {proc.stderr.strip()}")
+        return unwrap_broker_response(json.loads(proc.stdout))
+    finally:
+        tmp_path.unlink(missing_ok=True)
+
+
+def fetch_unresolved_threads(broker: Path, seat: str, repo: str, pr_number: int) -> int:
+    """Count unresolved review threads on a PR using GitHub GraphQL pagination."""
+    owner, name = repo.split("/", 1)
+    cursor: str | None = None
+    unresolved = 0
+    while True:
+        resp = broker_api_post(
+            broker,
+            seat,
+            "/graphql",
+            {
+                "query": _GRAPHQL_THREADS_QUERY,
+                "variables": {
+                    "owner": owner,
+                    "name": name,
+                    "number": pr_number,
+                    "after": cursor,
+                },
+            },
+        )
+        if isinstance(resp, dict) and resp.get("errors"):
+            raise RuntimeError(f"GraphQL reviewThreads query failed for PR #{pr_number}: {resp['errors']}")
+        threads = (((resp or {}).get("data") or {}).get("repository") or {}).get("pullRequest", {}).get("reviewThreads")
+        if not isinstance(threads, dict):
+            raise RuntimeError(f"Unexpected GraphQL reviewThreads payload for PR #{pr_number}")
+        for node in threads.get("nodes") or []:
+            if not node.get("isResolved", False):
+                unresolved += 1
+        page_info = threads.get("pageInfo") or {}
+        if not page_info.get("hasNextPage"):
+            break
+        cursor = page_info.get("endCursor")
+    return unresolved
 
 
 def broker_post_comment(broker: Path, seat: str, repo: str, pr_number: int, body: str) -> None:
@@ -212,18 +565,34 @@ def broker_post_comment(broker: Path, seat: str, repo: str, pr_number: int, body
 
 def run_check(args: argparse.Namespace) -> int:
     now = datetime.now(timezone.utc)
-    verdicts = load_qa_verdicts(Path(args.verdicts_dir))
-    pulls = broker_api_get(Path(args.broker), args.seat, f"/repos/{args.repo}/pulls?state=open&per_page=50")
+    state_file = Path(args.state_file)
+    alerted_keys, first_seen = load_gate_state(state_file)
+    verdicts_detailed = load_qa_verdicts_detailed(Path(args.verdicts_dir))
+    pulls = broker_api_get_paginated(Path(args.broker), args.seat, f"/repos/{args.repo}/pulls?state=open")
     results: list[dict[str, Any]] = []
+    seen_dirty = False
 
     for pr in pulls:
+        if not is_eligible_pr(pr):
+            continue
         pr_number = int(pr["number"])
         head_sha = pr["head"]["sha"]
-        commit = broker_api_get(Path(args.broker), args.seat, f"/repos/{args.repo}/commits/{head_sha}")
-        commit_ts = (commit.get("commit", {}).get("committer", {}).get("date")) or pr.get("updated_at")
-        pushed_at = parse_iso(commit_ts)
-        reviews = broker_api_get(Path(args.broker), args.seat, f"/repos/{args.repo}/pulls/{pr_number}/reviews?per_page=100")
-        comments = broker_api_get(Path(args.broker), args.seat, f"/repos/{args.repo}/issues/{pr_number}/comments?per_page=100")
+        alert_key = f"{args.repo}#{pr_number}:{head_sha}"
+
+        raw_seen = first_seen.get(alert_key)
+        pushed_at = parse_iso_optional(raw_seen)
+        if pushed_at is None:
+            pushed_at = now
+            first_seen[alert_key] = now.isoformat().replace("+00:00", "Z")
+            seen_dirty = True
+
+        reviews = broker_api_get_paginated(Path(args.broker), args.seat, f"/repos/{args.repo}/pulls/{pr_number}/reviews")
+        comments = broker_api_get_paginated(Path(args.broker), args.seat, f"/repos/{args.repo}/issues/{pr_number}/comments")
+        unresolved_threads = fetch_unresolved_threads(Path(args.broker), args.seat, args.repo, pr_number)
+        reset_at = latest_human_interaction_time(reviews, comments)
+        qa_fails = qa_fail_shas_for_pr(verdicts_detailed, pr_number, reset_at=reset_at)
+        qa_rec = verdicts_detailed.get((pr_number, head_sha))
+        qa_passed = qa_rec is not None and qa_rec.get("verdict") == "PASS"
 
         entry = evaluate_pr_state(
             pr_number=pr_number,
@@ -231,9 +600,15 @@ def run_check(args: argparse.Namespace) -> int:
             pushed_at=pushed_at,
             reviews=reviews,
             now=now,
-            qa_passed=verdicts.get(head_sha, False),
-            writeup_posted=has_results_writeup(comments),
-            loop_count=count_fix_loops(reviews),
+            repo=args.repo,
+            qa_passed=qa_passed,
+            writeup_posted=has_results_writeup(
+                comments,
+                head_sha=head_sha,
+                allowed_authors=ALLOWED_WRITEUP_AUTHORS,
+            ),
+            unresolved_threads=unresolved_threads,
+            loop_count=count_fix_loops(reviews, comments=comments, qa_fail_shas=qa_fails),
             max_loops=args.max_loops,
             stale_after_seconds=args.stale_minutes * 60,
         )
@@ -241,8 +616,9 @@ def run_check(args: argparse.Namespace) -> int:
         entry["url"] = pr.get("html_url") or ""
         results.append(entry)
 
-    state_file = Path(args.state_file)
-    alerted_keys = load_alert_state(state_file)
+    if seen_dirty:
+        save_gate_state(state_file, alerted_keys, first_seen)
+
     new_alerts = filter_new_alerts(results, alerted_keys)
 
     if args.notify_pr and new_alerts:
@@ -251,26 +627,30 @@ def run_check(args: argparse.Namespace) -> int:
             hours = round(alert["age_seconds"] / 3600, 1)
             msg = (
                 f"@JeffChurch22 **Stale dual-review alert** on PR #{alert['pr_number']} "
-                f"(`{alert['head_sha'][:7]}`): {missing_list} has not submitted a review after "
+                f"(`{alert['head_sha'][:7]}`): {missing_list} has not submitted a decisive review after "
                 f"**{hours}h**. Pausing fixes until both Griffin and Shaggy submit on this commit."
             )
             broker_post_comment(Path(args.broker), args.seat, args.repo, alert["pr_number"], msg)
             alerted_keys.add(alert["alert_key"])
-        save_alert_state(state_file, alerted_keys)
+            save_gate_state(state_file, alerted_keys, first_seen)
 
     if args.json:
         print(json.dumps({"checked_at": now.isoformat(), "results": results, "new_alerts": [a["alert_key"] for a in new_alerts]}, indent=2))
     else:
         for r in results:
             missing = ",".join(r["missing_reviewers"]) or "none"
-            print(f"PR #{r['pr_number']} [{r['head_sha'][:7]}] {r['state']} (age={r['age_seconds']//60}m, loops={r['loop_count']}/{r['max_loops']}, missing={missing})")
+            print(
+                f"PR #{r['pr_number']} [{r['head_sha'][:7]}] {r['state']} "
+                f"(age={r['age_seconds']//60}m, loops={r['loop_count']}/{r['max_loops']}, "
+                f"threads={r['unresolved_threads']}, missing={missing})"
+            )
     return 0
 
 
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(description="Cyber Office dual-review gate checker.")
     sub = p.add_subparsers(dest="command", required=True)
-    c = sub.add_parser("check", help="Check all open PRs for dual-review gate status.")
+    c = sub.add_parser("check", help="Check eligible open PRs for dual-review gate status.")
     c.add_argument("--repo", default=DEFAULT_REPO)
     c.add_argument("--broker", default=str(DEFAULT_BROKER))
     c.add_argument("--seat", default="co-boss")

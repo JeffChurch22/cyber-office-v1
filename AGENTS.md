@@ -27,7 +27,7 @@ Follow these steps for every issue:
    - What changed, what was added, and what was deleted
    - What the code reviews found (what was fixed vs. pushed back on)
    - Final test results and final changes ready for merge
-5. **Boss delegated merge gate:** `@boss` (`co-boss[bot]`) may merge the PR and close its linked issue **only** when all three gates pass on the exact `head_sha`: (a) `co-qa` verdict is `PASS` (no agent may override a QA veto), (b) both Griffin and Shaggy have approved cleanly with zero unaddressed threads, and (c) the plain-English **Results Write-Up** is posted. Otherwise, escalate to Jeff.
+5. **Boss delegated merge gate:** `@boss` (`co-boss[bot]`) may merge the PR and close its linked issue **only** when all three gates pass on the exact `head_sha`: (a) `co-qa` verdict is `PASS` (no agent may override a QA veto), (b) both Griffin and Shaggy have approved cleanly with zero unaddressed threads, and (c) the plain-English **Results Write-Up** is posted. Re-run `scripts/review_gate.py check` immediately before merging and pin the merge API call to that exact checked `head_sha` (`sha=<head_sha>`). Otherwise, escalate to Jeff.
 
 ## Historical artifacts (do not edit)
 
