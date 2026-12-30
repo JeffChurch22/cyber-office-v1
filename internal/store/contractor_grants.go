@@ -655,6 +655,68 @@ func (s *Store) expireDueGrantsForTicketListTx(ctx context.Context, tx *sql.Tx, 
 	return due, nil
 }
 
+// ContractorCloseState summarizes prior contractor.access_revoked events for a
+// ticket so RevokeOnClose retries can detect missing finalization and distinguish
+// a delete-retry from a brand-new leftover worktree.
+type ContractorCloseState struct {
+	Finalized       map[string]bool
+	WorktreeRemoved map[string]bool
+}
+
+// ContractorCloseStateForTicket returns the grant IDs already finalized by a
+// clean (cleanup_error-absent) contractor.access_revoked event for ticketID.
+func (s *Store) ContractorCloseStateForTicket(ctx context.Context, ticketID string) (ContractorCloseState, error) {
+	if strings.TrimSpace(ticketID) == "" {
+		return ContractorCloseState{}, fmt.Errorf("%w: ticket_id is required", ErrInvalidInput)
+	}
+	state := ContractorCloseState{
+		Finalized:       make(map[string]bool),
+		WorktreeRemoved: make(map[string]bool),
+	}
+	rows, err := s.readDB.QueryContext(
+		ctx,
+		`SELECT payload FROM events
+		 WHERE event_type = 'contractor.access_revoked' AND entity_type = 'ticket' AND entity_id = ?
+		 ORDER BY seq ASC`,
+		ticketID,
+	)
+	if err != nil {
+		return state, fmt.Errorf("store: query contractor.access_revoked events for %q: %w", ticketID, err)
+	}
+	defer rows.Close()
+
+	for rows.Next() {
+		var raw string
+		if err := rows.Scan(&raw); err != nil {
+			return state, fmt.Errorf("store: scan contractor.access_revoked payload for %q: %w", ticketID, err)
+		}
+		var payload struct {
+			GrantIDs        []string `json:"grant_ids"`
+			WorktreeRemoved bool     `json:"worktree_removed"`
+			CleanupError    string   `json:"cleanup_error"`
+		}
+		if err := json.Unmarshal([]byte(raw), &payload); err != nil {
+			return state, fmt.Errorf("store: decode contractor.access_revoked payload for %q: %w", ticketID, err)
+		}
+		if strings.TrimSpace(payload.CleanupError) != "" {
+			continue
+		}
+		for _, gid := range payload.GrantIDs {
+			if gid == "" {
+				continue
+			}
+			state.Finalized[gid] = true
+			if payload.WorktreeRemoved {
+				state.WorktreeRemoved[gid] = true
+			}
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return state, fmt.Errorf("store: iterate contractor.access_revoked events for %q: %w", ticketID, err)
+	}
+	return state, nil
+}
+
 // RecordContractorArchivePath persists archivePath on the specific grants that
 // own the archived worktree BEFORE the worktree is removed from disk. Only
 // grants belonging to ticketID with non-empty worktree_path and empty
@@ -664,6 +726,28 @@ func (s *Store) RecordContractorArchivePath(
 	ticketID string,
 	grantIDs []string,
 	archivePath string,
+) error {
+	return s.setContractorArchivePath(ctx, ticketID, grantIDs, archivePath, false)
+}
+
+// ReplaceContractorArchivePath updates archivePath on specific worktree-owning
+// grants belonging to ticketID even when archive_path was previously set (used
+// when a previously recorded archive file vanished from disk and was re-zipped).
+func (s *Store) ReplaceContractorArchivePath(
+	ctx context.Context,
+	ticketID string,
+	grantIDs []string,
+	archivePath string,
+) error {
+	return s.setContractorArchivePath(ctx, ticketID, grantIDs, archivePath, true)
+}
+
+func (s *Store) setContractorArchivePath(
+	ctx context.Context,
+	ticketID string,
+	grantIDs []string,
+	archivePath string,
+	replace bool,
 ) error {
 	if strings.TrimSpace(ticketID) == "" {
 		return fmt.Errorf("%w: ticket_id is required", ErrInvalidInput)
@@ -675,14 +759,15 @@ func (s *Store) RecordContractorArchivePath(
 		return nil
 	}
 	nowStr := formatTime(s.now().UTC())
+	query := `UPDATE contractor_grants SET archive_path = ?, updated_at = ?
+		 WHERE id = ? AND ticket_id = ? AND worktree_path != '' AND archive_path = ''`
+	if replace {
+		query = `UPDATE contractor_grants SET archive_path = ?, updated_at = ?
+			 WHERE id = ? AND ticket_id = ? AND worktree_path != ''`
+	}
 	return s.withTx(ctx, func(tx *sql.Tx) error {
 		for _, id := range grantIDs {
-			if _, err := tx.ExecContext(
-				ctx,
-				`UPDATE contractor_grants SET archive_path = ?, updated_at = ?
-				 WHERE id = ? AND ticket_id = ? AND worktree_path != '' AND archive_path = ''`,
-				archivePath, nowStr, id, ticketID,
-			); err != nil {
+			if _, err := tx.ExecContext(ctx, query, archivePath, nowStr, id, ticketID); err != nil {
 				return fmt.Errorf("store: record archive path on grant %q: %w", id, err)
 			}
 		}
@@ -702,6 +787,25 @@ func (s *Store) FinalizeContractorRevocation(
 	cleanupErr string,
 	actor string,
 ) (Event, error) {
+	return s.FinalizeContractorRevocationWithEvent(
+		ctx, ticketID, grantIDs, grantIDs, contractorIDs, archivePath, worktreeRemoved, cleanupErr, actor,
+	)
+}
+
+// FinalizeContractorRevocationWithEvent separates eventGrantIDs (logged in the
+// contractor.access_revoked event) from archiveGrantIDs (the specific
+// worktree-owning grants whose archive_path may be updated).
+func (s *Store) FinalizeContractorRevocationWithEvent(
+	ctx context.Context,
+	ticketID string,
+	eventGrantIDs []string,
+	archiveGrantIDs []string,
+	contractorIDs []string,
+	archivePath string,
+	worktreeRemoved bool,
+	cleanupErr string,
+	actor string,
+) (Event, error) {
 	if strings.TrimSpace(ticketID) == "" {
 		return Event{}, fmt.Errorf("%w: ticket_id is required", ErrInvalidInput)
 	}
@@ -715,7 +819,7 @@ func (s *Store) FinalizeContractorRevocation(
 	var ev Event
 	err := s.withTx(ctx, func(tx *sql.Tx) error {
 		if archivePath != "" {
-			for _, id := range grantIDs {
+			for _, id := range archiveGrantIDs {
 				if _, err := tx.ExecContext(
 					ctx,
 					`UPDATE contractor_grants SET archive_path = ?, updated_at = ?
@@ -729,7 +833,7 @@ func (s *Store) FinalizeContractorRevocation(
 
 		payload := map[string]any{
 			"ticket_id":        ticketID,
-			"grant_ids":        grantIDs,
+			"grant_ids":        eventGrantIDs,
 			"contractor_ids":   contractorIDs,
 			"archive_path":     archivePath,
 			"worktree_removed": worktreeRemoved,

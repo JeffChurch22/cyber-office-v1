@@ -1774,3 +1774,304 @@ func TestContractorPrepareAndVerifyWorktree_PreservesFilesOnExpiryDuringSetup(t 
 		t.Fatalf("expected keep.wav to be preserved, got %q (err=%v)", string(data), err)
 	}
 }
+
+func TestContractorRevokeOnClose_SupersededExpiredGrantSettlesCleanly(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2026, 12, 30, 12, 0, 0, 0, time.UTC)
+	clock := func() time.Time { return now }
+	ws, st, mgr := setupContractorFixture(t, 50.0, clock)
+
+	eng1, err := mgr.Engage(ctx, "audio-contractor", "CO-010", []string{"assets/**"}, 20.0, "boss")
+	if err != nil {
+		t.Fatalf("Engage #1: %v", err)
+	}
+	wipFile := filepath.Join(ws, ".worktrees", "contractor-CO-010", "assets", "keep.wav")
+	if err := os.MkdirAll(filepath.Dir(wipFile), 0o755); err != nil {
+		t.Fatalf("MkdirAll: %v", err)
+	}
+	if err := os.WriteFile(wipFile, []byte("preserved-audio"), 0o644); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+
+	// Expire grant A, then renew with grant B keeping the same worktree.
+	now = now.Add(3 * time.Hour)
+	if _, err := st.ExpireDueContractorGrantsForTicket(ctx, "CO-010", now, "system"); err != nil {
+		t.Fatalf("ExpireDueContractorGrantsForTicket: %v", err)
+	}
+	eng2, err := mgr.Engage(ctx, "audio-contractor", "CO-010", []string{"assets/**"}, 20.0, "boss")
+	if err != nil {
+		t.Fatalf("Engage #2 (renewal): %v", err)
+	}
+
+	res, err := mgr.RevokeOnClose(ctx, "CO-010")
+	if err != nil {
+		t.Fatalf("RevokeOnClose #1: %v", err)
+	}
+	if !res.WorktreeRemoved || res.ArchivePath == "" {
+		t.Fatalf("unexpected close result: %+v", res)
+	}
+	if entries := readZipEntries(t, res.ArchivePath); entries["assets/keep.wav"] != "preserved-audio" {
+		t.Fatalf("zip missing preserved work: %+v", entries)
+	}
+
+	eventsBefore, err := st.EventsSinceSeq(ctx, 0)
+	if err != nil {
+		t.Fatalf("EventsSinceSeq: %v", err)
+	}
+	revokedCountBefore := 0
+	for _, ev := range eventsBefore {
+		if ev.EventType == "contractor.access_revoked" && ev.EntityID == "CO-010" {
+			revokedCountBefore++
+		}
+	}
+	if revokedCountBefore != 1 {
+		t.Fatalf("expected 1 contractor.access_revoked event after close, got %d", revokedCountBefore)
+	}
+
+	// Subsequent close retries must return ErrGrantNotFound and append zero empty events.
+	for i := 0; i < 2; i++ {
+		if _, err := mgr.RevokeOnClose(ctx, "CO-010"); !errors.Is(err, ErrGrantNotFound) {
+			t.Fatalf("retry #%d: err = %v, want ErrGrantNotFound (grants=%s, %s)", i+1, err, eng1.Grant.ID, eng2.Grant.ID)
+		}
+	}
+
+	eventsAfter, err := st.EventsSinceSeq(ctx, 0)
+	if err != nil {
+		t.Fatalf("EventsSinceSeq after retries: %v", err)
+	}
+	revokedCountAfter := 0
+	for _, ev := range eventsAfter {
+		if ev.EventType == "contractor.access_revoked" && ev.EntityID == "CO-010" {
+			revokedCountAfter++
+		}
+	}
+	if revokedCountAfter != revokedCountBefore {
+		t.Fatalf("retries emitted %d extra contractor.access_revoked events", revokedCountAfter-revokedCountBefore)
+	}
+}
+
+func TestContractorRevokeOnClose_MissingArchiveReZipsInsteadOfDeletingOnlyCopy(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2026, 12, 30, 12, 0, 0, 0, time.UTC)
+	clock := func() time.Time { return now }
+	ws, st, mgr := setupContractorFixture(t, 50.0, clock)
+
+	eng, err := mgr.Engage(ctx, "audio-contractor", "CO-010", []string{"assets/**"}, 20.0, "boss")
+	if err != nil {
+		t.Fatalf("Engage: %v", err)
+	}
+	wipFile := filepath.Join(ws, ".worktrees", "contractor-CO-010", "assets", "only-copy.wav")
+	if err := os.MkdirAll(filepath.Dir(wipFile), 0o755); err != nil {
+		t.Fatalf("MkdirAll: %v", err)
+	}
+	if err := os.WriteFile(wipFile, []byte("precious"), 0o644); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+
+	// Simulate an interrupted close: grant revoked, archive_path points to a zip that was lost, worktree still exists.
+	if _, err := st.RevokeContractorGrantsForTicket(ctx, "CO-010", "system"); err != nil {
+		t.Fatalf("RevokeContractorGrantsForTicket: %v", err)
+	}
+	lostRel := ".office/archives/tickets/CO-010/contractor-CO-010-20261230T120000Z-" + eng.Grant.ID + ".zip"
+	if err := st.RecordContractorArchivePath(ctx, "CO-010", []string{eng.Grant.ID}, lostRel); err != nil {
+		t.Fatalf("RecordContractorArchivePath: %v", err)
+	}
+
+	now = now.Add(5 * time.Second)
+	res, err := mgr.RevokeOnClose(ctx, "CO-010")
+	if err != nil {
+		t.Fatalf("RevokeOnClose: %v", err)
+	}
+	if !res.WorktreeRemoved {
+		t.Fatalf("expected worktree to be removed")
+	}
+	if _, err := os.Stat(res.ArchivePath); err != nil {
+		t.Fatalf("returned archive does not exist on disk (%q): %v", res.ArchivePath, err)
+	}
+	if entries := readZipEntries(t, res.ArchivePath); entries["assets/only-copy.wav"] != "precious" {
+		t.Fatalf("re-zipped archive missing only-copy.wav: %+v", entries)
+	}
+	g, err := st.GetContractorGrant(ctx, eng.Grant.ID)
+	if err != nil {
+		t.Fatalf("GetContractorGrant: %v", err)
+	}
+	if g.ArchivePath != res.ArchiveRelPath {
+		t.Fatalf("grant ArchivePath = %q, want %q", g.ArchivePath, res.ArchiveRelPath)
+	}
+}
+
+func TestContractorRevokeOnClose_UnrelatedOlderArchiveDoesNotCoverNewLeftoverWorktree(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2026, 12, 30, 12, 0, 0, 0, time.UTC)
+	clock := func() time.Time { return now }
+	ws, _, mgr := setupContractorFixture(t, 50.0, clock)
+
+	if _, err := mgr.Engage(ctx, "audio-contractor", "CO-010", []string{"assets/**"}, 20.0, "boss"); err != nil {
+		t.Fatalf("Engage: %v", err)
+	}
+	firstClose, err := mgr.RevokeOnClose(ctx, "CO-010")
+	if err != nil {
+		t.Fatalf("RevokeOnClose #1: %v", err)
+	}
+
+	// Simulate new unarchived files appearing in .worktrees/contractor-CO-010/ after the first close completed.
+	strayFile := filepath.Join(ws, ".worktrees", "contractor-CO-010", "assets", "unarchived.wav")
+	if err := os.MkdirAll(filepath.Dir(strayFile), 0o755); err != nil {
+		t.Fatalf("MkdirAll: %v", err)
+	}
+	if err := os.WriteFile(strayFile, []byte("new-work"), 0o644); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+
+	now = now.Add(10 * time.Second)
+	secondClose, err := mgr.RevokeOnClose(ctx, "CO-010")
+	if err != nil {
+		t.Fatalf("RevokeOnClose #2: %v", err)
+	}
+	if secondClose.ArchiveRelPath == "" || secondClose.ArchiveRelPath == firstClose.ArchiveRelPath {
+		t.Fatalf("expected new archive for leftover worktree, got %q (first=%q)", secondClose.ArchiveRelPath, firstClose.ArchiveRelPath)
+	}
+	if entries := readZipEntries(t, secondClose.ArchivePath); entries["assets/unarchived.wav"] != "new-work" {
+		t.Fatalf("new archive missing unarchived.wav: %+v", entries)
+	}
+}
+
+func TestContractorRevokeOnClose_RecoveredOlderArchiveNotStampedOntoNewerGrant(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2026, 12, 30, 12, 0, 0, 0, time.UTC)
+	clock := func() time.Time { return now }
+	ws, st, mgr := setupContractorFixture(t, 50.0, clock)
+
+	eng1, err := mgr.Engage(ctx, "audio-contractor", "CO-010", []string{"assets/**"}, 20.0, "boss")
+	if err != nil {
+		t.Fatalf("Engage #1: %v", err)
+	}
+	// Create a grant-tagged archive zip on disk for eng1 without recording it in SQLite.
+	archDir := filepath.Join(ws, ".office", "archives", "tickets", "CO-010")
+	if err := os.MkdirAll(archDir, 0o755); err != nil {
+		t.Fatalf("MkdirAll: %v", err)
+	}
+	oldZipName := "contractor-CO-010-20261230T120000Z-" + eng1.Grant.ID + ".zip"
+	oldZipAbs := filepath.Join(archDir, oldZipName)
+	oldZipRel := ".office/archives/tickets/CO-010/" + oldZipName
+	if err := os.WriteFile(oldZipAbs, []byte("fake-zip"), 0o644); err != nil {
+		t.Fatalf("WriteFile old zip: %v", err)
+	}
+
+	now = now.Add(3 * time.Hour)
+	if _, err := st.ExpireDueContractorGrantsForTicket(ctx, "CO-010", now, "system"); err != nil {
+		t.Fatalf("ExpireDueContractorGrantsForTicket: %v", err)
+	}
+
+	eng2, err := mgr.Engage(ctx, "audio-contractor", "CO-010", []string{"assets/**"}, 20.0, "boss")
+	if err != nil {
+		t.Fatalf("Engage #2: %v", err)
+	}
+	// Replace eng2's worktree directory with a regular file so inspect/zip fails.
+	wtPath := filepath.Join(ws, ".worktrees", "contractor-CO-010")
+	if err := os.RemoveAll(wtPath); err != nil {
+		t.Fatalf("RemoveAll: %v", err)
+	}
+	if err := os.WriteFile(wtPath, []byte("not-a-dir"), 0o644); err != nil {
+		t.Fatalf("WriteFile blocker: %v", err)
+	}
+
+	_, err = mgr.RevokeOnClose(ctx, "CO-010")
+	if err == nil {
+		t.Fatalf("expected RevokeOnClose error when newer grant worktree is invalid")
+	}
+
+	g1, err := st.GetContractorGrant(ctx, eng1.Grant.ID)
+	if err != nil {
+		t.Fatalf("GetContractorGrant g1: %v", err)
+	}
+	if g1.ArchivePath != oldZipRel {
+		t.Fatalf("g1 ArchivePath = %q, want %q", g1.ArchivePath, oldZipRel)
+	}
+	g2, err := st.GetContractorGrant(ctx, eng2.Grant.ID)
+	if err != nil {
+		t.Fatalf("GetContractorGrant g2: %v", err)
+	}
+	if g2.ArchivePath != "" {
+		t.Fatalf("newer grant g2 must NOT inherit older grant archive_path, got %q", g2.ArchivePath)
+	}
+}
+
+func TestContractorRevokeOnClose_EventIncludesPendingCEOAndRecoveredGrantIDs(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2026, 12, 30, 12, 0, 0, 0, time.UTC)
+	clock := func() time.Time { return now }
+	_, st, mgr := setupContractorFixture(t, 50.0, clock)
+
+	// Request over the Boss cap creates a pending_ceo grant with no worktree_path.
+	pending, err := mgr.Engage(ctx, "audio-contractor", "CO-010", []string{"assets/**"}, 500.0, "boss")
+	if !errors.Is(err, ErrCEOApprovalRequired) {
+		t.Fatalf("Engage over cap: err = %v, want ErrCEOApprovalRequired", err)
+	}
+
+	res, err := mgr.RevokeOnClose(ctx, "CO-010")
+	if err != nil {
+		t.Fatalf("RevokeOnClose: %v", err)
+	}
+	if len(res.RevokedGrantIDs) != 1 || res.RevokedGrantIDs[0] != pending.Grant.ID {
+		t.Fatalf("RevokedGrantIDs = %v, want [%s]", res.RevokedGrantIDs, pending.Grant.ID)
+	}
+
+	var payload struct {
+		GrantIDs []string `json:"grant_ids"`
+	}
+	if err := json.Unmarshal(res.Event.Payload, &payload); err != nil {
+		t.Fatalf("Unmarshal event payload: %v", err)
+	}
+	if len(payload.GrantIDs) != 1 || payload.GrantIDs[0] != pending.Grant.ID {
+		t.Fatalf("contractor.access_revoked grant_ids = %v, want [%s]", payload.GrantIDs, pending.Grant.ID)
+	}
+
+	g, err := st.GetContractorGrant(ctx, pending.Grant.ID)
+	if err != nil {
+		t.Fatalf("GetContractorGrant: %v", err)
+	}
+	if g.ArchivePath != "" {
+		t.Fatalf("pending_ceo grant must have empty ArchivePath, got %q", g.ArchivePath)
+	}
+}
+
+func TestContractorRevokeOnClose_RetriesMissingFinalEventAfterArchiveAndDelete(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2026, 12, 30, 12, 0, 0, 0, time.UTC)
+	clock := func() time.Time { return now }
+	ws, st, mgr := setupContractorFixture(t, 50.0, clock)
+
+	eng, err := mgr.Engage(ctx, "audio-contractor", "CO-010", []string{"assets/**"}, 20.0, "boss")
+	if err != nil {
+		t.Fatalf("Engage: %v", err)
+	}
+	// Simulate Step 1 + Step 2 succeeding (revoked, archived, worktree removed),
+	// followed by Step 3 failing before contractor.access_revoked was appended.
+	if _, err := st.RevokeContractorGrantsForTicket(ctx, "CO-010", "system"); err != nil {
+		t.Fatalf("RevokeContractorGrantsForTicket: %v", err)
+	}
+	archRel := ".office/archives/tickets/CO-010/contractor-CO-010-20261230T120000Z-" + eng.Grant.ID + ".zip"
+	if err := st.RecordContractorArchivePath(ctx, "CO-010", []string{eng.Grant.ID}, archRel); err != nil {
+		t.Fatalf("RecordContractorArchivePath: %v", err)
+	}
+	if err := os.RemoveAll(filepath.Join(ws, ".worktrees", "contractor-CO-010")); err != nil {
+		t.Fatalf("RemoveAll: %v", err)
+	}
+
+	res, err := mgr.RevokeOnClose(ctx, "CO-010")
+	if err != nil {
+		t.Fatalf("retry RevokeOnClose failed: %v", err)
+	}
+	if res.Event.EventType != "contractor.access_revoked" {
+		t.Fatalf("event type = %q, want contractor.access_revoked", res.Event.EventType)
+	}
+	if res.ArchiveRelPath != archRel {
+		t.Fatalf("ArchiveRelPath = %q, want %q", res.ArchiveRelPath, archRel)
+	}
+
+	// Once finalized, another retry returns ErrGrantNotFound.
+	if _, err := mgr.RevokeOnClose(ctx, "CO-010"); !errors.Is(err, ErrGrantNotFound) {
+		t.Fatalf("second retry err = %v, want ErrGrantNotFound", err)
+	}
+}

@@ -431,20 +431,46 @@ func (m *ContractorManager) RevokeOnClose(ctx context.Context, ticketID string) 
 	if listErr != nil {
 		return RevocationResult{}, listErr
 	}
+	closeState, stateErr := m.store.ContractorCloseStateForTicket(ctx, ticketID)
+	if stateErr != nil {
+		return RevocationResult{}, stateErr
+	}
 
 	absWT, exists, inspectErr := inspectContractorWorktree(m.workspaceRoot, ticketID)
 
+	// Mark grants whose worktree was superseded by a later grant on the same
+	// ticket and worktree path (e.g., expired grant renewed in place).
+	superseded := make([]bool, len(allGrants))
+	for i := range allGrants {
+		if allGrants[i].WorktreePath == "" {
+			continue
+		}
+		for j := i + 1; j < len(allGrants); j++ {
+			if allGrants[j].WorktreePath == allGrants[i].WorktreePath {
+				superseded[i] = true
+				break
+			}
+		}
+	}
+
 	var (
-		latestUnarchivedGrant *store.ContractorGrant
-		recoveredArchiveAbs   string
-		recoveredArchiveRel   string
-		recoveredGrantIDs     []string
-		unarchivedWithWT      []store.ContractorGrant
+		latestUnarchivedGrant       *store.ContractorGrant
+		latestArchivedNonSuperseded *store.ContractorGrant
+		recoveredArchiveAbs         string
+		recoveredArchiveRel         string
+		recoveredGrantIDs           []string
+		unarchivedWithWT            []store.ContractorGrant
+		unfinalizedGrants           []store.ContractorGrant
 	)
 	for i := range allGrants {
 		g := allGrants[i]
-		if (g.Status == store.ContractorGrantRevoked || g.Status == store.ContractorGrantExpired) &&
-			g.WorktreePath != "" && g.ArchivePath == "" {
+		if g.Status != store.ContractorGrantRevoked && g.Status != store.ContractorGrantExpired {
+			continue
+		}
+		if g.WorktreePath == "" {
+			continue
+		}
+		if g.ArchivePath == "" {
 			archAbs, archRel, found, findErr := findGrantArchive(m.workspaceRoot, ticketID, g.ID)
 			if findErr != nil && inspectErr == nil {
 				inspectErr = findErr
@@ -457,15 +483,30 @@ func (m *ContractorManager) RevokeOnClose(ctx context.Context, ticketID string) 
 				recoveredArchiveAbs = archAbs
 				recoveredArchiveRel = archRel
 				recoveredGrantIDs = append(recoveredGrantIDs, g.ID)
+				if !closeState.Finalized[g.ID] {
+					unfinalizedGrants = append(unfinalizedGrants, allGrants[i])
+				}
+				if !superseded[i] {
+					latestArchivedNonSuperseded = &allGrants[i]
+				}
 				continue
 			}
-			unarchivedWithWT = append(unarchivedWithWT, g)
-			latestUnarchivedGrant = &allGrants[i]
+			if !superseded[i] {
+				unarchivedWithWT = append(unarchivedWithWT, g)
+				latestUnarchivedGrant = &allGrants[i]
+			}
+			continue
+		}
+		if !closeState.Finalized[g.ID] {
+			unfinalizedGrants = append(unfinalizedGrants, allGrants[i])
+		}
+		if !superseded[i] {
+			latestArchivedNonSuperseded = &allGrants[i]
 		}
 	}
 
 	if errors.Is(revokeErr, store.ErrNotFound) {
-		if len(recoveredGrantIDs) == 0 && len(unarchivedWithWT) == 0 && (!exists || len(allGrants) == 0) {
+		if len(recoveredGrantIDs) == 0 && len(unarchivedWithWT) == 0 && len(unfinalizedGrants) == 0 && (!exists || len(allGrants) == 0) {
 			if inspectErr != nil {
 				return RevocationResult{}, inspectErr
 			}
@@ -473,65 +514,80 @@ func (m *ContractorManager) RevokeOnClose(ctx context.Context, ticketID string) 
 		}
 	}
 
-	grantIDs := make([]string, 0, len(revoked)+len(unarchivedWithWT)+len(recoveredGrantIDs))
+	eventGrantIDs := make([]string, 0, len(revoked)+len(unarchivedWithWT)+len(recoveredGrantIDs)+len(unfinalizedGrants))
+	seenEventGrantID := make(map[string]bool, len(revoked)+len(unarchivedWithWT)+len(recoveredGrantIDs)+len(unfinalizedGrants))
 	archiveGrantIDs := make([]string, 0, len(revoked)+1)
-	seenGrantID := make(map[string]bool, len(revoked)+1)
+	seenArchiveGrantID := make(map[string]bool, len(revoked)+1)
 	worktreeGrantIDs := make([]string, 0, len(revoked)+1)
-	contractorIDs := make([]string, 0, len(revoked)+len(unarchivedWithWT)+len(recoveredGrantIDs))
-	seenContractors := make(map[string]bool, len(revoked)+len(unarchivedWithWT)+len(recoveredGrantIDs))
+	contractorIDs := make([]string, 0, len(revoked)+len(unarchivedWithWT)+len(recoveredGrantIDs)+len(unfinalizedGrants))
+	seenContractors := make(map[string]bool, len(revoked)+len(unarchivedWithWT)+len(recoveredGrantIDs)+len(unfinalizedGrants))
+
+	addEventGrant := func(id, contractorID string) {
+		if id != "" && !seenEventGrantID[id] {
+			seenEventGrantID[id] = true
+			eventGrantIDs = append(eventGrantIDs, id)
+		}
+		if contractorID != "" && !seenContractors[contractorID] {
+			seenContractors[contractorID] = true
+			contractorIDs = append(contractorIDs, contractorID)
+		}
+	}
+	addArchiveGrant := func(id string) {
+		if id != "" && !seenArchiveGrantID[id] {
+			seenArchiveGrantID[id] = true
+			archiveGrantIDs = append(archiveGrantIDs, id)
+			worktreeGrantIDs = append(worktreeGrantIDs, id)
+		}
+	}
 
 	for _, g := range revoked {
-		grantIDs = append(grantIDs, g.ID)
-		if g.WorktreePath != "" && !seenGrantID[g.ID] {
-			seenGrantID[g.ID] = true
-			archiveGrantIDs = append(archiveGrantIDs, g.ID)
-			worktreeGrantIDs = append(worktreeGrantIDs, g.ID)
-		}
-		if !seenContractors[g.ContractorID] {
-			seenContractors[g.ContractorID] = true
-			contractorIDs = append(contractorIDs, g.ContractorID)
+		addEventGrant(g.ID, g.ContractorID)
+		if g.WorktreePath != "" {
+			addArchiveGrant(g.ID)
 		}
 	}
 	if len(revoked) == 0 {
 		for _, gid := range recoveredGrantIDs {
-			grantIDs = append(grantIDs, gid)
-		}
-		for _, g := range allGrants {
-			for _, gid := range recoveredGrantIDs {
-				if g.ID == gid && !seenContractors[g.ContractorID] {
-					seenContractors[g.ContractorID] = true
-					contractorIDs = append(contractorIDs, g.ContractorID)
+			for _, g := range allGrants {
+				if g.ID == gid {
+					addEventGrant(g.ID, g.ContractorID)
+					break
 				}
 			}
 		}
+		for _, g := range unfinalizedGrants {
+			addEventGrant(g.ID, g.ContractorID)
+		}
 	}
-	if len(worktreeGrantIDs) == 0 && exists && latestUnarchivedGrant != nil {
-		if len(revoked) == 0 {
-			grantIDs = append(grantIDs, latestUnarchivedGrant.ID)
-		}
-		if !seenGrantID[latestUnarchivedGrant.ID] {
-			seenGrantID[latestUnarchivedGrant.ID] = true
-			archiveGrantIDs = append(archiveGrantIDs, latestUnarchivedGrant.ID)
-			worktreeGrantIDs = append(worktreeGrantIDs, latestUnarchivedGrant.ID)
-		}
-		if !seenContractors[latestUnarchivedGrant.ContractorID] {
-			seenContractors[latestUnarchivedGrant.ContractorID] = true
-			contractorIDs = append(contractorIDs, latestUnarchivedGrant.ContractorID)
+	if len(worktreeGrantIDs) == 0 && exists {
+		if latestUnarchivedGrant != nil {
+			if len(revoked) == 0 {
+				addEventGrant(latestUnarchivedGrant.ID, latestUnarchivedGrant.ContractorID)
+			}
+			addArchiveGrant(latestUnarchivedGrant.ID)
+		} else if latestArchivedNonSuperseded != nil && !closeState.WorktreeRemoved[latestArchivedNonSuperseded.ID] {
+			if len(revoked) == 0 {
+				addEventGrant(latestArchivedNonSuperseded.ID, latestArchivedNonSuperseded.ContractorID)
+			}
+			addArchiveGrant(latestArchivedNonSuperseded.ID)
 		}
 	}
 
 	result := RevocationResult{
 		TicketID:        ticketID,
-		RevokedGrantIDs: grantIDs,
+		RevokedGrantIDs: eventGrantIDs,
 		ContractorIDs:   contractorIDs,
-		ArchivePath:     recoveredArchiveAbs,
-		ArchiveRelPath:  recoveredArchiveRel,
 	}
 
 	// Step 2: Two-phase archive and delete of .worktrees/contractor-<ticket>/.
 	// Persist archive_path in SQLite BEFORE removing the worktree so a crash or
 	// DB error never orphans a zip without a DB pointer.
-	var cleanupErr error
+	var (
+		cleanupErr         error
+		currentArchiveAbs  string
+		currentArchiveRel  string
+		replaceArchivePath bool
+	)
 	if inspectErr != nil {
 		cleanupErr = inspectErr
 	} else if exists {
@@ -542,13 +598,20 @@ func (m *ContractorManager) RevokeOnClose(ctx context.Context, ticketID string) 
 			archiveTag = archiveGrantIDs[0]
 		}
 
-		// Check if the current worktree owner already has a recorded archive
-		// (e.g., retry after delete failed) so we do not create a duplicate zip.
+		// Only reuse a recorded archive when it belongs to the grant that owns
+		// the current unremoved worktree AND the zip file actually exists on disk.
 		var alreadyArchivedRel string
+		var hadRecordedArchive bool
 		for _, gid := range archiveGrantIDs {
+			if closeState.WorktreeRemoved[gid] {
+				continue
+			}
 			for _, g := range allGrants {
 				if g.ID == gid && g.ArchivePath != "" {
-					alreadyArchivedRel = g.ArchivePath
+					hadRecordedArchive = true
+					if archiveFileExists(m.workspaceRoot, g.ArchivePath, ticketID) {
+						alreadyArchivedRel = g.ArchivePath
+					}
 					break
 				}
 			}
@@ -556,19 +619,12 @@ func (m *ContractorManager) RevokeOnClose(ctx context.Context, ticketID string) 
 				break
 			}
 		}
-		if alreadyArchivedRel == "" && len(archiveGrantIDs) == 0 {
-			for i := len(allGrants) - 1; i >= 0; i-- {
-				if allGrants[i].WorktreePath != "" && allGrants[i].ArchivePath != "" {
-					alreadyArchivedRel = allGrants[i].ArchivePath
-					break
-				}
-			}
-		}
 
 		if alreadyArchivedRel != "" {
-			result.ArchiveRelPath = alreadyArchivedRel
-			result.ArchivePath = filepath.Join(m.workspaceRoot, filepath.FromSlash(alreadyArchivedRel))
+			currentArchiveRel = alreadyArchivedRel
+			currentArchiveAbs = filepath.Join(m.workspaceRoot, filepath.FromSlash(alreadyArchivedRel))
 		} else {
+			replaceArchivePath = hadRecordedArchive
 			archiveName := fmt.Sprintf(
 				"contractor-%s-%s-%s.zip",
 				ticketID,
@@ -579,9 +635,15 @@ func (m *ContractorManager) RevokeOnClose(ctx context.Context, ticketID string) 
 			if zipErr != nil {
 				cleanupErr = zipErr
 			} else {
-				result.ArchivePath = archiveAbs
-				result.ArchiveRelPath = archiveRel
-				if recErr := m.store.RecordContractorArchivePath(ctx, ticketID, archiveGrantIDs, archiveRel); recErr != nil {
+				currentArchiveAbs = archiveAbs
+				currentArchiveRel = archiveRel
+				var recErr error
+				if replaceArchivePath {
+					recErr = m.store.ReplaceContractorArchivePath(ctx, ticketID, archiveGrantIDs, archiveRel)
+				} else {
+					recErr = m.store.RecordContractorArchivePath(ctx, ticketID, archiveGrantIDs, archiveRel)
+				}
+				if recErr != nil {
 					cleanupErr = recErr
 				}
 			}
@@ -596,18 +658,48 @@ func (m *ContractorManager) RevokeOnClose(ctx context.Context, ticketID string) 
 		}
 	}
 
-	// Step 3: Append contractor.access_revoked event (and ensure archive_path
-	// is recorded on archiveGrantIDs only).
+	// Choose the archive path reported in the revocation event strictly scoped
+	// to this close action so a recovered archive from an older grant is never
+	// stamped onto a newer grant whose worktree check/zip failed.
+	var eventArchiveRel string
+	var eventArchiveGrantIDs []string
+	if currentArchiveRel != "" {
+		eventArchiveRel = currentArchiveRel
+		result.ArchivePath = currentArchiveAbs
+		result.ArchiveRelPath = currentArchiveRel
+		if !replaceArchivePath {
+			eventArchiveGrantIDs = archiveGrantIDs
+		}
+	} else if len(archiveGrantIDs) == 0 {
+		if len(recoveredGrantIDs) > 0 {
+			eventArchiveRel = recoveredArchiveRel
+			result.ArchivePath = recoveredArchiveAbs
+			result.ArchiveRelPath = recoveredArchiveRel
+		} else if len(unfinalizedGrants) > 0 {
+			last := unfinalizedGrants[len(unfinalizedGrants)-1]
+			eventArchiveRel = last.ArchivePath
+			result.ArchiveRelPath = last.ArchivePath
+			result.ArchivePath = filepath.Join(m.workspaceRoot, filepath.FromSlash(last.ArchivePath))
+		}
+	}
+
+	if len(eventGrantIDs) == 0 && !exists && eventArchiveRel == "" && !result.WorktreeRemoved {
+		return RevocationResult{}, fmt.Errorf("%w: no active or pending contractor grants for ticket %q", ErrGrantNotFound, ticketID)
+	}
+
+	// Step 3: Append contractor.access_revoked event with eventGrantIDs
+	// strictly separate from archiveGrantIDs.
 	cleanupErrMsg := ""
 	if cleanupErr != nil {
 		cleanupErrMsg = cleanupErr.Error()
 	}
-	ev, finErr := m.store.FinalizeContractorRevocation(
+	ev, finErr := m.store.FinalizeContractorRevocationWithEvent(
 		ctx,
 		ticketID,
-		archiveGrantIDs,
+		eventGrantIDs,
+		eventArchiveGrantIDs,
 		contractorIDs,
-		result.ArchiveRelPath,
+		eventArchiveRel,
 		result.WorktreeRemoved,
 		cleanupErrMsg,
 		"system",
@@ -1154,6 +1246,43 @@ func prepareWorktree(wsRoot, ticketID string, preserveExisting bool) (string, er
 		return "", fmt.Errorf("territory: create contractor worktree %q: %w", wtPath, err)
 	}
 	return wtPath, nil
+}
+
+// archiveFileExists reports whether relPath stays strictly inside
+// .office/archives/tickets/<ticketID>/, traverses no symlink/irregular path
+// components, and refers to an existing regular file on disk.
+func archiveFileExists(wsRoot, relPath, ticketID string) bool {
+	if strings.TrimSpace(relPath) == "" {
+		return false
+	}
+	cleaned := path.Clean(strings.ReplaceAll(relPath, "\\", "/"))
+	prefix := path.Join(".office", "archives", "tickets", ticketID) + "/"
+	if !strings.HasPrefix(cleaned, prefix) {
+		return false
+	}
+	parts := strings.Split(cleaned, "/")
+	cur := wsRoot
+	for i, seg := range parts {
+		if seg == "" || seg == "." || seg == ".." {
+			return false
+		}
+		cur = filepath.Join(cur, seg)
+		info, err := os.Lstat(cur)
+		if err != nil {
+			return false
+		}
+		if info.Mode()&os.ModeSymlink != 0 || info.Mode()&os.ModeIrregular != 0 {
+			return false
+		}
+		if i < len(parts)-1 {
+			if !info.IsDir() {
+				return false
+			}
+		} else if !info.Mode().IsRegular() {
+			return false
+		}
+	}
+	return true
 }
 
 // findGrantArchive locates a grant-tagged archive zip written for (ticketID, grantID)
