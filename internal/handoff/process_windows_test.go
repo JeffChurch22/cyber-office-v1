@@ -4,6 +4,8 @@ package handoff
 
 import (
 	"errors"
+	"os"
+	"os/exec"
 	"syscall"
 	"testing"
 )
@@ -64,4 +66,13 @@ func TestWindowsProcessAlive_FailSafeOnInconclusiveChecks(t *testing.T) {
 			t.Fatalf("expected exit code 0 to return false")
 		}
 	})
+}
+
+func TestCleanupCommandGroupAfterRun_NoOpOnWindows(t *testing.T) {
+	// Even with a non-nil Process PID and ErrWaitDelay, Windows must never
+	// issue post-run taskkill against a potentially recycled PID.
+	cmd := &exec.Cmd{Process: &os.Process{Pid: 999999}}
+	if err := cleanupCommandGroupAfterRun(cmd, exec.ErrWaitDelay); err != nil {
+		t.Fatalf("expected nil from cleanupCommandGroupAfterRun on Windows, got %v", err)
+	}
 }

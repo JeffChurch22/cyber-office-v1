@@ -1396,19 +1396,28 @@ func (s *Service) MergeIfApproved(ctx context.Context, ticketID string, opts ...
 		// Serialize all merges sharing repoRoot across tickets, Service
 		// instances, and OS processes from base-branch checkout through
 		// post-merge HEAD verification.
-		unlockRepo, lockErr := s.acquireRepoMergeLock(ctx)
+		unlockRepo, lockErr := s.acquireRepoMergeLock(mergeExecCtx)
 		if lockErr != nil {
+			if lostErr := getRenewLoss(); lostErr != nil {
+				return MergeResult{}, releaseClaim(lostErr)
+			}
 			return MergeResult{}, releaseClaim(lockErr)
 		}
 		releaseRepoAndClaim := func(opErr error) error {
 			unlockRepo()
 			return releaseClaim(opErr)
 		}
+		if lostErr := getRenewLoss(); lostErr != nil {
+			return MergeResult{}, releaseRepoAndClaim(lostErr)
+		}
 
 		// Verify the ticket branch exists and its exact tip matches active.HeadSHA.
 		branchName := ticketBranchName(ticketID)
-		branchOut, branchErr, err := s.runGit(ctx, s.repoRoot, nil, "rev-parse", "--verify", "--quiet", "refs/heads/"+branchName+"^{commit}")
+		branchOut, branchErr, err := s.runGit(mergeExecCtx, s.repoRoot, nil, "rev-parse", "--verify", "--quiet", "refs/heads/"+branchName+"^{commit}")
 		if err != nil {
+			if lostErr := getRenewLoss(); lostErr != nil {
+				return MergeResult{}, releaseRepoAndClaim(lostErr)
+			}
 			return MergeResult{}, releaseRepoAndClaim(fmt.Errorf("%w: branch %q not found (%s)", ErrWorktreeNotFound, branchName, strings.TrimSpace(branchErr)))
 		}
 		branchHead := strings.TrimSpace(branchOut)
@@ -1418,28 +1427,43 @@ func (s *Service) MergeIfApproved(ctx context.Context, ticketID string, opts ...
 
 		// Ensure repoRoot working tree is clean and checked out on local baseRef
 		// before calling worktree-merge.sh pinned to exact active.HeadSHA.
-		if err := s.checkRepoRootClean(ctx); err != nil {
+		if err := s.checkRepoRootClean(mergeExecCtx); err != nil {
+			if lostErr := getRenewLoss(); lostErr != nil {
+				return MergeResult{}, releaseRepoAndClaim(lostErr)
+			}
 			return MergeResult{}, releaseRepoAndClaim(err)
 		}
 
-		curRefOut, _, curRefErr := s.runGit(ctx, s.repoRoot, nil, "symbolic-ref", "--quiet", "HEAD")
+		curRefOut, _, curRefErr := s.runGit(mergeExecCtx, s.repoRoot, nil, "symbolic-ref", "--quiet", "HEAD")
 		if curRefErr != nil || strings.TrimSpace(curRefOut) != baseRef {
-			if _, coErr, err := s.runGit(ctx, s.repoRoot, nil, "checkout", "--quiet", baseBranch); err != nil {
+			if lostErr := getRenewLoss(); lostErr != nil {
+				return MergeResult{}, releaseRepoAndClaim(lostErr)
+			}
+			if _, coErr, err := s.runGit(mergeExecCtx, s.repoRoot, nil, "checkout", "--quiet", baseBranch); err != nil {
+				if lostErr := getRenewLoss(); lostErr != nil {
+					return MergeResult{}, releaseRepoAndClaim(lostErr)
+				}
 				return MergeResult{}, releaseRepoAndClaim(fmt.Errorf("handoff: checkout base branch %q: %w (%s)", baseBranch, err, strings.TrimSpace(coErr)))
 			}
 		}
 
 		// Re-verify HEAD is attached to exact local refs/heads/<baseBranch> (never detached).
-		verifiedRefOut, verifiedRefErr, err := s.runGit(ctx, s.repoRoot, nil, "symbolic-ref", "--quiet", "HEAD")
+		verifiedRefOut, verifiedRefErr, err := s.runGit(mergeExecCtx, s.repoRoot, nil, "symbolic-ref", "--quiet", "HEAD")
 		if err != nil || strings.TrimSpace(verifiedRefOut) != baseRef {
+			if lostErr := getRenewLoss(); lostErr != nil {
+				return MergeResult{}, releaseRepoAndClaim(lostErr)
+			}
 			if ctx != nil && ctx.Err() != nil {
 				return MergeResult{}, releaseRepoAndClaim(ctx.Err())
 			}
 			return MergeResult{}, releaseRepoAndClaim(fmt.Errorf("%w: repo HEAD is %q, expected %q (%s)", ErrInvalidInput, strings.TrimSpace(verifiedRefOut), baseRef, strings.TrimSpace(verifiedRefErr)))
 		}
 
-		preMergeOut, preMergeErr, err := s.runGit(ctx, s.repoRoot, nil, "rev-parse", "--verify", "--quiet", baseRef+"^{commit}")
+		preMergeOut, preMergeErr, err := s.runGit(mergeExecCtx, s.repoRoot, nil, "rev-parse", "--verify", "--quiet", baseRef+"^{commit}")
 		if err != nil {
+			if lostErr := getRenewLoss(); lostErr != nil {
+				return MergeResult{}, releaseRepoAndClaim(lostErr)
+			}
 			return MergeResult{}, releaseRepoAndClaim(fmt.Errorf("handoff: resolve pre-merge HEAD on %q: %w (%s)", baseBranch, err, strings.TrimSpace(preMergeErr)))
 		}
 		preMergeHead := strings.TrimSpace(preMergeOut)
@@ -1462,17 +1486,26 @@ func (s *Service) MergeIfApproved(ctx context.Context, ticketID string, opts ...
 		}
 		mergeOut, mergeErr, err := s.runScript(mergeExecCtx, "worktree-merge.sh", extraEnv, ticketID)
 		if err != nil {
+			// A canceled/killed worktree-merge.sh cannot run its own `git merge --abort`.
+			// Clean up any in-progress merge while the repo lock is still held so
+			// later merges are not blocked by MERGE_HEAD/conflict files.
+			abortErr := s.abortInProgressMerge(ctx)
+			var retErr error
 			if lostErr := getRenewLoss(); lostErr != nil {
-				return MergeResult{}, releaseRepoAndClaim(lostErr)
+				retErr = lostErr
+			} else if ctx != nil && ctx.Err() != nil {
+				retErr = err
+			} else {
+				detail := strings.TrimSpace(mergeErr)
+				if detail == "" {
+					detail = strings.TrimSpace(mergeOut)
+				}
+				retErr = fmt.Errorf("%w: worktree-merge.sh %q failed: %v (%s)", ErrMergeConflict, ticketID, err, detail)
 			}
-			if ctx != nil && ctx.Err() != nil {
-				return MergeResult{}, releaseRepoAndClaim(err)
+			if abortErr != nil {
+				retErr = errors.Join(retErr, abortErr)
 			}
-			detail := strings.TrimSpace(mergeErr)
-			if detail == "" {
-				detail = strings.TrimSpace(mergeOut)
-			}
-			return MergeResult{}, releaseRepoAndClaim(fmt.Errorf("%w: worktree-merge.sh %q failed: %v (%s)", ErrMergeConflict, ticketID, err, detail))
+			return MergeResult{}, releaseRepoAndClaim(retErr)
 		}
 
 		postRefOut, postRefErr, err := s.runGit(ctx, s.repoRoot, nil, "symbolic-ref", "--quiet", "HEAD")

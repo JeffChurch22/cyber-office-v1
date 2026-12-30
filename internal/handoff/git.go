@@ -16,10 +16,10 @@ import (
 )
 
 const (
-	defaultCleanupTimeout    = 10 * time.Second
-	defaultCommandWaitDelay  = time.Second
-	repoMergeLockFileName    = "cyber-office-merge.lock"
-	repoMergeLockPollDelay   = 10 * time.Millisecond
+	defaultCleanupTimeout   = 10 * time.Second
+	defaultCommandWaitDelay = time.Second
+	repoMergeLockFileName   = "cyber-office-merge.lock"
+	repoMergeLockPollDelay  = 10 * time.Millisecond
 )
 
 var repoMergeLocks sync.Map // map[string]chan struct{}
@@ -148,11 +148,9 @@ func (s *Service) runGit(ctx context.Context, dir string, extraEnv []string, arg
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
 	err := cmd.Run()
-	if ctx != nil && ctx.Err() != nil {
-		_ = killCommandGroup(cmd)
-		if err != nil && !errors.Is(err, ctx.Err()) {
-			err = errors.Join(ctx.Err(), err)
-		}
+	_ = cleanupCommandGroupAfterRun(cmd, err)
+	if ctx != nil && ctx.Err() != nil && err != nil && !errors.Is(err, ctx.Err()) {
+		err = errors.Join(ctx.Err(), err)
 	}
 	return stdout.String(), stderr.String(), err
 }
@@ -174,13 +172,23 @@ func (s *Service) runScript(ctx context.Context, scriptName string, extraEnv []s
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
 	err := cmd.Run()
-	if ctx != nil && ctx.Err() != nil {
-		_ = killCommandGroup(cmd)
-		if err != nil && !errors.Is(err, ctx.Err()) {
-			err = errors.Join(ctx.Err(), err)
-		}
+	_ = cleanupCommandGroupAfterRun(cmd, err)
+	if ctx != nil && ctx.Err() != nil && err != nil && !errors.Is(err, ctx.Err()) {
+		err = errors.Join(ctx.Err(), err)
 	}
 	return stdout.String(), stderr.String(), err
+}
+
+func (s *Service) abortInProgressMerge(parentCtx context.Context) error {
+	cleanCtx, cancel := cleanupContext(parentCtx)
+	defer cancel()
+	if _, _, err := s.runGit(cleanCtx, s.repoRoot, nil, "rev-parse", "--verify", "--quiet", "MERGE_HEAD"); err != nil {
+		return nil
+	}
+	if _, stderr, err := s.runGit(cleanCtx, s.repoRoot, nil, "merge", "--abort"); err != nil {
+		return fmt.Errorf("handoff: abort in-progress merge: %w (%s)", err, strings.TrimSpace(stderr))
+	}
+	return nil
 }
 
 func (s *Service) resolveCommitSHA(ctx context.Context, dir, sha string) (string, error) {

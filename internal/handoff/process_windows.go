@@ -76,6 +76,13 @@ func killCommandGroup(cmd *exec.Cmd) error {
 	return nil
 }
 
+func cleanupCommandGroupAfterRun(_ *exec.Cmd, _ error) error {
+	// Do not call taskkill /T /F /PID after cmd.Run() returns on Windows:
+	// once the leader exits, Windows may recycle its PID immediately and
+	// /T cannot reach orphaned children anyway. cmd.Cancel handles live runs.
+	return nil
+}
+
 func tryLockFileExclusive(f *os.File) (bool, error) {
 	var ov windows.Overlapped
 	err := windows.LockFileEx(

@@ -29,6 +29,17 @@ func killCommandGroup(cmd *exec.Cmd) error {
 	return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
 }
 
+func cleanupCommandGroupAfterRun(cmd *exec.Cmd, runErr error) error {
+	// Only signal the process group after cmd.Run returns when WaitDelay
+	// expired (a descendant is still holding stdio pipes open and pinning
+	// the pgid). Avoid signaling after clean exits to prevent hitting a
+	// recycled pgid.
+	if !errors.Is(runErr, exec.ErrWaitDelay) {
+		return nil
+	}
+	return killCommandGroup(cmd)
+}
+
 func tryLockFileExclusive(f *os.File) (bool, error) {
 	err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB)
 	if err == nil {

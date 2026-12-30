@@ -67,23 +67,84 @@ if [ $# -eq 0 ]; then
     exit 1
 fi
 
+strip_trailing_slashes() {
+    local p="$1"
+    while [ "${#p}" -gt 1 ]; do
+        case "$p" in
+            [A-Za-z]:/|[A-Za-z]:\\)
+                break
+                ;;
+            */)
+                p="${p%/}"
+                ;;
+            *)
+                break
+                ;;
+        esac
+    done
+    printf '%s\n' "$p"
+}
+
 canonicalize_dir() {
     local p="$1"
     if [ -d "$p" ]; then
-        (cd "$p" && pwd)
-        return
+        local resolved
+        if resolved=$(CDPATH="" cd -- "$p" >/dev/null 2>&1 && pwd -P); then
+            if command -v cygpath >/dev/null 2>&1; then
+                resolved=$(cygpath -m -- "$resolved")
+            else
+                case "$p" in
+                    [A-Za-z]:/*|[A-Za-z]:\\*)
+                        case "$resolved" in
+                            /[A-Za-z]|/[A-Za-z]/*)
+                                local drive="${resolved:1:1}"
+                                local rest="${resolved:2}"
+                                drive=$(printf '%s' "$drive" | tr '[:lower:]' '[:upper:]')
+                                resolved="${drive}:${rest:-/}"
+                                ;;
+                        esac
+                        ;;
+                esac
+            fi
+            printf '%s\n' "$resolved"
+            return
+        fi
     fi
+
+    local prefix=""
+    local rest="$p"
     case "$p" in
-        /*|[A-Za-z]:/*|[A-Za-z]:\\*)
+        [A-Za-z]:/*|[A-Za-z]:\\*)
+            prefix="${p:0:2}"
+            rest="${p:2}"
+            rest="${rest//\\//}"
+            ;;
+        /*)
             ;;
         *)
-            p="$(pwd)/${p}"
+            local cwd
+            cwd=$(pwd -P)
+            rest="${cwd}/${p}"
             ;;
     esac
-    local IFS='/'
-    local -a parts out=()
-    read -r -a parts <<< "$p"
+
+    local -a parts=() out=()
+    local scan="$rest"
     local part
+    while :; do
+        case "$scan" in
+            */*)
+                part="${scan%%/*}"
+                scan="${scan#*/}"
+                parts+=("$part")
+                ;;
+            *)
+                parts+=("$scan")
+                break
+                ;;
+        esac
+    done
+
     for part in "${parts[@]}"; do
         case "$part" in
             ""|".")
@@ -98,22 +159,31 @@ canonicalize_dir() {
                 ;;
         esac
     done
+
     local joined=""
     for part in "${out[@]}"; do
         joined="${joined}/${part}"
     done
-    echo "${joined:-/}"
+    if [ -n "$prefix" ]; then
+        printf '%s\n' "${prefix}${joined:-/}"
+    else
+        printf '%s\n' "${joined:-/}"
+    fi
 }
 
 SPEC_NAME=$1
-WORKTREES_DIR="${KAIRON_WORKTREES_DIR:-.worktrees}"
-WORKTREES_DIR="${WORKTREES_DIR%/}"
-WORKTREE_PATH="${WORKTREES_DIR}/${SPEC_NAME}"
+WORKTREES_DIR=$(strip_trailing_slashes "${KAIRON_WORKTREES_DIR:-.worktrees}")
+case "$WORKTREES_DIR" in
+    */) WORKTREE_PATH="${WORKTREES_DIR}${SPEC_NAME}" ;;
+    *)  WORKTREE_PATH="${WORKTREES_DIR}/${SPEC_NAME}" ;;
+esac
 BRANCH_NAME="spec/${SPEC_NAME}"
 
-CANON_WORKTREES_DIR="$(canonicalize_dir "$WORKTREES_DIR")"
-CANON_WORKTREES_DIR="${CANON_WORKTREES_DIR%/}"
-FULL_WORKTREE_PATH="${CANON_WORKTREES_DIR}/${SPEC_NAME}"
+CANON_WORKTREES_DIR=$(strip_trailing_slashes "$(canonicalize_dir "$WORKTREES_DIR")")
+case "$CANON_WORKTREES_DIR" in
+    */) FULL_WORKTREE_PATH="${CANON_WORKTREES_DIR}${SPEC_NAME}" ;;
+    *)  FULL_WORKTREE_PATH="${CANON_WORKTREES_DIR}/${SPEC_NAME}" ;;
+esac
 
 # Idempotency: if worktree already exists, either refuse (when opt-in guard
 # KAIRON_REFUSE_EXISTING_BRANCH=1 is set) or print path and exit 0
