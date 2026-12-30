@@ -194,7 +194,7 @@ func (s *Service) repoGitPath(ctx context.Context, rel string) (string, error) {
 	return filepath.Clean(p), nil
 }
 
-func (s *Service) abortInProgressMerge(parentCtx context.Context, preMergeHead string) error {
+func (s *Service) abortInProgressMerge(parentCtx context.Context, preMergeHead string, allowNoMergeHeadReset bool) error {
 	cleanCtx, cancel := cleanupContext(parentCtx)
 	defer cancel()
 
@@ -207,19 +207,32 @@ func (s *Service) abortInProgressMerge(parentCtx context.Context, preMergeHead s
 		if _, stderr, abortErr := s.runGit(cleanCtx, s.repoRoot, nil, "merge", "--abort"); abortErr != nil {
 			return fmt.Errorf("handoff: abort in-progress merge: %w (%s)", abortErr, strings.TrimSpace(stderr))
 		}
+		if _, afterErr := os.Lstat(mergeHeadPath); afterErr == nil {
+			return fmt.Errorf("handoff: abort in-progress merge left MERGE_HEAD %q behind", mergeHeadPath)
+		} else if !errors.Is(afterErr, os.ErrNotExist) {
+			return fmt.Errorf("handoff: inspect MERGE_HEAD %q after abort: %w", mergeHeadPath, afterErr)
+		}
 		return nil
 	}
 	if !errors.Is(mergeHeadStatErr, os.ErrNotExist) {
 		return fmt.Errorf("handoff: inspect MERGE_HEAD %q: %w", mergeHeadPath, mergeHeadStatErr)
 	}
 
-	// MERGE_HEAD is absent. A merge force-stopped before MERGE_HEAD was written
-	// (for example during a pre-merge-commit hook) can still leave staged merge
-	// edits in the repo. Only reset when HEAD matches preMergeHead and no
-	// index.lock exists.
-	if preMergeHead == "" {
+	// MERGE_HEAD is absent. Only reset when the merge execution itself was
+	// canceled/killed (e.g., during a pre-merge-commit hook before MERGE_HEAD
+	// was written). Ordinary Git refusals must preserve staged user edits.
+	if !allowNoMergeHeadReset || preMergeHead == "" {
 		return nil
 	}
+
+	statusOut, statusErr, err := s.runGit(cleanCtx, s.repoRoot, nil, "status", "--porcelain", "--untracked-files=no")
+	if err != nil {
+		return fmt.Errorf("handoff: check repo status during merge cleanup: %w (%s)", err, strings.TrimSpace(statusErr))
+	}
+	if strings.TrimSpace(statusOut) == "" {
+		return nil
+	}
+
 	headOut, headErr, err := s.runGit(cleanCtx, s.repoRoot, nil, "rev-parse", "--verify", "--quiet", "HEAD^{commit}")
 	if err != nil {
 		return fmt.Errorf("handoff: resolve HEAD during merge cleanup: %w (%s)", err, strings.TrimSpace(headErr))
@@ -240,13 +253,6 @@ func (s *Service) abortInProgressMerge(parentCtx context.Context, preMergeHead s
 		return fmt.Errorf("handoff: inspect index lock %q: %w", indexLockPath, lockStatErr)
 	}
 
-	statusOut, statusErr, err := s.runGit(cleanCtx, s.repoRoot, nil, "status", "--porcelain", "--untracked-files=no")
-	if err != nil {
-		return fmt.Errorf("handoff: check repo status during merge cleanup: %w (%s)", err, strings.TrimSpace(statusErr))
-	}
-	if strings.TrimSpace(statusOut) == "" {
-		return nil
-	}
 	if _, stderr, resetErr := s.runGit(cleanCtx, s.repoRoot, nil, "reset", "--merge"); resetErr != nil {
 		return fmt.Errorf("handoff: reset interrupted merge state: %w (%s)", resetErr, strings.TrimSpace(stderr))
 	}

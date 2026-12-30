@@ -34,7 +34,7 @@ func TestAbortInProgressMerge_NoMergeHeadResetsStagedAndKeepsUntracked(t *testin
 		t.Fatal(err)
 	}
 
-	if err := f.svc.abortInProgressMerge(ctx, preMergeHead); err != nil {
+	if err := f.svc.abortInProgressMerge(ctx, preMergeHead, true); err != nil {
 		t.Fatalf("abortInProgressMerge: %v", err)
 	}
 
@@ -61,9 +61,18 @@ func TestAbortInProgressMerge_RefusesWhenHeadMovedOrIndexLocked(t *testing.T) {
 	ctx := context.Background()
 	f := newHandoffFixture(t)
 
+	// Stage an edit so the dirty-tree guard actually executes.
+	stagedFile := filepath.Join(f.local, "dirty-guard.txt")
+	if err := os.WriteFile(stagedFile, []byte("staged\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, stderr, err := f.svc.runGit(ctx, f.local, nil, "add", "dirty-guard.txt"); err != nil {
+		t.Fatalf("git add: %v (%s)", err, stderr)
+	}
+
 	// Case 1: HEAD moved past preMergeHead without MERGE_HEAD.
 	movedHead := strings.Repeat("a", 40)
-	if err := f.svc.abortInProgressMerge(ctx, movedHead); err == nil {
+	if err := f.svc.abortInProgressMerge(ctx, movedHead, true); err == nil {
 		t.Fatal("expected error when HEAD moved past preMergeHead")
 	}
 
@@ -82,7 +91,7 @@ func TestAbortInProgressMerge_RefusesWhenHeadMovedOrIndexLocked(t *testing.T) {
 	}
 	defer func() { _ = os.Remove(indexLock) }()
 
-	if err := f.svc.abortInProgressMerge(ctx, preMergeHead); err == nil {
+	if err := f.svc.abortInProgressMerge(ctx, preMergeHead, true); err == nil {
 		t.Fatal("expected error when index.lock exists")
 	}
 	if _, err := os.Stat(indexLock); err != nil {
@@ -116,7 +125,7 @@ func TestAbortInProgressMerge_CorruptMergeHeadIsCleared(t *testing.T) {
 			}
 			defer func() { _ = os.Remove(mergeHeadPath) }()
 
-			if err := f.svc.abortInProgressMerge(ctx, preMergeHead); err != nil {
+			if err := f.svc.abortInProgressMerge(ctx, preMergeHead, true); err != nil {
 				t.Fatalf("abortInProgressMerge(%s): %v", tc.name, err)
 			}
 			if _, statErr := os.Lstat(mergeHeadPath); !os.IsNotExist(statErr) {

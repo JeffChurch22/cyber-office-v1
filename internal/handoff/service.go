@@ -1488,8 +1488,10 @@ func (s *Service) MergeIfApproved(ctx context.Context, ticketID string, opts ...
 		if err != nil {
 			// A canceled/killed worktree-merge.sh cannot run its own `git merge --abort`.
 			// Clean up any in-progress merge while the repo lock is still held so
-			// later merges are not blocked by MERGE_HEAD/conflict files.
-			abortErr := s.abortInProgressMerge(ctx, preMergeHead)
+			// later merges are not blocked by MERGE_HEAD/conflict files. Only allow
+			// the no-MERGE_HEAD reset when mergeExecCtx was canceled (e.g., killed
+			// during pre-merge-commit hook or claim loss), never on ordinary Git refusals.
+			abortErr := s.abortInProgressMerge(ctx, preMergeHead, mergeExecCtx.Err() != nil)
 			var retErr error
 			if lostErr := getRenewLoss(); lostErr != nil {
 				retErr = lostErr

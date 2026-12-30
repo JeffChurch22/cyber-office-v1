@@ -3,7 +3,6 @@ package handoff
 import (
 	"context"
 	"errors"
-	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -38,7 +37,7 @@ func TestAbortInProgressMerge_CleansMergeHead(t *testing.T) {
 	// Pass an already-canceled context to prove abortInProgressMerge uses a cleanup context.
 	canceledCtx, cancel := context.WithCancel(context.Background())
 	cancel()
-	if err := f.svc.abortInProgressMerge(canceledCtx, preMergeHead); err != nil {
+	if err := f.svc.abortInProgressMerge(canceledCtx, preMergeHead, true); err != nil {
 		t.Fatalf("abortInProgressMerge failed: %v", err)
 	}
 	if _, _, revErr := f.svc.runGit(context.Background(), f.local, nil, "rev-parse", "--verify", "--quiet", "MERGE_HEAD"); revErr == nil {
@@ -102,8 +101,12 @@ func TestMergeIfApproved_AbortsInProgressMergeOnCancel(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(scriptsDir, "worktree-create.sh"), rawCreate, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	readyFile := filepath.Join(t.TempDir(), "merge-ready")
-	hangingMerge := fmt.Sprintf("#!/bin/bash\nset -u\ngit merge --no-commit --no-ff \"spec/$1\" || true\nif git rev-parse --verify --quiet MERGE_HEAD >/dev/null 2>&1; then\n\tprintf 'ready\\n' > %q\nfi\nsleep 30\n", readyFile)
+	readyDir := filepath.Join(t.TempDir(), "$HANDOFF_QUOTE_PROBE")
+	if err := os.MkdirAll(readyDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	readyFile := filepath.Join(readyDir, "merge-ready")
+	hangingMerge := "#!/bin/bash\nset -u\ngit merge --no-commit --no-ff \"spec/$1\" || true\nif git rev-parse --verify --quiet MERGE_HEAD >/dev/null 2>&1; then\n\tprintf 'ready\\n' > \"$READY_FILE\"\nfi\nsleep 30\n"
 	if err := os.WriteFile(filepath.Join(scriptsDir, "worktree-merge.sh"), []byte(hangingMerge), 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -113,7 +116,7 @@ func TestMergeIfApproved_AbortsInProgressMergeOnCancel(t *testing.T) {
 		Store:             f.store,
 		ScriptsDir:        scriptsDir,
 		DefaultBaseBranch: "main",
-		Env:               f.env,
+		Env:               append(append([]string{}, f.env...), "READY_FILE="+readyFile),
 	})
 	if err != nil {
 		t.Fatal(err)

@@ -172,9 +172,23 @@ canonicalize_dir() {
     fi
 }
 
+worktree_exists_exact() {
+    local expected="$1"
+    local entry=""
+    while IFS= read -r -d '' entry; do
+        if [ "$entry" = "worktree ${expected}" ]; then
+            return 0
+        fi
+    done < <(git worktree list --porcelain -z 2>/dev/null)
+    return 1
+}
+
 SPEC_NAME=$1
 WORKTREES_DIR=$(strip_trailing_slashes "${KAIRON_WORKTREES_DIR:-.worktrees}"; printf x)
 WORKTREES_DIR="${WORKTREES_DIR%$'\n'x}"
+case "$WORKTREES_DIR" in
+    -*) WORKTREES_DIR="./${WORKTREES_DIR}" ;;
+esac
 case "$WORKTREES_DIR" in
     */) WORKTREE_PATH="${WORKTREES_DIR}${SPEC_NAME}" ;;
     *)  WORKTREE_PATH="${WORKTREES_DIR}/${SPEC_NAME}" ;;
@@ -192,7 +206,7 @@ esac
 
 # Idempotency: if worktree already exists, either refuse (when opt-in guard
 # KAIRON_REFUSE_EXISTING_BRANCH=1 is set) or print path and exit 0
-if [ -d "$WORKTREE_PATH" ] && git worktree list --porcelain | grep -qxF "worktree ${FULL_WORKTREE_PATH}"; then
+if [ -d "$WORKTREE_PATH" ] && worktree_exists_exact "$FULL_WORKTREE_PATH"; then
     if [ "${KAIRON_REFUSE_EXISTING_BRANCH:-0}" = "1" ]; then
         echo -e "${RED}Error: Worktree ${WORKTREE_PATH} already exists; refusing to overwrite.${NC}" >&2
         exit 1
