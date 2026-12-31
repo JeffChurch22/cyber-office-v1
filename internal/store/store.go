@@ -39,6 +39,8 @@ var (
 	ErrInvalidInput = errors.New("store: invalid input")
 	// ErrCEOOnly is returned when a CEO-only action is attempted by another actor.
 	ErrCEOOnly = errors.New("store: action requires ceo actor")
+	// ErrConflict is returned when a write violates a uniqueness or state constraint.
+	ErrConflict = errors.New("store: conflict")
 )
 
 //go:embed migrations/*.sql

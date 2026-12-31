@@ -180,3 +180,30 @@ type CEOState struct {
 	LastPresenceAt time.Time `json:"last_presence_at"`
 	UpdatedAt      time.Time `json:"updated_at"`
 }
+
+// ContractorGrant status values.
+const (
+	ContractorGrantPendingCEO = "pending_ceo"
+	ContractorGrantActive     = "active"
+	ContractorGrantRevoked    = "revoked"
+	ContractorGrantExpired    = "expired"
+)
+
+// ContractorGrant tracks a scoped, time-bounded workspace grant for a contractor seat.
+type ContractorGrant struct {
+	ID               string     `json:"id"`
+	ContractorID     string     `json:"contractor_id"`
+	TicketID         string     `json:"ticket_id"`
+	TokenHash        string     `json:"-"`
+	ScopeGlobs       []string   `json:"scope_globs"`
+	BudgetCeilingUSD float64    `json:"budget_ceiling_usd"`
+	ApprovedBy       string     `json:"approved_by"`
+	Status           string     `json:"status"` // "pending_ceo", "active", "revoked", "expired"
+	WorktreePath     string     `json:"worktree_path"`
+	ArchivePath      string     `json:"archive_path"`
+	KnockID          string     `json:"knock_id,omitempty"`
+	ExpiresAt        time.Time  `json:"expires_at"`
+	RevokedAt        *time.Time `json:"revoked_at,omitempty"`
+	CreatedAt        time.Time  `json:"created_at"`
+	UpdatedAt        time.Time  `json:"updated_at"`
+}

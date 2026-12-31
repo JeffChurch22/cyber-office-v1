@@ -266,13 +266,10 @@ func (a *PathAuthorizer) authorizeWorktree(ctx context.Context, op acp.FileOp, p
 		return deny("worktree %q is not assigned to seat %q", wtName, a.seatID)
 	}
 
-	if a.role == RoleContractor && a.grantChecker != nil {
-		if err := a.grantChecker.CheckGrant(ctx, a.seatID, ticketID); err != nil {
-			return deny("contractor grant denied for ticket %q: %v", ticketID, err)
-		}
-	}
-
 	subRel := strings.Join(parts[2:], "/")
+	if err := a.checkContractorGrant(ctx, ticketID, subRel); err != nil {
+		return err
+	}
 	if matchAnyForbiddenGlob(a.forbiddenGlobs, subRel) {
 		return deny("%q matches a forbidden path pattern", rawPath)
 	}
@@ -312,10 +309,8 @@ func (a *PathAuthorizer) authorizeHandoff(ctx context.Context, op acp.FileOp, pa
 			if !a.activeTickets[ticket] {
 				return deny("ticket %q is not assigned to seat %q", ticket, a.seatID)
 			}
-			if a.role == RoleContractor && a.grantChecker != nil {
-				if err := a.grantChecker.CheckGrant(ctx, a.seatID, ticket); err != nil {
-					return deny("contractor grant denied for ticket %q: %v", ticket, err)
-				}
+			if err := a.checkContractorGrant(ctx, ticket, ""); err != nil {
+				return err
 			}
 			return nil
 		default:
@@ -345,10 +340,29 @@ func (a *PathAuthorizer) authorizeHandoff(ctx context.Context, op acp.FileOp, pa
 	if (a.role != RoleLead && a.role != RoleContractor) || !a.activeTickets[ticket] {
 		return deny("role %s cannot write to handoff tray for ticket %q", a.role, ticket)
 	}
-	if a.role == RoleContractor && a.grantChecker != nil {
-		if err := a.grantChecker.CheckGrant(ctx, a.seatID, ticket); err != nil {
-			return deny("contractor grant denied for ticket %q: %v", ticket, err)
+	if err := a.checkContractorGrant(ctx, ticket, ""); err != nil {
+		return err
+	}
+	return nil
+}
+
+func (a *PathAuthorizer) checkContractorGrant(ctx context.Context, ticketID, subRel string) error {
+	if a.role != RoleContractor {
+		return nil
+	}
+	if a.grantChecker == nil {
+		return deny("contractor grant checker is required for ticket %q", ticketID)
+	}
+	if subRel != "" {
+		if scoped, ok := a.grantChecker.(ScopedGrantChecker); ok {
+			if err := scoped.CheckGrantPath(ctx, a.seatID, ticketID, subRel); err != nil {
+				return denyWithCause(err, "contractor grant denied for ticket %q", ticketID)
+			}
+			return nil
 		}
+	}
+	if err := a.grantChecker.CheckGrant(ctx, a.seatID, ticketID); err != nil {
+		return denyWithCause(err, "contractor grant denied for ticket %q", ticketID)
 	}
 	return nil
 }
@@ -475,6 +489,35 @@ func (a *PathAuthorizer) AuthorizeToolCall(ctx context.Context, call ToolCall) e
 	return nil
 }
 
+// LockWrite implements acp.WriteLockingAuthorizer by acquiring the per-ticket
+// contractor lock around writes inside a contractor worktree so concurrent
+// RevokeOnClose cannot archive and delete the worktree before the write commits.
+func (a *PathAuthorizer) LockWrite(ctx context.Context, resolved string) (func(), error) {
+	noop := func() {}
+	if a == nil || a.role != RoleContractor {
+		return noop, nil
+	}
+	rel, ok := isWithinRoot(a.workspaceRoot, resolved)
+	if !ok || rel == "" {
+		return noop, nil
+	}
+	parts := strings.Split(rel, "/")
+	if len(parts) < 3 || parts[0] != ".worktrees" || parts[1] == "" {
+		return noop, nil
+	}
+	ticketID, allowed := a.allowedWorktrees[parts[1]]
+	if !allowed || validateSegment("ticket_id", ticketID) != nil {
+		return noop, nil
+	}
+	unlock, err := lockTicketOperation(ctx, a.workspaceRoot, ticketID)
+	if err != nil {
+		return nil, err
+	}
+	return unlock, nil
+}
+
+var _ acp.WriteLockingAuthorizer = (*PathAuthorizer)(nil)
+
 func hasRootOrVolumePrefix(p string) bool {
 	if p == "" {
 		return false
@@ -537,6 +580,11 @@ func matchAnyGlobForOS(patterns []string, target string, caseInsensitive bool) b
 func deny(format string, args ...any) error {
 	msg := fmt.Sprintf(format, args...)
 	return fmt.Errorf("%w: %w: %s", acp.ErrPathDenied, ErrTerritoryDenied, msg)
+}
+
+func denyWithCause(cause error, format string, args ...any) error {
+	msg := fmt.Sprintf(format, args...)
+	return fmt.Errorf("%w: %w: %s: %w", acp.ErrPathDenied, ErrTerritoryDenied, msg, cause)
 }
 
 func denyLocked(format string, args ...any) error {

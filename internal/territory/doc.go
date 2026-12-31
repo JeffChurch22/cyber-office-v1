@@ -20,4 +20,8 @@
 // PathAuthorizer implements both acp.PathAuthorizer / acp.RootConfiningAuthorizer
 // (for live ACP ReadTextFile and WriteTextFile calls) and AuthorizeToolCall
 // (for pre-tool hooks).
+//
+// ContractorManager manages temporary contractor desks (.worktrees/contractor-<ticket>/),
+// Boss budget caps with CEO knock escalation, scoped grant tokens for PathAuthorizer,
+// and automatic close-time revocation and archival (.office/archives/tickets/<ticket>/).
 package territory

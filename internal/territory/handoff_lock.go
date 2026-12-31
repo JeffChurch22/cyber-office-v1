@@ -50,3 +50,10 @@ func (c *StoreHandoffLockChecker) IsHandoffLocked(ctx context.Context, ticketID 
 type GrantChecker interface {
 	CheckGrant(ctx context.Context, seatID, ticketID string) error
 }
+
+// ScopedGrantChecker optionally validates both the active contractor grant and
+// that relPath inside the ticket worktree matches the grant's allowed globs.
+type ScopedGrantChecker interface {
+	GrantChecker
+	CheckGrantPath(ctx context.Context, seatID, ticketID, relPath string) error
+}

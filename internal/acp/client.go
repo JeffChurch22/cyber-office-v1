@@ -217,6 +217,13 @@ func (k *KiroClient) WriteTextFile(ctx context.Context, params acp.WriteTextFile
 	if err != nil {
 		return acp.WriteTextFileResponse{}, err
 	}
+	if lockAuth, ok := k.pathAuthorizer.(WriteLockingAuthorizer); ok {
+		unlock, lockErr := lockAuth.LockWrite(ctx, resolved)
+		if lockErr != nil {
+			return acp.WriteTextFileResponse{}, lockErr
+		}
+		defer unlock()
+	}
 	if err := k.pathAuthorizer.AuthorizePath(ctx, FileOpWrite, resolved); err != nil {
 		return acp.WriteTextFileResponse{}, err
 	}
