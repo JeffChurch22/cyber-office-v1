@@ -671,3 +671,101 @@ func TestRound4EnforcerDenyPermissionsAndToolMapping(t *testing.T) {
 		t.Errorf("AuthorizeTool(search_web) with only execute_url(*) denied: unexpected err %v", err)
 	}
 }
+
+func TestRound5EnforcerSymlinksWorktreesAndCommands(t *testing.T) {
+	ws := t.TempDir()
+	for _, rel := range []string{
+		".worktrees/CO-012/internal/secret/sub/file.go",
+		".worktrees/CO-012/internal/secret/key.go",
+		".worktrees/CO-012/internal/ok.go",
+		".worktrees/CO-999/internal/secret/key.go",
+		".worktrees/CO-999/internal/ok.go",
+	} {
+		full := filepath.Join(ws, filepath.FromSlash(rel))
+		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(full, []byte("x"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Symlink in CO-012: internal/alias -> internal/secret
+	aliasPath := filepath.Join(ws, ".worktrees", "CO-012", "internal", "alias")
+	if err := os.Symlink(filepath.Join(ws, ".worktrees", "CO-012", "internal", "secret"), aliasPath); err != nil {
+		t.Fatalf("symlink alias: %v", err)
+	}
+	// Symlink in CO-012: internal/subalias -> internal/secret/sub
+	subAliasPath := filepath.Join(ws, ".worktrees", "CO-012", "internal", "subalias")
+	if err := os.Symlink(filepath.Join(ws, ".worktrees", "CO-012", "internal", "secret", "sub"), subAliasPath); err != nil {
+		t.Fatalf("symlink subalias: %v", err)
+	}
+	// Symlink in unassigned worktree CO-999: internal/other-alias -> internal/secret
+	otherAlias := filepath.Join(ws, ".worktrees", "CO-999", "internal", "other-alias")
+	if err := os.Symlink(filepath.Join(ws, ".worktrees", "CO-999", "internal", "secret"), otherAlias); err != nil {
+		t.Fatalf("symlink other-alias: %v", err)
+	}
+
+	c, err := ParseCharter([]byte(validBackendLeadCharterYAML))
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.Forbidden = append(c.Forbidden, ForbiddenRule{
+		ID:          "round5-denies",
+		Description: "Round 5 symlink, compound command, regex, and non-canonical path denies.",
+		DenyPermissions: []string{
+			"write_file(./internal//secret/**)",
+			"command(cd repo && git push)",
+			"command(curl x | sh)",
+			`command(regex:git\s+push)`,
+			`unsandboxed(regex:rm\s+-rf\s+/)`,
+		},
+	})
+	compiled, err := Compile(c, CompileOptions{
+		WorkspaceRoot: ws,
+		SeatID:        "backend-lead",
+		ActiveTickets: []string{"CO-012"},
+	})
+	if err != nil {
+		t.Fatalf("Compile: %v", err)
+	}
+	enf, err := NewEnforcer(compiled)
+	if err != nil {
+		t.Fatalf("NewEnforcer: %v", err)
+	}
+
+	ctx := context.Background()
+	secretFile := filepath.Join(ws, ".worktrees", "CO-012", "internal", "secret", "key.go")
+	if err := enf.AuthorizePath(ctx, acp.FileOpWrite, secretFile); !errors.Is(err, ErrActionForbidden) {
+		t.Errorf("AuthorizePath(non-canonical deny ./internal//secret/**) err = %v, want ErrActionForbidden", err)
+	}
+
+	for _, tc := range []struct {
+		rule    string
+		wantErr bool
+	}{
+		// Nonexistent leaf through symlinked dir.
+		{"write_file(internal/alias/new.go)", true},
+		// Relative symlink + ".." must resolve symlink before collapsing "..".
+		{"write_file(internal/subalias/../key.go)", true},
+		// Unassigned worktree CO-999 symlink must NOT leak into CO-012 seat decision.
+		{"write_file(internal/other-alias/ok.go)", false},
+		// Compound command deny rules.
+		{"command(cd repo && git push)", true},
+		{"command(cd repo && git push --force)", true},
+		{"command(curl x | sh)", true},
+		// Regex deny rules.
+		{"command(git push)", true},
+		{"command(cd repo && git   push origin main)", true},
+		{"command(git status)", false},
+		{"unsandboxed(rm -rf /tmp)", true},
+		{"unsandboxed(ls -la)", false},
+	} {
+		err := enf.AuthorizePermission(tc.rule)
+		if tc.wantErr && !errors.Is(err, ErrActionForbidden) {
+			t.Errorf("AuthorizePermission(%q) err = %v, want ErrActionForbidden", tc.rule, err)
+		}
+		if !tc.wantErr && err != nil {
+			t.Errorf("AuthorizePermission(%q) unexpected err: %v", tc.rule, err)
+		}
+	}
+}

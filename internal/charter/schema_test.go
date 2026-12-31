@@ -728,3 +728,127 @@ func TestRound4SchemaZoneAndTerritoryValidation(t *testing.T) {
 		}
 	})
 }
+
+func TestRound5SchemaGlobContainmentAndParity(t *testing.T) {
+	t.Run("rejects permissions_allow glob widening beyond declared territory", func(t *testing.T) {
+		cases := []struct {
+			name  string
+			setup func(*Charter)
+		}{
+			{
+				name: "read docs/* widened to docs/**",
+				setup: func(c *Charter) {
+					c.Territory.ReadGlobs = []string{"docs/*"}
+					c.PermissionsAllow = []string{"read_file(docs/**)"}
+				},
+			},
+			{
+				name: "write internal/* widened to internal/**",
+				setup: func(c *Charter) {
+					c.Territory.WriteGlobs = []string{"internal/*"}
+					c.PermissionsAllow = []string{"write_file(internal/**)"}
+				},
+			},
+			{
+				name: "read docs/? widened to docs/*",
+				setup: func(c *Charter) {
+					c.Territory.ReadGlobs = []string{"docs/?"}
+					c.PermissionsAllow = []string{"read_file(docs/*)"}
+				},
+			},
+			{
+				name: "read .** does not cover internal/secret/**",
+				setup: func(c *Charter) {
+					c.Territory.ReadGlobs = []string{".**"}
+					c.PermissionsAllow = []string{"read_file(internal/secret/**)"}
+				},
+			},
+			{
+				name: "read **/*.* does not cover Makefile",
+				setup: func(c *Charter) {
+					c.Territory.ReadGlobs = []string{"**/*.*"}
+					c.PermissionsAllow = []string{"read_file(Makefile)"}
+				},
+			},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				c, err := ParseCharter([]byte(validBackendLeadCharterYAML))
+				if err != nil {
+					t.Fatal(err)
+				}
+				tc.setup(&c)
+				if err := c.Validate(); !errors.Is(err, ErrInvalidCharter) {
+					t.Fatalf("Validate(%s) err = %v, want ErrInvalidCharter", tc.name, err)
+				}
+			})
+		}
+	})
+
+	t.Run("accepts permissions_allow glob subset inside char class", func(t *testing.T) {
+		c, err := ParseCharter([]byte(validBackendLeadCharterYAML))
+		if err != nil {
+			t.Fatal(err)
+		}
+		c.Territory.ReadGlobs = []string{"docs/[ab]/**"}
+		c.PermissionsAllow = []string{"read_file(docs/[a]/**)"}
+		if err := c.Validate(); err != nil {
+			t.Fatalf("Validate(docs/[a]/** under docs/[ab]/**) unexpected err: %v", err)
+		}
+	})
+
+	t.Run("rejects worktree-prefixed territory read_globs and write_globs", func(t *testing.T) {
+		for _, tc := range []struct {
+			name  string
+			setup func(*Charter)
+		}{
+			{
+				name:  "read_globs .worktrees/CO-012/docs/**",
+				setup: func(c *Charter) { c.Territory.ReadGlobs = []string{".worktrees/CO-012/docs/**"} },
+			},
+			{
+				name:  "write_globs .worktrees/CO-012/internal/**",
+				setup: func(c *Charter) { c.Territory.WriteGlobs = []string{".worktrees/CO-012/internal/**"} },
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				c, err := ParseCharter([]byte(validBackendLeadCharterYAML))
+				if err != nil {
+					t.Fatal(err)
+				}
+				tc.setup(&c)
+				if err := c.Validate(); !errors.Is(err, ErrInvalidCharter) {
+					t.Fatalf("Validate(%s) err = %v, want ErrInvalidCharter", tc.name, err)
+				}
+			})
+		}
+	})
+
+	t.Run("ValidateDenyPermissionRule validates regex and file targets", func(t *testing.T) {
+		for _, bad := range []string{
+			`command(regex:[unclosed)`,
+			`unsandboxed(regex:(abc)`,
+			`command(regex:)`,
+			`write_file(../secret/**)`,
+			`write_file(/etc/passwd)`,
+			`write_file(C:\secret\**)`,
+			`read_file(~/secret/**)`,
+			`read_file(.)`,
+		} {
+			if err := ValidateDenyPermissionRule(bad); err == nil {
+				t.Errorf("ValidateDenyPermissionRule(%q) = nil, want error", bad)
+			}
+		}
+		for _, good := range []string{
+			`command(regex:git\s+push)`,
+			`unsandboxed(regex:rm\s+-rf)`,
+			`write_file(./internal/secret/**)`,
+			`write_file(internal//secret/**)`,
+			`write_file(internal\secret\**)`,
+		} {
+			if err := ValidateDenyPermissionRule(good); err != nil {
+				t.Errorf("ValidateDenyPermissionRule(%q) unexpected err: %v", good, err)
+			}
+		}
+	})
+}

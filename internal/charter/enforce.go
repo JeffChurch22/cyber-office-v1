@@ -6,6 +6,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"regexp"
 	"strings"
 
 	"github.com/jbrinkman/kairon/internal/acp"
@@ -16,6 +17,7 @@ type parsedDenyRule struct {
 	raw    string
 	action string
 	target string
+	re     *regexp.Regexp
 }
 
 // Enforcer enforces a compiled role charter in Go code:
@@ -30,6 +32,7 @@ type parsedDenyRule struct {
 type Enforcer struct {
 	role              string
 	workspaceRoot     string
+	assignedWorktrees []string
 	pathAuth          *territory.PathAuthorizer
 	allowedTools      map[string]bool
 	forbiddenTools    map[string]bool
@@ -76,10 +79,27 @@ func NewEnforcer(compiled *CompiledCharter) (*Enforcer, error) {
 		if !ok {
 			return nil, fmt.Errorf("%w: invalid denied permission rule %q", ErrInvalidCharter, raw)
 		}
+		var compiledRe *regexp.Regexp
+		if action == "command" || action == "unsandboxed" {
+			if pattern, isRegex := parseRegexDenyTarget(target); isRegex {
+				re, reErr := regexp.Compile(pattern)
+				if reErr != nil {
+					return nil, fmt.Errorf("%w: invalid regex in denied permission rule %q: %v", ErrInvalidCharter, raw, reErr)
+				}
+				compiledRe = re
+			}
+		} else if action == "read_file" || action == "write_file" {
+			normTarget, normErr := normalizeDenyFileTarget(target)
+			if normErr != nil {
+				return nil, fmt.Errorf("%w: invalid file target in denied permission rule %q: %v", ErrInvalidCharter, raw, normErr)
+			}
+			target = normTarget
+		}
 		deniedPerms = append(deniedPerms, parsedDenyRule{
 			raw:    trimmed,
 			action: action,
 			target: target,
+			re:     compiledRe,
 		})
 	}
 	wsRoot := compiled.TerritoryPolicy.WorkspaceRoot
@@ -90,10 +110,18 @@ func NewEnforcer(compiled *CompiledCharter) (*Enforcer, error) {
 		}
 		wsRoot = resolvedRoot
 	}
+	assignedWT, wtErr := resolveEffectiveWorktrees(compiled.TerritoryPolicy.Role, compiled.TerritoryPolicy.ActiveTickets, compiled.TerritoryPolicy.AllowedWorktrees)
+	if wtErr != nil {
+		return nil, fmt.Errorf("%w: %v", ErrInvalidCharter, wtErr)
+	}
+	if len(assignedWT) == 1 && assignedWT[0] == "*" {
+		assignedWT = nil
+	}
 
 	return &Enforcer{
 		role:              compiled.Role,
 		workspaceRoot:     wsRoot,
+		assignedWorktrees: assignedWT,
 		pathAuth:          pa,
 		allowedTools:      allowedTools,
 		forbiddenTools:    forbiddenTools,
@@ -250,7 +278,7 @@ func (e *Enforcer) AuthorizePermission(rule string) error {
 		if dr.action != action {
 			continue
 		}
-		if e.matchDenyPermissionTarget(dr.action, dr.target, target) {
+		if e.matchDenyPermissionRule(dr, target) {
 			return fmt.Errorf("%w: permission %q is denied by rule %q for role %q", ErrActionForbidden, trimmed, dr.raw, e.role)
 		}
 	}
@@ -354,8 +382,8 @@ func stripZonePrefix(slash string) (string, bool) {
 }
 
 func (e *Enforcer) permissionPathCandidates(reqTarget string) []string {
-	norm := strings.ReplaceAll(strings.TrimSpace(reqTarget), "\\", "/")
-	cleaned := strings.TrimPrefix(path.Clean(norm), "./")
+	rawNorm := strings.ReplaceAll(strings.TrimSpace(reqTarget), "\\", "/")
+	cleaned := strings.TrimPrefix(path.Clean(rawNorm), "./")
 	seen := make(map[string]bool)
 	var out []string
 	add := func(s string) {
@@ -374,12 +402,11 @@ func (e *Enforcer) permissionPathCandidates(reqTarget string) []string {
 	add(cleaned)
 
 	// Detect absolute paths (POSIX leading '/' or Windows drive prefix).
-	isAbs := filepath.IsAbs(reqTarget) || strings.HasPrefix(norm, "/") ||
-		(len(norm) >= 2 && ((norm[0] >= 'a' && norm[0] <= 'z') || (norm[0] >= 'A' && norm[0] <= 'Z')) && norm[1] == ':')
-	hasGlob := strings.ContainsAny(cleaned, "*?[]")
+	isAbs := filepath.IsAbs(reqTarget) || strings.HasPrefix(rawNorm, "/") || hasWindowsDrivePrefix(rawNorm)
+	hasGlob := strings.ContainsAny(rawNorm, "*?[]")
 
 	if isAbs {
-		target := filepath.FromSlash(norm)
+		target := filepath.FromSlash(rawNorm)
 		if !hasGlob {
 			if resolved, err := territory.ResolveRealPath(target); err == nil {
 				for _, cand := range e.relativePathCandidates(resolved) {
@@ -390,30 +417,25 @@ func (e *Enforcer) permissionPathCandidates(reqTarget string) []string {
 		for _, cand := range e.relativePathCandidates(target) {
 			add(cand)
 		}
-	} else if e.workspaceRoot != "" && !hasGlob && !strings.HasPrefix(cleaned, "..") {
-		// Check direct workspace-relative path (e.g. .worktrees/CO-012/internal/alias/key.go).
-		if resolved, err := territory.ResolveRealPath(filepath.Join(e.workspaceRoot, filepath.FromSlash(cleaned))); err == nil {
+	} else if e.workspaceRoot != "" && !hasGlob && rawNorm != "" {
+		// Concatenate raw without filepath.Join/path.Clean so symlinks followed by ".."
+		// are resolved left-to-right by territory.ResolveRealPath before collapsing "..".
+		rawRel := filepath.FromSlash(rawNorm)
+		directRaw := e.workspaceRoot + string(filepath.Separator) + rawRel
+		if resolved, err := territory.ResolveRealPath(directRaw); err == nil {
 			for _, cand := range e.relativePathCandidates(resolved) {
 				add(cand)
 			}
 		}
-		// Check inside active worktrees when request omits .worktrees/<wt>/ prefix
-		// (e.g. internal/alias/key.go where internal/alias is a symlink inside CO-012).
-		if _, hasZone := stripZonePrefix(cleaned); !hasZone {
-			wtDir := filepath.Join(e.workspaceRoot, ".worktrees")
-			if entries, err := os.ReadDir(wtDir); err == nil {
-				for _, ent := range entries {
-					if !ent.IsDir() {
-						continue
-					}
-					candidate := filepath.Join(wtDir, ent.Name(), filepath.FromSlash(cleaned))
-					if _, statErr := os.Lstat(candidate); statErr != nil {
-						continue
-					}
-					if resolved, rErr := territory.ResolveRealPath(candidate); rErr == nil {
-						for _, cand := range e.relativePathCandidates(resolved) {
-							add(cand)
-						}
+		// Check only assigned worktrees (never scan unassigned peer worktrees) when
+		// the request omits the .worktrees/<wt>/ prefix. Do not gate on os.Lstat so
+		// nonexistent leaf files through symlinked directories are still caught.
+		if _, hasZone := stripZonePrefix(cleaned); !hasZone && len(e.assignedWorktrees) > 0 {
+			for _, wt := range e.assignedWorktrees {
+				wtRaw := filepath.Join(e.workspaceRoot, ".worktrees", wt) + string(filepath.Separator) + rawRel
+				if resolved, rErr := territory.ResolveRealPath(wtRaw); rErr == nil {
+					for _, cand := range e.relativePathCandidates(resolved) {
+						add(cand)
 					}
 				}
 			}
@@ -422,13 +444,13 @@ func (e *Enforcer) permissionPathCandidates(reqTarget string) []string {
 	return out
 }
 
-func (e *Enforcer) matchDenyPermissionTarget(action, denyTarget, reqTarget string) bool {
-	if denyTarget == "*" {
+func (e *Enforcer) matchDenyPermissionRule(dr parsedDenyRule, reqTarget string) bool {
+	if dr.target == "*" {
 		return true
 	}
-	switch action {
+	switch dr.action {
 	case "read_file", "write_file":
-		normDeny := strings.TrimPrefix(path.Clean(strings.ReplaceAll(strings.TrimSpace(denyTarget), "\\", "/")), "./")
+		normDeny := dr.target
 		for _, cand := range e.permissionPathCandidates(reqTarget) {
 			if strings.EqualFold(normDeny, cand) || matchGlobCaseInsensitive(normDeny, cand) {
 				return true
@@ -436,9 +458,29 @@ func (e *Enforcer) matchDenyPermissionTarget(action, denyTarget, reqTarget strin
 		}
 		return false
 	case "command", "unsandboxed":
-		normDeny := normalizeCommandSegment(denyTarget)
+		if dr.re != nil {
+			trimmedReq := strings.TrimSpace(reqTarget)
+			collapsedReq := strings.Join(strings.Fields(trimmedReq), " ")
+			if dr.re.MatchString(trimmedReq) || dr.re.MatchString(collapsedReq) {
+				return true
+			}
+			for _, seg := range splitShellSegments(reqTarget) {
+				collapsedSeg := strings.Join(strings.Fields(seg), " ")
+				if dr.re.MatchString(seg) || dr.re.MatchString(collapsedSeg) {
+					return true
+				}
+			}
+			return false
+		}
+		normDeny := normalizeCommandSegment(dr.target)
 		if normDeny == "" {
 			return false
+		}
+		// Match against the full normalized request first so compound deny rules
+		// containing shell separators (e.g. "cd repo && git push") work.
+		normFullReq := normalizeCommandSegment(reqTarget)
+		if normFullReq == normDeny || strings.HasPrefix(normFullReq, normDeny+" ") {
+			return true
 		}
 		for _, seg := range splitShellSegments(reqTarget) {
 			normSeg := normalizeCommandSegment(seg)
@@ -448,9 +490,9 @@ func (e *Enforcer) matchDenyPermissionTarget(action, denyTarget, reqTarget strin
 		}
 		return false
 	case "read_url", "execute_url":
-		return matchURLDenyPrefix(denyTarget, reqTarget)
+		return matchURLDenyPrefix(dr.target, reqTarget)
 	default:
-		normDeny := normalizeCommandSegment(denyTarget)
+		normDeny := normalizeCommandSegment(dr.target)
 		normReq := normalizeCommandSegment(reqTarget)
 		return normReq == normDeny || strings.HasPrefix(normReq, normDeny+" ")
 	}

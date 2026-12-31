@@ -429,11 +429,12 @@ func anchorTerritoryGlob(worktrees []string, glob string) []string {
 	return out
 }
 
-func isRecursiveBlanketGlob(g string) bool {
-	return isBlanketGlob(g) && strings.Contains(g, "**")
-}
-
 func anchorForbiddenGlob(worktrees []string, seatID string, tRole territory.Role, fg string) []string {
+	if norm, err := normalizeDenyFileTarget(fg); err == nil {
+		fg = norm
+	} else {
+		fg = strings.TrimPrefix(path.Clean(strings.ReplaceAll(strings.TrimSpace(fg), "\\", "/")), "./")
+	}
 	if isWorkspaceZoneAnchored(fg) {
 		return []string{fg}
 	}

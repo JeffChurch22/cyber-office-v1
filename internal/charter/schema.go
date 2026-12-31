@@ -239,6 +239,9 @@ func (c Charter) Validate() error {
 		return err
 	}
 	for _, rg := range c.Territory.ReadGlobs {
+		if err := rejectWorktreePrefixedTerritoryGlob("territory.read_globs", rg); err != nil {
+			return err
+		}
 		if err := validateZonePath("territory.read_globs", rg, tRole); err != nil {
 			return err
 		}
@@ -247,6 +250,9 @@ func (c Charter) Validate() error {
 		return err
 	}
 	for _, wg := range c.Territory.WriteGlobs {
+		if err := rejectWorktreePrefixedTerritoryGlob("territory.write_globs", wg); err != nil {
+			return err
+		}
 		if err := validateZonePath("territory.write_globs", wg, tRole); err != nil {
 			return err
 		}
@@ -517,6 +523,92 @@ func isBlanketGlob(g string) bool {
 	return hasWildcard
 }
 
+// isRecursiveBlanketGlob returns true only for patterns that genuinely match
+// every relative path in a tree (e.g. "**", "**/**", "**/*"). Patterns with
+// dots (".**", "**/*.*"), single-char wildcards ("?"), or spaces are NOT
+// treated as match-all.
+func isRecursiveBlanketGlob(g string) bool {
+	norm := strings.TrimSpace(strings.ReplaceAll(g, "\\", "/"))
+	if norm == "" {
+		return false
+	}
+	parts := strings.Split(norm, "/")
+	collapsed := make([]string, 0, len(parts))
+	for _, seg := range parts {
+		if seg == "" {
+			return false
+		}
+		if seg == "**" && len(collapsed) > 0 && collapsed[len(collapsed)-1] == "**" {
+			continue
+		}
+		collapsed = append(collapsed, seg)
+	}
+	if len(collapsed) == 1 && collapsed[0] == "**" {
+		return true
+	}
+	if len(collapsed) == 2 && collapsed[0] == "**" && collapsed[1] == "*" {
+		return true
+	}
+	return false
+}
+
+// rejectWorktreePrefixedTerritoryGlob rejects .worktrees/... prefixes inside
+// territory.read_globs and territory.write_globs because internal/territory
+// matches those patterns against the stripped worktree-relative path.
+func rejectWorktreePrefixedTerritoryGlob(field, g string) error {
+	norm := strings.ToLower(strings.TrimSuffix(strings.ReplaceAll(strings.TrimSpace(g), "\\", "/"), "/"))
+	if norm == ".worktrees" || strings.HasPrefix(norm, ".worktrees/") {
+		return fmt.Errorf("%w: %s glob %q must be worktree-relative (omit the .worktrees/<wt>/ prefix)", ErrInvalidCharter, field, g)
+	}
+	return nil
+}
+
+// normalizeDenyFileTarget validates and canonicalizes a read_file/write_file
+// target inside a deny rule so schema validation, permissions.json emission,
+// and Go runtime enforcement share one exact representation.
+func normalizeDenyFileTarget(target string) (string, error) {
+	trimmed := strings.TrimSpace(target)
+	if trimmed == "" {
+		return "", errors.New("file path target must not be empty")
+	}
+	if hasControlChar(trimmed) {
+		return "", fmt.Errorf("file path target %q must not contain control characters or newlines", target)
+	}
+	if strings.ContainsAny(trimmed, "()") {
+		return "", fmt.Errorf("file path target %q must not contain parentheses", target)
+	}
+	if trimmed == "*" {
+		return "*", nil
+	}
+	norm := strings.ReplaceAll(trimmed, "\\", "/")
+	if norm == "~" || strings.HasPrefix(norm, "~/") {
+		return "", fmt.Errorf("file path target %q must not use home-directory prefix '~'", target)
+	}
+	if strings.HasPrefix(norm, "/") || hasWindowsDrivePrefix(norm) {
+		return "", fmt.Errorf("file path target %q must be relative (not absolute)", target)
+	}
+	cleaned := path.Clean(norm)
+	cleaned = strings.TrimPrefix(cleaned, "./")
+	if cleaned == "" || cleaned == "." {
+		return "", fmt.Errorf("file path target %q must not resolve to '.' (use '*' to deny all)", target)
+	}
+	if cleaned == ".." || strings.HasPrefix(cleaned, "../") {
+		return "", fmt.Errorf("file path target %q must not traverse above root with '..'", target)
+	}
+	return cleaned, nil
+}
+
+func hasWindowsDrivePrefix(s string) bool {
+	return len(s) >= 2 && ((s[0] >= 'a' && s[0] <= 'z') || (s[0] >= 'A' && s[0] <= 'Z')) && s[1] == ':'
+}
+
+func parseRegexDenyTarget(target string) (pattern string, isRegex bool) {
+	if len(target) >= len("regex:") && strings.EqualFold(target[:len("regex:")], "regex:") {
+		return target[len("regex:"):], true
+	}
+	return "", false
+}
+
 // ValidateDenyPermissionRule checks that rule is a syntactically valid agy
 // permissions.deny entry in action(target) form. Unlike allow rules, deny rules
 // may use wildcards such as write_file(*) or command(*) because broader denials
@@ -542,13 +634,23 @@ func ValidateDenyPermissionRule(rule string) error {
 		return fmt.Errorf("deny permission rule %q must have a non-empty target", trimmed)
 	}
 	if action == "read_file" || action == "write_file" {
-		if strings.ContainsAny(target, "()") {
-			return fmt.Errorf("deny permission rule %q must not contain parentheses in file path target", trimmed)
+		if _, err := normalizeDenyFileTarget(target); err != nil {
+			return fmt.Errorf("deny permission rule %q: %w", trimmed, err)
 		}
 		return nil
 	}
 	if !hasBalancedParens(target) {
 		return fmt.Errorf("deny permission rule %q has unbalanced parentheses in target", trimmed)
+	}
+	if action == "command" || action == "unsandboxed" {
+		if pattern, isRegex := parseRegexDenyTarget(target); isRegex {
+			if pattern == "" {
+				return fmt.Errorf("deny permission rule %q must have a non-empty regex pattern", trimmed)
+			}
+			if _, err := regexp.Compile(pattern); err != nil {
+				return fmt.Errorf("deny permission rule %q has invalid regex %q: %v", trimmed, pattern, err)
+			}
+		}
 	}
 	return nil
 }
@@ -696,14 +798,282 @@ func isCoveredByAnyGlob(candidate string, patterns []string) bool {
 	normCand := strings.ReplaceAll(strings.TrimSpace(candidate), "\\", "/")
 	for _, pat := range patterns {
 		normPat := strings.ReplaceAll(strings.TrimSpace(pat), "\\", "/")
-		if strings.EqualFold(normPat, normCand) || matchGlobCaseInsensitive(normPat, normCand) {
-			return true
-		}
-		if isBlanketGlob(normPat) && strings.Contains(normPat, "**") {
+		if globCovers(normPat, normCand) {
 			return true
 		}
 	}
 	return false
+}
+
+// globCovers reports whether every path matched by candidate glob cand is also
+// matched by pattern glob pat (case-insensitive, slash-separated). It is
+// strictly conservative: if containment cannot be proven, it returns false so
+// permissions_allow can never widen access past declared territory.
+func globCovers(pat, cand string) bool {
+	if pat == "" || cand == "" {
+		return false
+	}
+	pat = strings.ToLower(pat)
+	cand = strings.ToLower(cand)
+	if pat == cand || isRecursiveBlanketGlob(pat) {
+		return true
+	}
+	if !strings.ContainsAny(cand, "*?[]") {
+		return matchGlobCaseInsensitive(pat, cand)
+	}
+
+	pSegs := collapseDoubleStarSegments(strings.Split(pat, "/"))
+	cSegs := collapseDoubleStarSegments(strings.Split(cand, "/"))
+
+	m := len(pSegs)
+	n := len(cSegs)
+	prev := make([]bool, n+1)
+	curr := make([]bool, n+1)
+	prev[0] = true
+
+	for i := 1; i <= m; i++ {
+		pSeg := pSegs[i-1]
+		isTrailingDoubleStar := pSeg == "**" && i == m
+
+		curr[0] = false
+		if pSeg == "**" && !isTrailingDoubleStar {
+			curr[0] = prev[0]
+		}
+
+		for j := 1; j <= n; j++ {
+			cSeg := cSegs[j-1]
+			if pSeg == "**" {
+				if isTrailingDoubleStar {
+					// Trailing "**" in pat matches 1+ candidate segments (including "**").
+					curr[j] = prev[j-1] || curr[j-1]
+				} else {
+					curr[j] = prev[j] || curr[j-1]
+				}
+				continue
+			}
+			if cSeg == "**" {
+				// Non-"**" pattern segment can never cover recursive "**".
+				curr[j] = false
+				continue
+			}
+			curr[j] = prev[j-1] && segmentGlobCovers(pSeg, cSeg)
+		}
+
+		prev, curr = curr, prev
+		for j := range curr {
+			curr[j] = false
+		}
+	}
+	return prev[n]
+}
+
+func collapseDoubleStarSegments(raw []string) []string {
+	out := make([]string, 0, len(raw))
+	for _, seg := range raw {
+		if seg == "**" && len(out) > 0 && out[len(out)-1] == "**" {
+			continue
+		}
+		out = append(out, seg)
+	}
+	return out
+}
+
+type globAtomKind uint8
+
+const (
+	atomLiteral globAtomKind = iota
+	atomAnyChar
+	atomStar
+	atomClass
+)
+
+type globAtom struct {
+	kind    globAtomKind
+	ch      rune
+	raw     string
+	negated bool
+	chars   []rune // expanded finite rune set for non-negated classes
+}
+
+// tokenizeSegmentGlob parses a single slash-free glob segment into atoms.
+// Returns ok=false on malformed syntax (e.g. unclosed '[' or dangling '\').
+func tokenizeSegmentGlob(s string) ([]globAtom, bool) {
+	runes := []rune(s)
+	atoms := make([]globAtom, 0, len(runes))
+	for i := 0; i < len(runes); i++ {
+		r := runes[i]
+		switch r {
+		case '*':
+			if len(atoms) > 0 && atoms[len(atoms)-1].kind == atomStar {
+				continue
+			}
+			atoms = append(atoms, globAtom{kind: atomStar})
+		case '?':
+			atoms = append(atoms, globAtom{kind: atomAnyChar})
+		case '\\':
+			if i+1 >= len(runes) {
+				return nil, false
+			}
+			i++
+			atoms = append(atoms, globAtom{kind: atomLiteral, ch: runes[i]})
+		case '[':
+			start := i
+			i++
+			if i >= len(runes) {
+				return nil, false
+			}
+			neg := false
+			if runes[i] == '^' || runes[i] == '!' {
+				neg = true
+				i++
+			}
+			var chars []rune
+			closed := false
+			first := true
+			for i < len(runes) {
+				c := runes[i]
+				if c == ']' && !first {
+					closed = true
+					break
+				}
+				first = false
+				if c == '\\' {
+					if i+1 >= len(runes) {
+						return nil, false
+					}
+					i++
+					c = runes[i]
+				}
+				if i+2 < len(runes) && runes[i+1] == '-' && runes[i+2] != ']' {
+					hi := runes[i+2]
+					if hi == '\\' {
+						if i+3 >= len(runes) {
+							return nil, false
+						}
+						hi = runes[i+3]
+						i += 3
+					} else {
+						i += 2
+					}
+					if hi < c || hi-c > 256 {
+						// Too large or invalid range: keep conservative.
+						return nil, false
+					}
+					for rr := c; rr <= hi; rr++ {
+						chars = append(chars, rr)
+					}
+				} else {
+					chars = append(chars, c)
+				}
+				i++
+			}
+			if !closed {
+				return nil, false
+			}
+			atoms = append(atoms, globAtom{
+				kind:    atomClass,
+				raw:     string(runes[start : i+1]),
+				negated: neg,
+				chars:   chars,
+			})
+		default:
+			atoms = append(atoms, globAtom{kind: atomLiteral, ch: r})
+		}
+	}
+	return atoms, true
+}
+
+func (a globAtom) matchesRune(r rune) bool {
+	switch a.kind {
+	case atomLiteral:
+		return a.ch == r
+	case atomAnyChar:
+		return true
+	case atomClass:
+		for _, c := range a.chars {
+			if c == r {
+				return !a.negated
+			}
+		}
+		return a.negated
+	default:
+		return false
+	}
+}
+
+// segmentGlobCovers reports whether every segment string matched by cSeg is
+// also matched by pSeg (both already lowercased, slash-free).
+func segmentGlobCovers(pSeg, cSeg string) bool {
+	if pSeg == cSeg || pSeg == "*" {
+		return true
+	}
+	if !strings.ContainsAny(cSeg, "*?[]") {
+		matched, err := path.Match(pSeg, cSeg)
+		return err == nil && matched
+	}
+	pAtoms, ok := tokenizeSegmentGlob(pSeg)
+	if !ok {
+		return false
+	}
+	cAtoms, ok := tokenizeSegmentGlob(cSeg)
+	if !ok {
+		return false
+	}
+	memo := make(map[[2]int]bool)
+	var covers func(pi, ci int) bool
+	covers = func(pi, ci int) bool {
+		key := [2]int{pi, ci}
+		if v, seen := memo[key]; seen {
+			return v
+		}
+		var res bool
+		switch {
+		case pi == len(pAtoms) && ci == len(cAtoms):
+			res = true
+		case pi == len(pAtoms):
+			res = false
+		case pAtoms[pi].kind == atomStar:
+			// "*" can match zero candidate atoms or consume one candidate atom.
+			res = covers(pi+1, ci) || (ci < len(cAtoms) && covers(pi, ci+1))
+		case ci == len(cAtoms):
+			res = false
+		default:
+			pa := pAtoms[pi]
+			ca := cAtoms[ci]
+			switch ca.kind {
+			case atomStar:
+				// Candidate "*" can only be covered by pattern "*" (handled above).
+				res = false
+			case atomAnyChar:
+				if pa.kind == atomAnyChar {
+					res = covers(pi+1, ci+1)
+				}
+			case atomLiteral:
+				if pa.matchesRune(ca.ch) {
+					res = covers(pi+1, ci+1)
+				}
+			case atomClass:
+				if ca.negated {
+					// Negated class in candidate matches arbitrary runes; only "*" covers it safely.
+					res = false
+				} else {
+					allMatch := len(ca.chars) > 0
+					for _, r := range ca.chars {
+						if !pa.matchesRune(r) {
+							allMatch = false
+							break
+						}
+					}
+					if allMatch {
+						res = covers(pi+1, ci+1)
+					}
+				}
+			}
+		}
+		memo[key] = res
+		return res
+	}
+	return covers(0, 0)
 }
 
 func findCoveringForbiddenGlob(candidate string, forbidden []string) (string, bool) {

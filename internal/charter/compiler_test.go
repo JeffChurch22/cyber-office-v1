@@ -531,3 +531,71 @@ func TestRound4CompilerZoneParityAndDenies(t *testing.T) {
 		}
 	})
 }
+
+func TestRound5CompilerParityAndBlanketGlobs(t *testing.T) {
+	t.Run("dotted recursive globs are not widened to full worktree **", func(t *testing.T) {
+		c, err := ParseCharter([]byte(validBackendLeadCharterYAML))
+		if err != nil {
+			t.Fatal(err)
+		}
+		c.Territory.ReadGlobs = []string{".**", "**/*.*"}
+		compiled, err := Compile(c, CompileOptions{
+			WorkspaceRoot: t.TempDir(),
+			SeatID:        "backend-lead",
+			ActiveTickets: []string{"CO-012"},
+		})
+		if err != nil {
+			t.Fatalf("Compile: %v", err)
+		}
+		allow := compiled.Permissions.Permissions.Allow
+		if slices.Contains(allow, "read_file(.worktrees/CO-012/**)") {
+			t.Errorf("permissions.allow %v widened dotted glob to .worktrees/CO-012/**", allow)
+		}
+		for _, want := range []string{"read_file(.worktrees/CO-012/.**)", "read_file(.worktrees/CO-012/**/*.*)"} {
+			if !slices.Contains(allow, want) {
+				t.Errorf("permissions.allow %v missing %q", allow, want)
+			}
+		}
+	})
+
+	t.Run("deny file targets are canonicalized before anchoring", func(t *testing.T) {
+		c, err := ParseCharter([]byte(validBackendLeadCharterYAML))
+		if err != nil {
+			t.Fatal(err)
+		}
+		c.Forbidden = append(c.Forbidden, ForbiddenRule{
+			ID:          "non-canonical-denies",
+			Description: "Non-canonical file deny targets must normalize cleanly.",
+			DenyPermissions: []string{
+				`write_file(internal\secret\**)`,
+				`read_file(./docs//private/**)`,
+			},
+		})
+		compiled, err := Compile(c, CompileOptions{
+			WorkspaceRoot: t.TempDir(),
+			SeatID:        "backend-lead",
+			ActiveTickets: []string{"CO-012"},
+		})
+		if err != nil {
+			t.Fatalf("Compile: %v", err)
+		}
+		deny := compiled.Permissions.Permissions.Deny
+		for _, want := range []string{
+			"write_file(internal/secret/**)",
+			"write_file(.worktrees/CO-012/internal/secret/**)",
+			"write_file(.office/desks/backend-lead/internal/secret/**)",
+			"read_file(docs/private/**)",
+			"read_file(.worktrees/CO-012/docs/private/**)",
+			"read_file(.office/desks/backend-lead/docs/private/**)",
+		} {
+			if !slices.Contains(deny, want) {
+				t.Errorf("permissions.deny %v missing canonical rule %q", deny, want)
+			}
+		}
+		for _, rule := range deny {
+			if strings.Contains(rule, `\`) || strings.Contains(rule, "./") || strings.Contains(rule, "//") {
+				t.Errorf("permissions.deny contains non-canonical rule %q", rule)
+			}
+		}
+	})
+}
