@@ -466,6 +466,12 @@ func (m *ContractorManager) RevokeOnClose(ctx context.Context, ticketID string) 
 			continue
 		}
 		if g.WorktreePath == "" {
+			// Recover revoked pending-only grants whose close crashed before
+			// contractor.access_revoked, but exclude setup-rollback grants that
+			// never belonged to a ticket close.
+			if g.Status == store.ContractorGrantRevoked && !closeState.SetupFailed[g.ID] && !closeState.Finalized[g.ID] {
+				unfinalizedGrants = append(unfinalizedGrants, allGrants[i])
+			}
 			continue
 		}
 		if g.ArchivePath == "" {
@@ -492,6 +498,11 @@ func (m *ContractorManager) RevokeOnClose(ctx context.Context, ticketID string) 
 			if !superseded[i] {
 				unarchivedWithWT = append(unarchivedWithWT, g)
 				latestUnarchivedGrant = &allGrants[i]
+				// Recover unfinalized owners into eventGrantIDs even if the worktree
+				// is already missing on disk; addArchiveGrant remains gated on exists.
+				if !closeState.Finalized[g.ID] {
+					unfinalizedGrants = append(unfinalizedGrants, allGrants[i])
+				}
 			}
 			continue
 		}
@@ -682,10 +693,14 @@ func (m *ContractorManager) RevokeOnClose(ctx context.Context, ticketID string) 
 			result.ArchivePath = recoveredArchiveAbs
 			result.ArchiveRelPath = recoveredArchiveRel
 		} else if len(unfinalizedGrants) > 0 {
-			last := unfinalizedGrants[len(unfinalizedGrants)-1]
-			eventArchiveRel = last.ArchivePath
-			result.ArchiveRelPath = last.ArchivePath
-			result.ArchivePath = filepath.Join(m.workspaceRoot, filepath.FromSlash(last.ArchivePath))
+			for i := len(unfinalizedGrants) - 1; i >= 0; i-- {
+				if unfinalizedGrants[i].ArchivePath != "" {
+					eventArchiveRel = unfinalizedGrants[i].ArchivePath
+					result.ArchiveRelPath = eventArchiveRel
+					result.ArchivePath = filepath.Join(m.workspaceRoot, filepath.FromSlash(eventArchiveRel))
+					break
+				}
+			}
 			for _, g := range unfinalizedGrants {
 				if closeState.WorktreeRemoved[g.ID] {
 					result.WorktreeRemoved = true

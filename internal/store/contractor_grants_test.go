@@ -400,3 +400,45 @@ func TestRevokeContractorGrantByID_ReconcilesSeatStatus(t *testing.T) {
 		t.Fatalf("seat after revoking cg-a = (%+v, %v), want idle", seatIdle, err)
 	}
 }
+
+func TestContractorCloseStateForTicket_HarvestsWorktreeRemovedFromCleanupErrorEvent(t *testing.T) {
+	ctx := context.Background()
+	st, _ := openTestStore(t)
+
+	if _, err := st.UpsertSeat(ctx, Seat{ID: "audio-1", Role: "audio", Kind: "contractor", Status: "idle"}, "boss"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.CreateTicket(ctx, Ticket{ID: "CO-010", Title: "CO-010"}, "boss"); err != nil {
+		t.Fatal(err)
+	}
+	exp := time.Now().UTC().Add(time.Hour).Truncate(time.Microsecond)
+	if _, err := st.CreateContractorGrant(ctx, ContractorGrant{
+		ID: "cg-err", ContractorID: "audio-1", TicketID: "CO-010", TokenHash: "h-err",
+		ScopeGlobs: []string{"assets/**"}, ApprovedBy: "boss", Status: ContractorGrantActive,
+		WorktreePath: ".worktrees/contractor-CO-010", ExpiresAt: exp,
+	}, "boss"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.RevokeContractorGrantsForTicket(ctx, "CO-010", "system"); err != nil {
+		t.Fatal(err)
+	}
+	// Simulate worktree removal succeeding while RecordContractorWorktreeRemoved failed,
+	// so contractor.access_revoked records worktree_removed=true alongside cleanup_error.
+	if _, err := st.FinalizeContractorRevocationWithEvent(
+		ctx, "CO-010", []string{"cg-err"}, []string{"cg-err"}, []string{"audio-1"},
+		".office/archives/contractor-CO-010-test-cg-err.zip", true, "record worktree removed failed", "system",
+	); err != nil {
+		t.Fatal(err)
+	}
+
+	state, err := st.ContractorCloseStateForTicket(ctx, "CO-010")
+	if err != nil {
+		t.Fatalf("ContractorCloseStateForTicket: %v", err)
+	}
+	if state.Finalized["cg-err"] {
+		t.Fatalf("Finalized[cg-err] = true, want false when cleanup_error is non-empty")
+	}
+	if !state.WorktreeRemoved["cg-err"] {
+		t.Fatalf("WorktreeRemoved[cg-err] = false, want true harvested from cleanup-error event")
+	}
+}

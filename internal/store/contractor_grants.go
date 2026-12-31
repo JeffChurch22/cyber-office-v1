@@ -680,15 +680,19 @@ func (s *Store) expireDueGrantsForTicketListTx(ctx context.Context, tx *sql.Tx, 
 }
 
 // ContractorCloseState summarizes prior contractor.access_revoked events for a
-// ticket so RevokeOnClose retries can detect missing finalization and distinguish
-// a delete-retry from a brand-new leftover worktree.
+// ticket so RevokeOnClose retries can detect missing finalization, distinguish
+// a delete-retry from a brand-new leftover worktree, and skip grants rolled
+// back by worktree_setup_failed.
 type ContractorCloseState struct {
 	Finalized       map[string]bool
 	WorktreeRemoved map[string]bool
+	SetupFailed     map[string]bool
 }
 
 // ContractorCloseStateForTicket returns the grant IDs already finalized by a
-// clean (cleanup_error-absent) contractor.access_revoked event for ticketID.
+// clean (cleanup_error-absent) contractor.access_revoked event for ticketID,
+// worktree-removed grants (including cleanup-error events that already deleted
+// the folder), and grants rolled back due to worktree_setup_failed.
 func (s *Store) ContractorCloseStateForTicket(ctx context.Context, ticketID string) (ContractorCloseState, error) {
 	if strings.TrimSpace(ticketID) == "" {
 		return ContractorCloseState{}, fmt.Errorf("%w: ticket_id is required", ErrInvalidInput)
@@ -696,11 +700,12 @@ func (s *Store) ContractorCloseStateForTicket(ctx context.Context, ticketID stri
 	state := ContractorCloseState{
 		Finalized:       make(map[string]bool),
 		WorktreeRemoved: make(map[string]bool),
+		SetupFailed:     make(map[string]bool),
 	}
 	rows, err := s.readDB.QueryContext(
 		ctx,
 		`SELECT event_type, payload FROM events
-		 WHERE event_type IN ('contractor.access_revoked', 'contractor.worktree_removed')
+		 WHERE event_type IN ('contractor.access_revoked', 'contractor.worktree_removed', 'contractor.grant_revoked')
 		   AND entity_type = 'ticket' AND entity_id = ?
 		 ORDER BY seq ASC`,
 		ticketID,
@@ -719,6 +724,7 @@ func (s *Store) ContractorCloseStateForTicket(ctx context.Context, ticketID stri
 			GrantIDs        []string `json:"grant_ids"`
 			WorktreeRemoved bool     `json:"worktree_removed"`
 			CleanupError    string   `json:"cleanup_error"`
+			Reason          string   `json:"reason"`
 		}
 		if err := json.Unmarshal([]byte(raw), &payload); err != nil {
 			return state, fmt.Errorf("store: decode contractor close state payload for %q: %w", ticketID, err)
@@ -731,16 +737,29 @@ func (s *Store) ContractorCloseStateForTicket(ctx context.Context, ticketID stri
 			}
 			continue
 		}
-		if strings.TrimSpace(payload.CleanupError) != "" {
+		if eventType == "contractor.grant_revoked" {
+			if payload.Reason == "worktree_setup_failed" {
+				for _, gid := range payload.GrantIDs {
+					if gid != "" {
+						state.SetupFailed[gid] = true
+					}
+				}
+			}
 			continue
 		}
+		hasCleanupErr := strings.TrimSpace(payload.CleanupError) != ""
 		for _, gid := range payload.GrantIDs {
 			if gid == "" {
 				continue
 			}
-			state.Finalized[gid] = true
+			// Preserve worktree_removed=true even on cleanup-error events (for example
+			// when RecordContractorWorktreeRemoved failed after deletion) while leaving
+			// the grant unfinalized so a retry still completes cleanly.
 			if payload.WorktreeRemoved {
 				state.WorktreeRemoved[gid] = true
+			}
+			if !hasCleanupErr {
+				state.Finalized[gid] = true
 			}
 		}
 	}
