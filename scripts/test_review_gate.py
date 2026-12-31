@@ -256,6 +256,7 @@ class ReviewGateTests(unittest.TestCase):
             (vdir / "pr51_pass.json").write_text(
                 json.dumps({
                     "head_sha": self.sha,
+                    "repo": "JeffChurch22/cyber-office-v1",
                     "pr_number": 51,
                     "verdict": "PASS",
                     "reviewer": "co-qa[bot]",
@@ -264,8 +265,173 @@ class ReviewGateTests(unittest.TestCase):
                 encoding="utf-8",
             )
             verdicts = rg.load_qa_verdicts(vdir)
-            self.assertFalse(verdicts[(50, self.sha)])
-            self.assertTrue(verdicts[(51, self.sha)])
+            self.assertFalse(verdicts[("jeffchurch22/cyber-office-v1", 50, self.sha)])
+            self.assertTrue(verdicts[("jeffchurch22/cyber-office-v1", 51, self.sha)])
+
+    def test_non_required_reviewer_changes_requested_on_old_sha_still_blocks_merge(self) -> None:
+        reviews = [
+            make_review("JeffChurch22", "CHANGES_REQUESTED", self.old_sha, self.pushed - timedelta(hours=1), 1),
+            make_review("griffin-cyber-office[bot]", "APPROVED", self.sha, self.pushed + timedelta(minutes=10), 2),
+            make_review("shaggy-cyber-office[bot]", "APPROVED", self.sha, self.pushed + timedelta(minutes=15), 3),
+        ]
+        res = rg.evaluate_pr_state(
+            50, self.sha, self.pushed, reviews, now=self.pushed + timedelta(minutes=30), qa_passed=True, writeup_posted=True
+        )
+        self.assertEqual(res["state"], "READY_TO_FIX")
+        self.assertEqual(res["blocking_reviewers"], ["JeffChurch22"])
+
+        # Cleared once Jeff approves the new head.
+        reviews_approved = [
+            *reviews,
+            make_review("JeffChurch22", "APPROVED", self.sha, self.pushed + timedelta(minutes=20), 4),
+        ]
+        res_ok = rg.evaluate_pr_state(
+            50, self.sha, self.pushed, reviews_approved, now=self.pushed + timedelta(minutes=30), qa_passed=True, writeup_posted=True
+        )
+        self.assertEqual(res_ok["state"], "READY_TO_MERGE")
+        self.assertEqual(res_ok["blocking_reviewers"], [])
+
+    def test_load_qa_verdicts_rejects_wrong_repo_host_and_future_timestamp(self) -> None:
+        now = datetime(2026, 12, 31, 8, 30, tzinfo=timezone.utc)
+        with tempfile.TemporaryDirectory() as tmp:
+            vdir = Path(tmp)
+            # Wrong repo with same PR number and SHA
+            (vdir / "wrong_repo.json").write_text(
+                json.dumps({
+                    "head_sha": self.sha,
+                    "pr_url": "https://github.com/org/repo-a/pull/50",
+                    "verdict": "PASS",
+                    "reviewer": "co-qa[bot]",
+                    "reviewed_at": "2026-12-31T08:00:00Z",
+                }),
+                encoding="utf-8",
+            )
+            # Spoofed host with matching owner/repo path
+            (vdir / "evil_host.json").write_text(
+                json.dumps({
+                    "head_sha": self.sha,
+                    "pr_url": "https://evil.example/JeffChurch22/cyber-office-v1/pull/50",
+                    "verdict": "PASS",
+                    "reviewer": "co-qa[bot]",
+                    "reviewed_at": "2026-12-31T08:00:00Z",
+                }),
+                encoding="utf-8",
+            )
+            # Missing repo identity altogether
+            (vdir / "no_repo.json").write_text(
+                json.dumps({
+                    "head_sha": self.sha,
+                    "pr_number": 50,
+                    "verdict": "PASS",
+                    "reviewer": "co-qa[bot]",
+                    "reviewed_at": "2026-12-31T08:00:00Z",
+                }),
+                encoding="utf-8",
+            )
+            # Real FAIL for target repo
+            (vdir / "real_fail.json").write_text(
+                json.dumps({
+                    "head_sha": self.sha,
+                    "pr_url": "https://github.com/JeffChurch22/cyber-office-v1/pull/50",
+                    "verdict": "FAIL",
+                    "reviewer": "co-qa-verifier[bot]",
+                    "reviewed_at": "2026-12-31T08:10:00Z",
+                }),
+                encoding="utf-8",
+            )
+            # Future-dated PASS (2099) must NOT override the real FAIL
+            (vdir / "future_pass.json").write_text(
+                json.dumps({
+                    "head_sha": self.sha,
+                    "pr_url": "https://github.com/JeffChurch22/cyber-office-v1/pull/50",
+                    "verdict": "PASS",
+                    "reviewer": "co-qa-verifier[bot]",
+                    "reviewed_at": "2099-01-01T00:00:00Z",
+                }),
+                encoding="utf-8",
+            )
+            verdicts = rg.load_qa_verdicts_detailed(vdir, repo="JeffChurch22/cyber-office-v1", now=now)
+            key = ("jeffchurch22/cyber-office-v1", 50, self.sha)
+            self.assertIn(key, verdicts)
+            self.assertEqual(verdicts[key]["verdict"], "FAIL")
+            self.assertEqual(verdicts[key]["reviewer"], "co-qa-verifier[bot]")
+            self.assertNotIn(("org/repo-a", 50, self.sha), verdicts)
+
+    def test_run_check_persists_first_seen_before_broker_fetches_and_isolates_pr_errors(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            state_file = Path(tmp) / "alerts.json"
+            args = argparse.Namespace(
+                repo="JeffChurch22/cyber-office-v1",
+                broker="fake",
+                seat="co-boss",
+                verdicts_dir=str(Path(tmp) / "verdicts"),
+                state_file=str(state_file),
+                max_loops=10,
+                stale_minutes=120,
+                notify_pr=False,
+                json=True,
+            )
+            pulls = [
+                {"number": 1, "head": {"sha": "sha1"}, "base": {"ref": "main"}, "draft": False, "user": {"login": "co-backend-lead[bot]"}, "title": "PR1", "html_url": ""},
+                {"number": 2, "head": {"sha": "sha2"}, "base": {"ref": "main"}, "draft": False, "user": {"login": "co-frontend-lead[bot]"}, "title": "PR2", "html_url": ""},
+            ]
+
+            def fake_paginated(_broker, _seat, endpoint):
+                if endpoint.endswith("/pulls?state=open"):
+                    return pulls
+                if "/pulls/1/reviews" in endpoint:
+                    # Verify first_seen for PR #1 was already persisted BEFORE this fetch.
+                    _, seen_mid = rg.load_gate_state(state_file)
+                    self.assertIn(f"{args.repo}#1:sha1", seen_mid)
+                    raise RuntimeError("transient network failure on PR #1")
+                return []
+
+            with (
+                mock.patch.object(rg, "broker_api_get_paginated", side_effect=fake_paginated),
+                mock.patch.object(rg, "fetch_unresolved_threads", return_value=0),
+            ):
+                rc = rg.run_check(args)
+            self.assertEqual(rc, 0)
+            _, first_seen = rg.load_gate_state(state_file)
+            self.assertIn(f"{args.repo}#1:sha1", first_seen)
+            self.assertIn(f"{args.repo}#2:sha2", first_seen)
+
+    def test_writeup_requires_full_sha_markdown_headings_and_excludes_boss(self) -> None:
+        short_only = [make_comment(valid_writeup_body(self.sha[:7]))]
+        self.assertFalse(rg.has_results_writeup(short_only, head_sha=self.sha, allowed_authors=rg.ALLOWED_WRITEUP_AUTHORS))
+
+        inline_placeholder = [
+            make_comment(f"## Results Write-Up\nNot for {self.sha} yet. changes, review found, test results pending.")
+        ]
+        self.assertFalse(rg.has_results_writeup(inline_placeholder, head_sha=self.sha, allowed_authors=rg.ALLOWED_WRITEUP_AUTHORS))
+
+        boss_comment = [make_comment(valid_writeup_body(self.sha), login="co-boss[bot]")]
+        self.assertFalse(rg.has_results_writeup(boss_comment, head_sha=self.sha, allowed_authors=rg.ALLOWED_WRITEUP_AUTHORS))
+
+        lead_comment = [make_comment(valid_writeup_body(self.sha), login="co-backend-lead[bot]")]
+        self.assertTrue(rg.has_results_writeup(lead_comment, head_sha=self.sha, allowed_authors=rg.ALLOWED_WRITEUP_AUTHORS))
+
+    def test_fetch_unresolved_threads_raises_runtime_error_on_null_pull_request(self) -> None:
+        with mock.patch.object(rg, "broker_api_post", return_value={"data": {"repository": {"pullRequest": None}}}):
+            with self.assertRaises(RuntimeError):
+                rg.fetch_unresolved_threads(Path("b"), "co-boss", "JeffChurch22/cyber-office-v1", 50)
+
+    def test_explicit_qa_fail_under_loop_cap_returns_ready_to_fix(self) -> None:
+        reviews = [
+            make_review("griffin-cyber-office[bot]", "APPROVED", self.sha, self.pushed + timedelta(minutes=10), 1),
+            make_review("shaggy-cyber-office[bot]", "APPROVED", self.sha, self.pushed + timedelta(minutes=15), 2),
+        ]
+        res = rg.evaluate_pr_state(
+            50, self.sha, self.pushed, reviews, now=self.pushed + timedelta(minutes=30), qa_passed=False, qa_failed=True, writeup_posted=True, loop_count=3
+        )
+        self.assertEqual(res["state"], "READY_TO_FIX")
+
+    def test_save_gate_state_is_atomic(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            state_file = Path(tmp) / "alerts.json"
+            rg.save_gate_state(state_file, {"k1"}, {"k1": "2026-12-31T00:00:00Z"})
+            self.assertTrue(state_file.is_file())
+            self.assertEqual([p.name for p in Path(tmp).iterdir()], ["alerts.json"])
 
     def test_count_fix_loops_excludes_human_resets_after_jeff_and_counts_qa_fails(self) -> None:
         base = datetime(2026, 12, 29, 10, 0, tzinfo=timezone.utc)
