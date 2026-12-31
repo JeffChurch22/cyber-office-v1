@@ -1171,7 +1171,9 @@ func TestSuccession_RollbackRestoresPredecessorMetadataAfterPartialWrite(t *test
 
 	// Simulate rollback after writeArchiveChatMetadataInRoot returned (preservedName, false, err)
 	// following a partial/failed write to chat_metadata.json.
-	svc.rollbackArchiveMove(deskAbs, archiveAbs, stagingDeskAbs, true, preservedName, false)
+	if err := svc.rollbackArchiveMove("backend-lead", deskAbs, archiveAbs, stagingDeskAbs, true, preservedName, false); err != nil {
+		t.Fatalf("rollbackArchiveMove: %v", err)
+	}
 
 	got, err := os.ReadFile(filepath.Join(deskAbs, chatMetadataFilename))
 	if err != nil {
@@ -1353,5 +1355,244 @@ func TestSuccession_RejectsConInConOutReservedNames(t *testing.T) {
 		if _, err := normalizeRelativePath("references/"+bad, false); !errors.Is(err, ErrUnsafePath) {
 			t.Fatalf("normalizeRelativePath(%q) = %v, want ErrUnsafePath", bad, err)
 		}
+	}
+}
+
+func extractPreservedPath(errStr string) string {
+	const marker = "preserved at "
+	idx := strings.Index(errStr, marker)
+	if idx < 0 {
+		return ""
+	}
+	rest := errStr[idx+len(marker):]
+	for _, stop := range []string{")", "\n", " "} {
+		if cut := strings.Index(rest, stop); cut >= 0 {
+			rest = rest[:cut]
+		}
+	}
+	return strings.TrimSpace(rest)
+}
+
+func TestSuccession_SelectiveParentCreatingLateWritePreservesBothDesks(t *testing.T) {
+	ctx := context.Background()
+	ws, _, svc := setupSuccessionEnv(t)
+
+	seedDeskFile(t, ws, "backend-lead", "keep/a.md", "keep me")
+	seedDeskFile(t, ws, "backend-lead", "old/b.md", "archive me")
+
+	deskAbs := filepath.Join(ws, ".office", "desks", "backend-lead")
+	svc.beforeSelectivePublish = func() {
+		// Simulate a parent-creating writer (like KiroClient.WriteTextFile + PathAuthorizer.OpenRootFor)
+		// recreating deskAbs while it is detached during selective partitioning.
+		if err := os.MkdirAll(filepath.Join(deskAbs, "notes"), 0o755); err != nil {
+			t.Errorf("MkdirAll recreated desk: %v", err)
+			return
+		}
+		if err := os.WriteFile(filepath.Join(deskAbs, "notes", "late.md"), []byte("late write survives"), 0o644); err != nil {
+			t.Errorf("WriteFile late.md: %v", err)
+		}
+	}
+
+	_, err := svc.ExecuteSuccession(ctx, SuccessionRequest{
+		SeatID:          "backend-lead",
+		Mode:            SuccessionSelective,
+		DecisionBy:      "ceo",
+		SelectedFolders: []string{"keep"},
+	})
+	if err == nil {
+		t.Fatal("expected error when parent-creating writer recreated deskAbs while detached")
+	}
+
+	// Original desk must be restored intact at deskAbs (never stranded in .tmp-backup-*).
+	if b, readErr := os.ReadFile(filepath.Join(deskAbs, "keep", "a.md")); readErr != nil || string(b) != "keep me" {
+		t.Fatalf("original keep/a.md not restored at deskAbs: (%q, %v)", string(b), readErr)
+	}
+	if b, readErr := os.ReadFile(filepath.Join(deskAbs, "old", "b.md")); readErr != nil || string(b) != "archive me" {
+		t.Fatalf("original old/b.md not restored at deskAbs: (%q, %v)", string(b), readErr)
+	}
+
+	// The conflicting late write must be preserved and named in the returned error.
+	conflictPath := extractPreservedPath(err.Error())
+	if conflictPath == "" {
+		t.Fatalf("error did not report preserved conflict path: %v", err)
+	}
+	if b, readErr := os.ReadFile(filepath.Join(conflictPath, "notes", "late.md")); readErr != nil || string(b) != "late write survives" {
+		t.Fatalf("late write not preserved at %q: (%q, %v)", conflictPath, string(b), readErr)
+	}
+
+	// No hidden .tmp-backup-* or .tmp-desk-* may remain.
+	desksEntries, readErr := os.ReadDir(filepath.Join(ws, ".office", "desks"))
+	if readErr != nil {
+		t.Fatalf("ReadDir(desks): %v", readErr)
+	}
+	for _, entry := range desksEntries {
+		if strings.HasPrefix(entry.Name(), ".tmp-") {
+			t.Fatalf("unexpected leftover temp entry in desks dir: %s", entry.Name())
+		}
+	}
+}
+
+func TestSuccession_ArchiveParentCreatingLateWritePreservesBothDesks(t *testing.T) {
+	ctx := context.Background()
+	ws, _, svc := setupSuccessionEnv(t)
+
+	seedDeskFile(t, ws, "backend-lead", "old/b.md", "archive original")
+
+	deskAbs := filepath.Join(ws, ".office", "desks", "backend-lead")
+	svc.beforeArchiveActivate = func() {
+		if err := os.MkdirAll(filepath.Join(deskAbs, "notes"), 0o755); err != nil {
+			t.Errorf("MkdirAll recreated desk: %v", err)
+			return
+		}
+		if err := os.WriteFile(filepath.Join(deskAbs, "notes", "late.md"), []byte("late archive write"), 0o644); err != nil {
+			t.Errorf("WriteFile late.md: %v", err)
+		}
+	}
+
+	_, err := svc.ExecuteSuccession(ctx, SuccessionRequest{
+		SeatID:     "backend-lead",
+		Mode:       SuccessionArchive,
+		DecisionBy: "ceo",
+	})
+	if err == nil {
+		t.Fatal("expected error when parent-creating writer recreated deskAbs during archive succession")
+	}
+
+	if b, readErr := os.ReadFile(filepath.Join(deskAbs, "old", "b.md")); readErr != nil || string(b) != "archive original" {
+		t.Fatalf("original old/b.md not restored at deskAbs: (%q, %v)", string(b), readErr)
+	}
+
+	conflictPath := extractPreservedPath(err.Error())
+	if conflictPath == "" {
+		t.Fatalf("error did not report preserved conflict path: %v", err)
+	}
+	if b, readErr := os.ReadFile(filepath.Join(conflictPath, "notes", "late.md")); readErr != nil || string(b) != "late archive write" {
+		t.Fatalf("late write not preserved at %q: (%q, %v)", conflictPath, string(b), readErr)
+	}
+}
+
+func TestSuccession_SelectiveInFlightRootWriterPreserved(t *testing.T) {
+	ctx := context.Background()
+	ws, _, svc := setupSuccessionEnv(t)
+
+	seedDeskFile(t, ws, "backend-lead", "keep/a.md", "v1")
+	seedDeskFile(t, ws, "backend-lead", "old/b.md", "archive me")
+
+	deskAbs := filepath.Join(ws, ".office", "desks", "backend-lead")
+	inflightRoot, err := os.OpenRoot(deskAbs)
+	if err != nil {
+		t.Fatalf("OpenRoot: %v", err)
+	}
+	defer inflightRoot.Close()
+
+	// Simulate an in-flight writer that opened its os.Root before the detach
+	// rename; its write follows the inode into backupDeskAbs after partitioning.
+	svc.beforeSelectivePublish = func() {
+		if f, openErr := inflightRoot.OpenFile("inflight.md", os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o644); openErr != nil {
+			t.Errorf("inflightRoot create inflight.md: %v", openErr)
+		} else {
+			_, _ = f.Write([]byte("do not drop me"))
+			_ = f.Close()
+		}
+		if f, openErr := inflightRoot.OpenFile("keep/a.md", os.O_WRONLY|os.O_TRUNC, 0o644); openErr != nil {
+			t.Errorf("inflightRoot overwrite keep/a.md: %v", openErr)
+		} else {
+			_, _ = f.Write([]byte("v2"))
+			_ = f.Close()
+		}
+	}
+
+	_, err = svc.ExecuteSuccession(ctx, SuccessionRequest{
+		SeatID:          "backend-lead",
+		Mode:            SuccessionSelective,
+		DecisionBy:      "ceo",
+		SelectedFolders: []string{"keep"},
+	})
+	if err == nil {
+		t.Fatal("expected rollback error when in-flight os.Root mutated detached desk")
+	}
+
+	// Both the newly created file and the overwritten file must survive at deskAbs.
+	if b, readErr := os.ReadFile(filepath.Join(deskAbs, "inflight.md")); readErr != nil || string(b) != "do not drop me" {
+		t.Fatalf("inflight.md lost: (%q, %v)", string(b), readErr)
+	}
+	if b, readErr := os.ReadFile(filepath.Join(deskAbs, "keep", "a.md")); readErr != nil || string(b) != "v2" {
+		t.Fatalf("updated keep/a.md lost: (%q, %v)", string(b), readErr)
+	}
+
+	// No leftover .tmp-backup-* or uncommitted archive directories.
+	desksEntries, readErr := os.ReadDir(filepath.Join(ws, ".office", "desks"))
+	if readErr != nil {
+		t.Fatalf("ReadDir(desks): %v", readErr)
+	}
+	for _, entry := range desksEntries {
+		if strings.HasPrefix(entry.Name(), ".tmp-") {
+			t.Fatalf("unexpected leftover temp entry in desks dir: %s", entry.Name())
+		}
+	}
+}
+
+func TestSuccession_SelectiveRollbackPreservesLateWriteInNewDesk(t *testing.T) {
+	ctx := context.Background()
+	ws, st, svc := setupSuccessionEnv(t)
+
+	seedDeskFile(t, ws, "backend-lead", "keep/a.md", "keep me")
+	seedDeskFile(t, ws, "backend-lead", "old/b.md", "archive me")
+
+	deskAbs := filepath.Join(ws, ".office", "desks", "backend-lead")
+	// Simulate a late write landing in the newly activated desk just before
+	// store.UpsertSeat fails (closed store).
+	svc.beforeSelectiveCommit = func() {
+		if err := os.WriteFile(filepath.Join(deskAbs, "new-desk-late.md"), []byte("keep during rollback"), 0o644); err != nil {
+			t.Errorf("WriteFile new-desk-late.md: %v", err)
+		}
+		_ = st.Close()
+	}
+
+	_, err := svc.ExecuteSuccession(ctx, SuccessionRequest{
+		SeatID:          "backend-lead",
+		Mode:            SuccessionSelective,
+		DecisionBy:      "ceo",
+		SelectedFolders: []string{"keep"},
+	})
+	if err == nil {
+		t.Fatal("expected error when store closed before commit")
+	}
+
+	// Original desk restored at deskAbs.
+	if b, readErr := os.ReadFile(filepath.Join(deskAbs, "old", "b.md")); readErr != nil || string(b) != "archive me" {
+		t.Fatalf("original old/b.md not restored at deskAbs: (%q, %v)", string(b), readErr)
+	}
+
+	// Late write to the activated desk must be preserved instead of deleted by RemoveAll.
+	conflictPath := extractPreservedPath(err.Error())
+	if conflictPath == "" {
+		t.Fatalf("error did not report preserved conflict path: %v", err)
+	}
+	if b, readErr := os.ReadFile(filepath.Join(conflictPath, "new-desk-late.md")); readErr != nil || string(b) != "keep during rollback" {
+		t.Fatalf("new-desk-late.md not preserved at %q: (%q, %v)", conflictPath, string(b), readErr)
+	}
+}
+
+func TestSuccession_WriteFileAtomicPreservesPermissions(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX permission bits not enforced on Windows")
+	}
+	dir := t.TempDir()
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		t.Fatalf("OpenRoot: %v", err)
+	}
+	defer root.Close()
+
+	if err := writeFileAtomicInRoot(root, "mode.md", []byte("hello"), 0o660); err != nil {
+		t.Fatalf("writeFileAtomicInRoot: %v", err)
+	}
+	info, err := os.Stat(filepath.Join(dir, "mode.md"))
+	if err != nil {
+		t.Fatalf("Stat: %v", err)
+	}
+	if got := info.Mode().Perm(); got != 0o660 {
+		t.Fatalf("mode = %o, want 660", got)
 	}
 }

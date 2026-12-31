@@ -3,6 +3,7 @@ package office
 import (
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -126,7 +127,9 @@ type SuccessionService struct {
 	grants       map[archiveGrantKey]ArchiveReadGrant
 
 	// Optional test hooks (nil in production).
+	beforeArchiveActivate  func()
 	beforeSelectivePublish func()
+	beforeSelectiveCommit  func()
 	writeAtomic            func(root *os.Root, name string, data []byte, perm os.FileMode) error
 }
 
@@ -795,13 +798,23 @@ func (s *SuccessionService) executeArchive(
 		ArchivedAt:        now,
 	})
 	if err != nil {
-		s.rollbackArchiveMove(deskAbs, archiveAbs, stagingDeskAbs, deskExisted, preservedMetaName, wroteMeta)
-		return SuccessionResult{}, err
+		rbErr := s.rollbackArchiveMove(req.SeatID, deskAbs, archiveAbs, stagingDeskAbs, deskExisted, preservedMetaName, wroteMeta)
+		return SuccessionResult{}, errors.Join(err, rbErr)
+	}
+
+	if s.beforeArchiveActivate != nil {
+		s.beforeArchiveActivate()
+	}
+
+	stagedSnap, err := snapshotDir(stagingDeskAbs)
+	if err != nil {
+		rbErr := s.rollbackArchiveMove(req.SeatID, deskAbs, archiveAbs, stagingDeskAbs, deskExisted, preservedMetaName, wroteMeta)
+		return SuccessionResult{}, errors.Join(fmt.Errorf("office: snapshot staged desk %q: %w", req.SeatID, err), rbErr)
 	}
 
 	if err := os.Rename(stagingDeskAbs, deskAbs); err != nil {
-		s.rollbackArchiveMove(deskAbs, archiveAbs, stagingDeskAbs, deskExisted, preservedMetaName, wroteMeta)
-		return SuccessionResult{}, fmt.Errorf("office: activate clean desk %q: %w", req.SeatID, err)
+		rbErr := s.rollbackArchiveMove(req.SeatID, deskAbs, archiveAbs, stagingDeskAbs, deskExisted, preservedMetaName, wroteMeta)
+		return SuccessionResult{}, errors.Join(fmt.Errorf("office: activate clean desk %q: %w", req.SeatID, err), rbErr)
 	}
 
 	updatedSeat := seat
@@ -812,9 +825,8 @@ func (s *SuccessionService) executeArchive(
 	}
 
 	if _, err := s.store.UpsertSeat(ctx, updatedSeat, ceoActor); err != nil {
-		_ = os.RemoveAll(deskAbs)
-		s.rollbackArchiveMove(deskAbs, archiveAbs, "", deskExisted, preservedMetaName, wroteMeta)
-		return SuccessionResult{}, fmt.Errorf("office: update seat %q: %w", req.SeatID, err)
+		rbErr := s.rollbackActivatedArchive(req.SeatID, deskAbs, archiveAbs, deskExisted, preservedMetaName, wroteMeta, stagedSnap)
+		return SuccessionResult{}, errors.Join(fmt.Errorf("office: update seat %q: %w", req.SeatID, err), rbErr)
 	}
 
 	ev, err := s.store.RecordSuccession(ctx, store.Succession{
@@ -830,9 +842,8 @@ func (s *SuccessionService) executeArchive(
 	}, ceoActor)
 	if err != nil {
 		s.rollbackSeat(ctx, seat)
-		_ = os.RemoveAll(deskAbs)
-		s.rollbackArchiveMove(deskAbs, archiveAbs, "", deskExisted, preservedMetaName, wroteMeta)
-		return SuccessionResult{}, fmt.Errorf("office: record succession %q: %w", successionID, err)
+		rbErr := s.rollbackActivatedArchive(req.SeatID, deskAbs, archiveAbs, deskExisted, preservedMetaName, wroteMeta, stagedSnap)
+		return SuccessionResult{}, errors.Join(fmt.Errorf("office: record succession %q: %w", successionID, err), rbErr)
 	}
 
 	return SuccessionResult{
@@ -912,20 +923,28 @@ func (s *SuccessionService) executeSelective(
 	if err := os.Rename(deskAbs, backupDeskAbs); err != nil {
 		return SuccessionResult{}, fmt.Errorf("office: detach desk %q for selective partition: %w", req.SeatID, err)
 	}
-	restoreDesk := func() {
-		_ = os.Rename(backupDeskAbs, deskAbs)
+	restoreDesk := func() error {
+		conflictAbs, err := s.restoreDetachedDesk(req.SeatID, deskAbs, backupDeskAbs)
+		if err != nil {
+			if conflictAbs != "" {
+				return fmt.Errorf("%w (conflicting desk preserved at %s)", err, conflictAbs)
+			}
+			return err
+		}
+		if conflictAbs != "" {
+			return fmt.Errorf("office: conflicting writes to desk %q during succession were preserved at %s", req.SeatID, conflictAbs)
+		}
+		return nil
 	}
 
 	if err := s.validateDeskTree(backupDeskName); err != nil {
-		restoreDesk()
-		return SuccessionResult{}, err
+		return SuccessionResult{}, errors.Join(err, restoreDesk())
 	}
 	if err := s.verifySelectedFoldersExist(backupDeskName, selectedFolders); err != nil {
-		restoreDesk()
-		return SuccessionResult{}, err
+		return SuccessionResult{}, errors.Join(err, restoreDesk())
 	}
 
-	if err := s.partitionDeskSelective(backupDeskName, stagingDeskName, stagingArchiveName, selectedFolders, handoverData{
+	backupSnap, err := s.partitionDeskSelective(backupDeskName, stagingDeskName, stagingArchiveName, selectedFolders, handoverData{
 		SeatID:            req.SeatID,
 		SuccessionID:      successionID,
 		Mode:              SuccessionSelective,
@@ -946,34 +965,56 @@ func (s *SuccessionService) executeSelective(
 		SelectedFolders:   selectedFolders,
 		HandoverNote:      handoverNote,
 		ArchivedAt:        now,
-	}); err != nil {
+	})
+	if err != nil {
 		cleanupStaging()
-		restoreDesk()
-		return SuccessionResult{}, err
+		return SuccessionResult{}, errors.Join(err, restoreDesk())
 	}
 
 	if s.beforeSelectivePublish != nil {
 		s.beforeSelectivePublish()
 	}
 
+	stagedSnap, err := snapshotDir(stagingDeskAbs)
+	if err != nil {
+		cleanupStaging()
+		return SuccessionResult{}, errors.Join(fmt.Errorf("office: snapshot selective staged desk %q: %w", req.SeatID, err), restoreDesk())
+	}
+
 	if err := os.Rename(stagingArchiveAbs, archiveAbs); err != nil {
 		cleanupStaging()
-		restoreDesk()
-		return SuccessionResult{}, fmt.Errorf("office: publish archive %q: %w", archiveID, err)
+		return SuccessionResult{}, errors.Join(fmt.Errorf("office: publish archive %q: %w", archiveID, err), restoreDesk())
 	}
 	if err := os.Rename(stagingDeskAbs, deskAbs); err != nil {
 		_ = os.RemoveAll(archiveAbs)
 		cleanupStaging()
-		restoreDesk()
-		return SuccessionResult{}, fmt.Errorf("office: activate selective desk %q: %w", req.SeatID, err)
+		return SuccessionResult{}, errors.Join(fmt.Errorf("office: activate selective desk %q: %w", req.SeatID, err), restoreDesk())
+	}
+
+	// Verify no in-flight os.Root-anchored writer mutated backupDeskAbs after
+	// partitioning copied it (before committing the DB transition).
+	if changed, cmpErr := dirDiffersFromSnapshot(backupDeskAbs, backupSnap); cmpErr != nil || changed {
+		rbErr := s.rollbackActivatedDesk(req.SeatID, deskAbs, backupDeskAbs, stagedSnap)
+		if rbErr == nil {
+			_ = os.RemoveAll(archiveAbs)
+		}
+		if cmpErr != nil {
+			return SuccessionResult{}, errors.Join(fmt.Errorf("office: verify detached desk %q before commit: %w", req.SeatID, cmpErr), rbErr)
+		}
+		return SuccessionResult{}, errors.Join(fmt.Errorf("office: detected concurrent writes to detached desk %q during selective succession; rolled back to preserve all writes", req.SeatID), rbErr)
 	}
 
 	selectedJSON, err := json.Marshal(selectedFolders)
 	if err != nil {
-		_ = os.RemoveAll(deskAbs)
-		_ = os.Rename(backupDeskAbs, deskAbs)
-		_ = os.RemoveAll(archiveAbs)
-		return SuccessionResult{}, fmt.Errorf("office: marshal selected folders: %w", err)
+		rbErr := s.rollbackActivatedDesk(req.SeatID, deskAbs, backupDeskAbs, stagedSnap)
+		if rbErr == nil {
+			_ = os.RemoveAll(archiveAbs)
+		}
+		return SuccessionResult{}, errors.Join(fmt.Errorf("office: marshal selected folders: %w", err), rbErr)
+	}
+
+	if s.beforeSelectiveCommit != nil {
+		s.beforeSelectiveCommit()
 	}
 
 	updatedSeat := seat
@@ -984,10 +1025,11 @@ func (s *SuccessionService) executeSelective(
 	}
 
 	if _, err := s.store.UpsertSeat(ctx, updatedSeat, ceoActor); err != nil {
-		_ = os.RemoveAll(deskAbs)
-		_ = os.Rename(backupDeskAbs, deskAbs)
-		_ = os.RemoveAll(archiveAbs)
-		return SuccessionResult{}, fmt.Errorf("office: update seat %q: %w", req.SeatID, err)
+		rbErr := s.rollbackActivatedDesk(req.SeatID, deskAbs, backupDeskAbs, stagedSnap)
+		if rbErr == nil {
+			_ = os.RemoveAll(archiveAbs)
+		}
+		return SuccessionResult{}, errors.Join(fmt.Errorf("office: update seat %q: %w", req.SeatID, err), rbErr)
 	}
 
 	ev, err := s.store.RecordSuccession(ctx, store.Succession{
@@ -1003,15 +1045,14 @@ func (s *SuccessionService) executeSelective(
 	}, ceoActor)
 	if err != nil {
 		s.rollbackSeat(ctx, seat)
-		_ = os.RemoveAll(deskAbs)
-		_ = os.Rename(backupDeskAbs, deskAbs)
-		_ = os.RemoveAll(archiveAbs)
-		return SuccessionResult{}, fmt.Errorf("office: record succession %q: %w", successionID, err)
+		rbErr := s.rollbackActivatedDesk(req.SeatID, deskAbs, backupDeskAbs, stagedSnap)
+		if rbErr == nil {
+			_ = os.RemoveAll(archiveAbs)
+		}
+		return SuccessionResult{}, errors.Join(fmt.Errorf("office: record succession %q: %w", successionID, err), rbErr)
 	}
 
-	_ = os.RemoveAll(backupDeskAbs)
-
-	return SuccessionResult{
+	res := SuccessionResult{
 		SuccessionID:      successionID,
 		SeatID:            req.SeatID,
 		Mode:              SuccessionSelective,
@@ -1025,7 +1066,25 @@ func (s *SuccessionService) executeSelective(
 		HandoverNote:      handoverNote,
 		CreatedAt:         now,
 		EventSeq:          ev.Seq,
-	}, nil
+	}
+
+	// Final safety check before deleting backupDeskAbs: if an in-flight writer
+	// mutated the detached directory during the DB calls, preserve it instead
+	// of deleting it silently.
+	if changed, cmpErr := dirDiffersFromSnapshot(backupDeskAbs, backupSnap); cmpErr != nil || changed {
+		preservedPath := s.preserveConflictPath(req.SeatID, filepath.Dir(deskAbs))
+		if renErr := os.Rename(backupDeskAbs, preservedPath); renErr != nil {
+			preservedPath = backupDeskAbs
+		}
+		if cmpErr != nil {
+			return res, fmt.Errorf("office: succession %q committed, but detached desk verification failed (preserved at %s): %w", successionID, preservedPath, cmpErr)
+		}
+		return res, fmt.Errorf("office: succession %q committed, but late writes detected in detached desk (preserved at %s)", successionID, preservedPath)
+	}
+
+	_ = os.RemoveAll(backupDeskAbs)
+
+	return res, nil
 }
 
 func (s *SuccessionService) verifySelectedFoldersExist(seatID string, selected []string) error {
@@ -1061,45 +1120,46 @@ func (s *SuccessionService) partitionDeskSelective(
 	selected []string,
 	handover handoverData,
 	meta archiveChatMetadata,
-) error {
+) (map[string]fileFingerprint, error) {
 	desksRoot, err := s.openSafeDir([]string{".office", "desks"})
 	if err != nil {
-		return err
+		return nil, err
 	}
 	defer desksRoot.Close()
 
 	archivesRoot, err := s.openSafeDir([]string{".office", "archives", "desks"})
 	if err != nil {
-		return err
+		return nil, err
 	}
 	defer archivesRoot.Close()
 
 	srcRoot, err := desksRoot.OpenRoot(seatID)
 	if err != nil {
-		return fmt.Errorf("office: open desk %q: %w", seatID, err)
+		return nil, fmt.Errorf("office: open desk %q: %w", seatID, err)
 	}
 	defer srcRoot.Close()
 
 	if err := desksRoot.Mkdir(stagingDeskName, 0o755); err != nil {
-		return fmt.Errorf("office: create selective staging desk: %w", err)
+		return nil, fmt.Errorf("office: create selective staging desk: %w", err)
 	}
 	dstDeskRoot, err := desksRoot.OpenRoot(stagingDeskName)
 	if err != nil {
-		return fmt.Errorf("office: open selective staging desk: %w", err)
+		return nil, fmt.Errorf("office: open selective staging desk: %w", err)
 	}
 	defer dstDeskRoot.Close()
 
 	if err := archivesRoot.Mkdir(stagingArchiveName, 0o755); err != nil {
-		return fmt.Errorf("office: create selective staging archive: %w", err)
+		return nil, fmt.Errorf("office: create selective staging archive: %w", err)
 	}
 	dstArchiveRoot, err := archivesRoot.OpenRoot(stagingArchiveName)
 	if err != nil {
-		return fmt.Errorf("office: open selective staging archive: %w", err)
+		return nil, fmt.Errorf("office: open selective staging archive: %w", err)
 	}
 	defer dstArchiveRoot.Close()
 
-	if err := copyPartitionedTree(srcRoot, dstDeskRoot, dstArchiveRoot, ".", selected); err != nil {
-		return err
+	snap := make(map[string]fileFingerprint)
+	if err := copyPartitionedTree(srcRoot, dstDeskRoot, dstArchiveRoot, ".", selected, snap); err != nil {
+		return nil, err
 	}
 
 	// Write HANDOVER.md into the new desk (preserving selected HANDOVER.md if present).
@@ -1107,12 +1167,12 @@ func (s *SuccessionService) partitionDeskSelective(
 		if handover.HandoverNote != "" {
 			f, openErr := dstDeskRoot.Open(handoverFilename)
 			if openErr != nil {
-				return fmt.Errorf("office: open carried-over %s: %w", handoverFilename, openErr)
+				return nil, fmt.Errorf("office: open carried-over %s: %w", handoverFilename, openErr)
 			}
 			prev, readErr := io.ReadAll(f)
 			_ = f.Close()
 			if readErr != nil {
-				return fmt.Errorf("office: read carried-over %s: %w", handoverFilename, readErr)
+				return nil, fmt.Errorf("office: read carried-over %s: %w", handoverFilename, readErr)
 			}
 			updated := string(prev) + formatHandoverAppendSection(handover)
 			perm := info.Mode().Perm()
@@ -1120,23 +1180,23 @@ func (s *SuccessionService) partitionDeskSelective(
 				perm = 0o644
 			}
 			if err := writeFileInRoot(dstDeskRoot, handoverFilename, []byte(updated), perm); err != nil {
-				return fmt.Errorf("office: update carried-over %s: %w", handoverFilename, err)
+				return nil, fmt.Errorf("office: update carried-over %s: %w", handoverFilename, err)
 			}
 		}
 	} else {
 		if err := writeFileInRoot(dstDeskRoot, handoverFilename, []byte(formatHandoverMarkdown(handover)), 0o644); err != nil {
-			return fmt.Errorf("office: write selective %s: %w", handoverFilename, err)
+			return nil, fmt.Errorf("office: write selective %s: %w", handoverFilename, err)
 		}
 	}
 
 	// Write chat_metadata.json into the staged archive (preserving any archived predecessor copy).
 	if _, _, err := writeArchiveChatMetadataInRoot(dstArchiveRoot, meta); err != nil {
-		return err
+		return nil, err
 	}
-	return nil
+	return snap, nil
 }
 
-func copyPartitionedTree(srcRoot, dstDeskRoot, dstArchiveRoot *os.Root, relDir string, selected []string) error {
+func copyPartitionedTree(srcRoot, dstDeskRoot, dstArchiveRoot *os.Root, relDir string, selected []string, snap map[string]fileFingerprint) error {
 	dirFile, err := srcRoot.Open(relDir)
 	if err != nil {
 		return fmt.Errorf("office: open desk dir %q: %w", relDir, err)
@@ -1162,6 +1222,9 @@ func copyPartitionedTree(srcRoot, dstDeskRoot, dstArchiveRoot *os.Root, relDir s
 		}
 
 		if info.IsDir() {
+			if snap != nil {
+				snap[child] = fileFingerprint{isDir: true}
+			}
 			switch {
 			case isSelectedPath(child, selected):
 				if err := mkdirAllInRoot(dstDeskRoot, child); err != nil {
@@ -1174,7 +1237,7 @@ func copyPartitionedTree(srcRoot, dstDeskRoot, dstArchiveRoot *os.Root, relDir s
 					return err
 				}
 			}
-			if err := copyPartitionedTree(srcRoot, dstDeskRoot, dstArchiveRoot, child, selected); err != nil {
+			if err := copyPartitionedTree(srcRoot, dstDeskRoot, dstArchiveRoot, child, selected, snap); err != nil {
 				return err
 			}
 			continue
@@ -1188,8 +1251,12 @@ func copyPartitionedTree(srcRoot, dstDeskRoot, dstArchiveRoot *os.Root, relDir s
 		if isSelectedPath(child, selected) {
 			targetRoot = dstDeskRoot
 		}
-		if err := copyFileBetweenRoots(srcRoot, targetRoot, child, mode.Perm()); err != nil {
+		fp, err := copyFileBetweenRoots(srcRoot, targetRoot, child, mode.Perm())
+		if err != nil {
 			return err
+		}
+		if snap != nil {
+			snap[child] = fp
 		}
 	}
 	return nil
@@ -1224,15 +1291,101 @@ func mkdirAllInRoot(root *os.Root, relSlash string) error {
 	return nil
 }
 
-func copyFileBetweenRoots(srcRoot, dstRoot *os.Root, relSlash string, perm os.FileMode) error {
+type fileFingerprint struct {
+	size  int64
+	sum   [32]byte
+	isDir bool
+}
+
+func snapshotDir(dirAbs string) (map[string]fileFingerprint, error) {
+	root, err := os.OpenRoot(dirAbs)
+	if err != nil {
+		return nil, err
+	}
+	defer root.Close()
+	snap := make(map[string]fileFingerprint)
+	if err := walkSnapshot(root, ".", snap); err != nil {
+		return nil, err
+	}
+	return snap, nil
+}
+
+func walkSnapshot(root *os.Root, relDir string, snap map[string]fileFingerprint) error {
+	dirFile, err := root.Open(relDir)
+	if err != nil {
+		return err
+	}
+	entries, readErr := dirFile.ReadDir(-1)
+	_ = dirFile.Close()
+	if readErr != nil {
+		return readErr
+	}
+	for _, entry := range entries {
+		child := entry.Name()
+		if relDir != "." {
+			child = relDir + "/" + child
+		}
+		info, statErr := root.Lstat(child)
+		if statErr != nil {
+			return statErr
+		}
+		mode := info.Mode()
+		if mode&os.ModeSymlink != 0 || mode&os.ModeIrregular != 0 {
+			return fmt.Errorf("%w: symlink or irregular entry %q not permitted", ErrUnsafePath, child)
+		}
+		if info.IsDir() {
+			snap[child] = fileFingerprint{isDir: true}
+			if err := walkSnapshot(root, child, snap); err != nil {
+				return err
+			}
+			continue
+		}
+		if !mode.IsRegular() {
+			return fmt.Errorf("%w: non-regular file %q not permitted", ErrUnsafePath, child)
+		}
+		f, openErr := root.Open(child)
+		if openErr != nil {
+			return openErr
+		}
+		h := sha256.New()
+		n, copyErr := io.Copy(h, f)
+		_ = f.Close()
+		if copyErr != nil {
+			return copyErr
+		}
+		var sum [32]byte
+		copy(sum[:], h.Sum(nil))
+		snap[child] = fileFingerprint{size: n, sum: sum}
+	}
+	return nil
+}
+
+func dirDiffersFromSnapshot(dirAbs string, want map[string]fileFingerprint) (bool, error) {
+	got, err := snapshotDir(dirAbs)
+	if err != nil {
+		return false, err
+	}
+	if len(got) != len(want) {
+		return true, nil
+	}
+	for k, w := range want {
+		g, ok := got[k]
+		if !ok || g != w {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+func copyFileBetweenRoots(srcRoot, dstRoot *os.Root, relSlash string, perm os.FileMode) (fileFingerprint, error) {
 	if idx := strings.LastIndex(relSlash, "/"); idx > 0 {
 		if err := mkdirAllInRoot(dstRoot, relSlash[:idx]); err != nil {
-			return err
+			return fileFingerprint{}, err
 		}
 	}
 	src, err := srcRoot.Open(relSlash)
 	if err != nil {
-		return fmt.Errorf("office: open source %q: %w", relSlash, err)
+		return fileFingerprint{}, fmt.Errorf("office: open source %q: %w", relSlash, err)
 	}
 	defer src.Close()
 
@@ -1243,16 +1396,20 @@ func copyFileBetweenRoots(srcRoot, dstRoot *os.Root, relSlash string, perm os.Fi
 	}
 	dst, err := dstRoot.OpenFile(relSlash, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, perm)
 	if err != nil {
-		return fmt.Errorf("office: create destination %q: %w", relSlash, err)
+		return fileFingerprint{}, fmt.Errorf("office: create destination %q: %w", relSlash, err)
 	}
-	if _, err := io.Copy(dst, src); err != nil {
+	h := sha256.New()
+	n, err := io.Copy(io.MultiWriter(dst, h), src)
+	if err != nil {
 		_ = dst.Close()
-		return fmt.Errorf("office: copy %q: %w", relSlash, err)
+		return fileFingerprint{}, fmt.Errorf("office: copy %q: %w", relSlash, err)
 	}
 	if err := dst.Close(); err != nil {
-		return fmt.Errorf("office: close destination %q: %w", relSlash, err)
+		return fileFingerprint{}, fmt.Errorf("office: close destination %q: %w", relSlash, err)
 	}
-	return nil
+	var sum [32]byte
+	copy(sum[:], h.Sum(nil))
+	return fileFingerprint{size: n, sum: sum}, nil
 }
 
 func normalizeSelectedFolders(raw []string) ([]string, error) {
@@ -1551,7 +1708,101 @@ func copyFileWithinRoot(root *os.Root, srcName, dstName string, perm os.FileMode
 	return dst.Close()
 }
 
-func (s *SuccessionService) rollbackArchiveMove(deskAbs, archiveAbs, stagingDeskAbs string, deskExisted bool, preservedMetaName string, wroteMeta bool) {
+func (s *SuccessionService) preserveConflictPath(seatID, parentDir string) string {
+	return filepath.Join(parentDir, ".conflict-"+seatID+"-"+s.nextID())
+}
+
+// restoreDetachedDesk moves detachedAbs back to deskAbs without silently
+// discarding errors or overwriting a desk path recreated by a concurrent writer.
+func (s *SuccessionService) restoreDetachedDesk(seatID, deskAbs, detachedAbs string) (string, error) {
+	var conflictAbs string
+	if _, statErr := os.Lstat(deskAbs); statErr == nil {
+		conflictAbs = s.preserveConflictPath(seatID, filepath.Dir(deskAbs))
+		if renErr := os.Rename(deskAbs, conflictAbs); renErr != nil {
+			return "", fmt.Errorf("office: preserve conflicting desk %q before restoring %q: %w", deskAbs, detachedAbs, renErr)
+		}
+	} else if !errors.Is(statErr, os.ErrNotExist) {
+		return "", fmt.Errorf("office: inspect desk %q before restoring %q: %w", deskAbs, detachedAbs, statErr)
+	}
+
+	if err := os.Rename(detachedAbs, deskAbs); err != nil {
+		return conflictAbs, fmt.Errorf("office: restore detached desk from %q to %q: %w", detachedAbs, deskAbs, err)
+	}
+	return conflictAbs, nil
+}
+
+// rollbackActivatedDesk moves the newly activated desk aside (instead of
+// deleting late writes), restores detachedAbs to deskAbs, and cleans up the
+// staged tree only if no concurrent writes modified it.
+func (s *SuccessionService) rollbackActivatedDesk(seatID, deskAbs, detachedAbs string, stagedSnap map[string]fileFingerprint) error {
+	stagedOutAbs := filepath.Join(filepath.Dir(deskAbs), ".tmp-rollback-"+s.nextID())
+	if err := os.Rename(deskAbs, stagedOutAbs); err != nil {
+		return fmt.Errorf("office: move activated desk %q aside for rollback (original preserved at %s): %w", deskAbs, detachedAbs, err)
+	}
+
+	conflictAbs, restoreErr := s.restoreDetachedDesk(seatID, deskAbs, detachedAbs)
+	var errs []error
+	if restoreErr != nil {
+		errs = append(errs, restoreErr, fmt.Errorf("office: rolled-back desk preserved at %s", stagedOutAbs))
+		if conflictAbs != "" {
+			errs = append(errs, fmt.Errorf("office: conflicting desk preserved at %s", conflictAbs))
+		}
+		return errors.Join(errs...)
+	}
+	if conflictAbs != "" {
+		errs = append(errs, fmt.Errorf("office: conflicting writes to desk %q during rollback were preserved at %s", seatID, conflictAbs))
+	}
+
+	changed, cmpErr := dirDiffersFromSnapshot(stagedOutAbs, stagedSnap)
+	if cmpErr != nil || changed {
+		preservedPath := s.preserveConflictPath(seatID, filepath.Dir(deskAbs))
+		if renErr := os.Rename(stagedOutAbs, preservedPath); renErr != nil {
+			preservedPath = stagedOutAbs
+		}
+		if cmpErr != nil {
+			errs = append(errs, fmt.Errorf("office: verify rolled-back desk (preserved at %s): %w", preservedPath, cmpErr))
+		} else {
+			errs = append(errs, fmt.Errorf("office: late writes to activated desk %q during rollback were preserved at %s", seatID, preservedPath))
+		}
+		return errors.Join(errs...)
+	}
+
+	_ = os.RemoveAll(stagedOutAbs)
+	return errors.Join(errs...)
+}
+
+func (s *SuccessionService) rollbackActivatedArchive(seatID, deskAbs, archiveAbs string, deskExisted bool, preservedMetaName string, wroteMeta bool, stagedSnap map[string]fileFingerprint) error {
+	stagedOutAbs := filepath.Join(filepath.Dir(deskAbs), ".tmp-rollback-"+s.nextID())
+	if err := os.Rename(deskAbs, stagedOutAbs); err != nil {
+		return fmt.Errorf("office: move activated desk %q aside for rollback (archive preserved at %s): %w", deskAbs, archiveAbs, err)
+	}
+
+	rbErr := s.rollbackArchiveMove(seatID, deskAbs, archiveAbs, "", deskExisted, preservedMetaName, wroteMeta)
+	var errs []error
+	if rbErr != nil {
+		errs = append(errs, rbErr, fmt.Errorf("office: rolled-back desk preserved at %s", stagedOutAbs))
+		return errors.Join(errs...)
+	}
+
+	changed, cmpErr := dirDiffersFromSnapshot(stagedOutAbs, stagedSnap)
+	if cmpErr != nil || changed {
+		preservedPath := s.preserveConflictPath(seatID, filepath.Dir(deskAbs))
+		if renErr := os.Rename(stagedOutAbs, preservedPath); renErr != nil {
+			preservedPath = stagedOutAbs
+		}
+		if cmpErr != nil {
+			errs = append(errs, fmt.Errorf("office: verify rolled-back desk (preserved at %s): %w", preservedPath, cmpErr))
+		} else {
+			errs = append(errs, fmt.Errorf("office: late writes to activated desk %q during rollback were preserved at %s", seatID, preservedPath))
+		}
+		return errors.Join(errs...)
+	}
+
+	_ = os.RemoveAll(stagedOutAbs)
+	return nil
+}
+
+func (s *SuccessionService) rollbackArchiveMove(seatID, deskAbs, archiveAbs, stagingDeskAbs string, deskExisted bool, preservedMetaName string, wroteMeta bool) error {
 	if stagingDeskAbs != "" {
 		_ = os.RemoveAll(stagingDeskAbs)
 	}
@@ -1568,10 +1819,20 @@ func (s *SuccessionService) rollbackArchiveMove(deskAbs, archiveAbs, stagingDesk
 		} else if wroteMeta {
 			_ = os.Remove(filepath.Join(archiveAbs, chatMetadataFilename))
 		}
-		_ = os.Rename(archiveAbs, deskAbs)
-	} else {
-		_ = os.RemoveAll(archiveAbs)
+		conflictAbs, err := s.restoreDetachedDesk(seatID, deskAbs, archiveAbs)
+		if err != nil {
+			if conflictAbs != "" {
+				return fmt.Errorf("%w (conflicting desk preserved at %s)", err, conflictAbs)
+			}
+			return err
+		}
+		if conflictAbs != "" {
+			return fmt.Errorf("office: conflicting writes to desk %q during archive rollback were preserved at %s", seatID, conflictAbs)
+		}
+		return nil
 	}
+	_ = os.RemoveAll(archiveAbs)
+	return nil
 }
 
 func pathExistsNoFollow(p string) (bool, error) {
@@ -1742,6 +2003,13 @@ func writeFileAtomicInRoot(root *os.Root, name string, data []byte, perm os.File
 		_ = f.Close()
 		cleanup()
 		return err
+	}
+	if runtime.GOOS != "windows" {
+		if err := f.Chmod(perm); err != nil {
+			_ = f.Close()
+			cleanup()
+			return err
+		}
 	}
 	if err := f.Close(); err != nil {
 		cleanup()
