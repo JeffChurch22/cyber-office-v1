@@ -44,6 +44,11 @@ var validRoles = map[Role]bool{
 	RoleQAVerifier: true,
 }
 
+// IsValidRole reports whether role is a recognized three-way territory role.
+func IsValidRole(role Role) bool {
+	return validRoles[role]
+}
+
 var defaultToolActions = map[string]ToolAction{
 	"read_file":                  ToolActionRead,
 	"view_file":                  ToolActionRead,
@@ -223,19 +228,23 @@ func (a *PathAuthorizer) AuthorizePath(ctx context.Context, op acp.FileOp, path 
 	parts := strings.Split(rel, "/")
 	switch {
 	case len(parts) >= 2 && parts[0] == ".office" && parts[1] == "desks":
-		return a.authorizeDesk(op, parts, path)
+		return a.authorizeDesk(op, parts, rel, path)
 	case parts[0] == ".worktrees":
-		return a.authorizeWorktree(ctx, op, parts, path)
+		return a.authorizeWorktree(ctx, op, parts, rel, path)
 	case len(parts) >= 2 && parts[0] == ".office" && parts[1] == "handoff":
-		return a.authorizeHandoff(ctx, op, parts, path)
+		return a.authorizeHandoff(ctx, op, parts, rel, path)
 	default:
 		return deny("%q is outside allowed territory zones", path)
 	}
 }
 
-func (a *PathAuthorizer) authorizeDesk(op acp.FileOp, parts []string, rawPath string) error {
+func (a *PathAuthorizer) authorizeDesk(op acp.FileOp, parts []string, rel, rawPath string) error {
 	if len(parts) < 4 || parts[2] == "" {
 		return deny("%q must target a file inside a seat desk folder", rawPath)
+	}
+	subRel := strings.Join(parts[3:], "/")
+	if matchAnyForbiddenGlob(a.forbiddenGlobs, rel) || matchAnyForbiddenGlob(a.forbiddenGlobs, subRel) {
+		return deny("%q matches a forbidden path pattern", rawPath)
 	}
 	deskSeat := parts[2]
 	if deskSeat == a.seatID {
@@ -256,7 +265,7 @@ func (a *PathAuthorizer) authorizeDesk(op acp.FileOp, parts []string, rawPath st
 	}
 }
 
-func (a *PathAuthorizer) authorizeWorktree(ctx context.Context, op acp.FileOp, parts []string, rawPath string) error {
+func (a *PathAuthorizer) authorizeWorktree(ctx context.Context, op acp.FileOp, parts []string, rel, rawPath string) error {
 	if len(parts) < 3 || parts[1] == "" {
 		return deny("%q must target a file inside a ticket worktree", rawPath)
 	}
@@ -273,7 +282,7 @@ func (a *PathAuthorizer) authorizeWorktree(ctx context.Context, op acp.FileOp, p
 	}
 
 	subRel := strings.Join(parts[2:], "/")
-	if matchAnyForbiddenGlob(a.forbiddenGlobs, subRel) {
+	if matchAnyForbiddenGlob(a.forbiddenGlobs, rel) || matchAnyForbiddenGlob(a.forbiddenGlobs, subRel) {
 		return deny("%q matches a forbidden path pattern", rawPath)
 	}
 
@@ -293,9 +302,13 @@ func (a *PathAuthorizer) authorizeWorktree(ctx context.Context, op acp.FileOp, p
 	return nil
 }
 
-func (a *PathAuthorizer) authorizeHandoff(ctx context.Context, op acp.FileOp, parts []string, rawPath string) error {
+func (a *PathAuthorizer) authorizeHandoff(ctx context.Context, op acp.FileOp, parts []string, rel, rawPath string) error {
 	if len(parts) < 4 || parts[2] == "" {
 		return deny("%q must target a file inside a ticket handoff folder", rawPath)
+	}
+	subRel := strings.Join(parts[3:], "/")
+	if matchAnyForbiddenGlob(a.forbiddenGlobs, rel) || matchAnyForbiddenGlob(a.forbiddenGlobs, subRel) {
+		return deny("%q matches a forbidden path pattern", rawPath)
 	}
 	ticket := parts[2]
 
@@ -425,18 +438,12 @@ func (a *PathAuthorizer) OpenRootFor(resolved string) (*os.Root, string, error) 
 	return curRoot, subRel, nil
 }
 
-// AuthorizeToolCall verifies every path touched by a pre-tool hook invocation.
-func (a *PathAuthorizer) AuthorizeToolCall(ctx context.Context, call ToolCall) error {
-	if ctx != nil {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-	}
-	if a == nil {
-		return deny("no territory authorizer configured")
-	}
+// ParseToolCall resolves a ToolCall's effective acp.FileOp and raw target
+// paths (joining relative paths onto call.Cwd without collapsing symlinks or
+// ".." segments before ResolveRealPath inspects them).
+func ParseToolCall(call ToolCall) (acp.FileOp, []string, error) {
 	if len(call.Paths) == 0 {
-		return deny("tool call %q specifies no paths", call.ToolName)
+		return "", nil, deny("tool call %q specifies no paths", call.ToolName)
 	}
 
 	action := call.Action
@@ -450,24 +457,45 @@ func (a *PathAuthorizer) AuthorizeToolCall(ctx context.Context, call ToolCall) e
 	case ToolActionWrite:
 		op = acp.FileOpWrite
 	default:
-		return deny("unknown tool action for tool %q", call.ToolName)
+		return "", nil, deny("unknown tool action for tool %q", call.ToolName)
 	}
 
-	for _, rawPath := range call.Paths {
+	targets := make([]string, len(call.Paths))
+	for i, rawPath := range call.Paths {
 		if rawPath == "" {
-			return deny("tool call %q contains an empty path", call.ToolName)
+			return "", nil, deny("tool call %q contains an empty path", call.ToolName)
 		}
 		target := rawPath
 		if !filepath.IsAbs(target) {
 			if hasRootOrVolumePrefix(rawPath) {
-				return deny("path %q is rooted or drive-relative and cannot be joined onto cwd", rawPath)
+				return "", nil, deny("path %q is rooted or drive-relative and cannot be joined onto cwd", rawPath)
 			}
 			if call.Cwd == "" || !filepath.IsAbs(call.Cwd) {
-				return deny("relative path %q requires an absolute cwd", rawPath)
+				return "", nil, deny("relative path %q requires an absolute cwd", rawPath)
 			}
 			// Concatenate raw so filepath.Join does not collapse symlink/.. before ResolveRealPath.
 			target = call.Cwd + string(filepath.Separator) + rawPath
 		}
+		targets[i] = target
+	}
+	return op, targets, nil
+}
+
+// AuthorizeToolCall verifies every path touched by a pre-tool hook invocation.
+func (a *PathAuthorizer) AuthorizeToolCall(ctx context.Context, call ToolCall) error {
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+	}
+	if a == nil {
+		return deny("no territory authorizer configured")
+	}
+	op, targets, err := ParseToolCall(call)
+	if err != nil {
+		return err
+	}
+	for _, target := range targets {
 		if err := a.AuthorizePath(ctx, op, target); err != nil {
 			return err
 		}

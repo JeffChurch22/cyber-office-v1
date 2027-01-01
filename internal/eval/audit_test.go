@@ -1637,3 +1637,15 @@ func TestAuditCriteriaFixtures(t *testing.T) {
 		})
 	}
 }
+
+func TestCheckRTCCExported(t *testing.T) {
+	if got := CheckRTCC(auditRTCC); len(got) != 0 {
+		t.Fatalf("CheckRTCC(valid) = %v, want no problems", got)
+	}
+	if got := CheckRTCC("## Role\n## Constraints\n"); len(got) == 0 {
+		t.Fatalf("CheckRTCC(missing Task/Context) = empty, want problems")
+	}
+	if got := CheckRTCC("## Task\n## Role\n## Context\n## Constraints\n"); len(got) == 0 {
+		t.Fatalf("CheckRTCC(out of order) = empty, want problems")
+	}
+}

@@ -684,3 +684,52 @@ func TestConcurrentAuthorizePathRaceFree(t *testing.T) {
 	}
 	wg.Wait()
 }
+
+func TestIsValidRole(t *testing.T) {
+	for _, r := range []Role{RoleCEO, RoleBoss, RoleAuditor, RoleArchitect, RoleLead, RoleStaff, RoleContractor, RoleQAVerifier} {
+		if !IsValidRole(r) {
+			t.Errorf("IsValidRole(%q) = false, want true", r)
+		}
+	}
+	for _, bad := range []Role{"", "unknown", "admin", "Lead"} {
+		if IsValidRole(bad) {
+			t.Errorf("IsValidRole(%q) = true, want false", bad)
+		}
+	}
+}
+
+func TestForbiddenGlobsEnforcedAcrossDeskAndHandoffZones(t *testing.T) {
+	ws, _ := setupOfficeFixture(t)
+	ctx := context.Background()
+
+	deskPem := filepath.Join(ws, ".office", "desks", "backend-lead", "private-key.pem")
+	handoffPem := filepath.Join(ws, ".office", "handoff", "CO-008", "private-key.pem")
+	for _, p := range []string{deskPem, handoffPem} {
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte("secret"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	lead := mustAuth(t, Policy{
+		WorkspaceRoot:  ws,
+		SeatID:         "backend-lead",
+		Role:           RoleLead,
+		ActiveTickets:  []string{"CO-008"},
+		ReadGlobs:      []string{"**"},
+		WriteGlobs:     []string{"internal/**"},
+		ForbiddenGlobs: []string{"**/*.pem"},
+	})
+
+	assertDenied(t, lead.AuthorizePath(ctx, acp.FileOpRead, deskPem), false, "desk read forbidden .pem")
+	assertDenied(t, lead.AuthorizePath(ctx, acp.FileOpWrite, deskPem), false, "desk write forbidden .pem")
+	assertDenied(t, lead.AuthorizePath(ctx, acp.FileOpRead, handoffPem), false, "handoff read forbidden .pem")
+	assertDenied(t, lead.AuthorizePath(ctx, acp.FileOpWrite, handoffPem), false, "handoff write forbidden .pem")
+	assertDenied(t, lead.AuthorizeToolCall(ctx, ToolCall{ToolName: "read_file", Paths: []string{deskPem}}), false, "tool call read forbidden desk .pem")
+	assertDenied(t, lead.AuthorizeToolCall(ctx, ToolCall{ToolName: "read_file", Paths: []string{handoffPem}}), false, "tool call read forbidden handoff .pem")
+	if err := lead.AuthorizePath(ctx, acp.FileOpRead, filepath.Join(ws, ".office", "desks", "backend-lead", "notes.md")); err != nil {
+		t.Fatalf("non-forbidden desk read unexpected err: %v", err)
+	}
+}
