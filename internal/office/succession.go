@@ -131,6 +131,9 @@ type SuccessionService struct {
 	beforeSelectivePublish func()
 	beforeSelectiveCommit  func()
 	writeAtomic            func(root *os.Root, name string, data []byte, perm os.FileMode) error
+	removeAll              func(path string) error
+	upsertSeat             func(ctx context.Context, seat store.Seat, actor string) (store.Event, error)
+	recordSuccession       func(ctx context.Context, succession store.Succession, actor string) (store.Event, error)
 }
 
 // NewSuccessionService creates a validated SuccessionService rooted at workspaceRoot.
@@ -523,10 +526,41 @@ func verifyNoSymlinkSegments(root *os.Root, normSlashPath string) error {
 	return nil
 }
 
-func (s *SuccessionService) rollbackSeat(ctx context.Context, seat store.Seat) {
+func (s *SuccessionService) doRemoveAll(path string) error {
+	if s.removeAll != nil {
+		return s.removeAll(path)
+	}
+	return os.RemoveAll(path)
+}
+
+func (s *SuccessionService) doUpsertSeat(ctx context.Context, seat store.Seat, actor string) (store.Event, error) {
+	if s.upsertSeat != nil {
+		return s.upsertSeat(ctx, seat, actor)
+	}
+	return s.store.UpsertSeat(ctx, seat, actor)
+}
+
+func (s *SuccessionService) doRecordSuccession(ctx context.Context, succession store.Succession, actor string) (store.Event, error) {
+	if s.recordSuccession != nil {
+		return s.recordSuccession(ctx, succession, actor)
+	}
+	return s.store.RecordSuccession(ctx, succession, actor)
+}
+
+func (s *SuccessionService) removeDirReportingPath(label, path string) error {
+	if err := s.doRemoveAll(path); err != nil {
+		return fmt.Errorf("office: failed to remove %s (left at %s): %w", label, path, err)
+	}
+	return nil
+}
+
+func (s *SuccessionService) rollbackSeat(ctx context.Context, seat store.Seat) error {
 	rbCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 	defer cancel()
-	_, _ = s.store.UpsertSeat(rbCtx, seat, ceoActor)
+	if _, err := s.doUpsertSeat(rbCtx, seat, ceoActor); err != nil {
+		return fmt.Errorf("office: rollback seat %q: %w", seat.ID, err)
+	}
+	return nil
 }
 
 func collectRootFiles(root *os.Root, relDir string) ([]string, error) {
@@ -665,14 +699,15 @@ func (s *SuccessionService) executeInherit(
 		updatedSeat.Model = strings.TrimSpace(req.NewModel)
 	}
 
-	if _, err := s.store.UpsertSeat(ctx, updatedSeat, ceoActor); err != nil {
+	if _, err := s.doUpsertSeat(ctx, updatedSeat, ceoActor); err != nil {
+		var rbHandoverErr error
 		if handoverNote != "" {
-			s.rollbackHandover(req.SeatID, prevHandover, prevHandoverPerm, hadPrevHandover)
+			rbHandoverErr = s.rollbackHandover(req.SeatID, prevHandover, prevHandoverPerm, hadPrevHandover)
 		}
-		return SuccessionResult{}, fmt.Errorf("office: update seat %q: %w", req.SeatID, err)
+		return SuccessionResult{}, errors.Join(fmt.Errorf("office: update seat %q: %w", req.SeatID, err), rbHandoverErr)
 	}
 
-	ev, err := s.store.RecordSuccession(ctx, store.Succession{
+	ev, err := s.doRecordSuccession(ctx, store.Succession{
 		ID:                  successionID,
 		SeatID:              req.SeatID,
 		Mode:                string(SuccessionInherit),
@@ -684,11 +719,12 @@ func (s *SuccessionService) executeInherit(
 		HandoverNote:        handoverNote,
 	}, ceoActor)
 	if err != nil {
-		s.rollbackSeat(ctx, seat)
+		rbSeatErr := s.rollbackSeat(ctx, seat)
+		var rbHandoverErr error
 		if handoverNote != "" {
-			s.rollbackHandover(req.SeatID, prevHandover, prevHandoverPerm, hadPrevHandover)
+			rbHandoverErr = s.rollbackHandover(req.SeatID, prevHandover, prevHandoverPerm, hadPrevHandover)
 		}
-		return SuccessionResult{}, fmt.Errorf("office: record succession %q: %w", successionID, err)
+		return SuccessionResult{}, errors.Join(fmt.Errorf("office: record succession %q: %w", successionID, err), rbSeatErr, rbHandoverErr)
 	}
 
 	return SuccessionResult{
@@ -763,25 +799,21 @@ func (s *SuccessionService) executeArchive(
 		ArchiveID:         archiveID,
 		HandoverNote:      handoverNote,
 	}); err != nil {
-		_ = os.RemoveAll(stagingDeskAbs)
-		return SuccessionResult{}, err
+		return SuccessionResult{}, errors.Join(err, s.removeDirReportingPath("staging desk", stagingDeskAbs))
 	}
 
 	deskExisted, err := pathExistsNoFollow(deskAbs)
 	if err != nil {
-		_ = os.RemoveAll(stagingDeskAbs)
-		return SuccessionResult{}, fmt.Errorf("office: inspect desk %q: %w", req.SeatID, err)
+		return SuccessionResult{}, errors.Join(fmt.Errorf("office: inspect desk %q: %w", req.SeatID, err), s.removeDirReportingPath("staging desk", stagingDeskAbs))
 	}
 
 	if deskExisted {
 		if err := os.Rename(deskAbs, archiveAbs); err != nil {
-			_ = os.RemoveAll(stagingDeskAbs)
-			return SuccessionResult{}, fmt.Errorf("office: move desk to archive %q: %w", archiveID, err)
+			return SuccessionResult{}, errors.Join(fmt.Errorf("office: move desk to archive %q: %w", archiveID, err), s.removeDirReportingPath("staging desk", stagingDeskAbs))
 		}
 	} else {
 		if err := os.Mkdir(archiveAbs, 0o755); err != nil {
-			_ = os.RemoveAll(stagingDeskAbs)
-			return SuccessionResult{}, fmt.Errorf("office: create archive %q: %w", archiveID, err)
+			return SuccessionResult{}, errors.Join(fmt.Errorf("office: create archive %q: %w", archiveID, err), s.removeDirReportingPath("staging desk", stagingDeskAbs))
 		}
 	}
 
@@ -824,12 +856,12 @@ func (s *SuccessionService) executeArchive(
 		updatedSeat.Model = strings.TrimSpace(req.NewModel)
 	}
 
-	if _, err := s.store.UpsertSeat(ctx, updatedSeat, ceoActor); err != nil {
+	if _, err := s.doUpsertSeat(ctx, updatedSeat, ceoActor); err != nil {
 		rbErr := s.rollbackActivatedArchive(req.SeatID, deskAbs, archiveAbs, deskExisted, preservedMetaName, wroteMeta, stagedSnap)
 		return SuccessionResult{}, errors.Join(fmt.Errorf("office: update seat %q: %w", req.SeatID, err), rbErr)
 	}
 
-	ev, err := s.store.RecordSuccession(ctx, store.Succession{
+	ev, err := s.doRecordSuccession(ctx, store.Succession{
 		ID:                  successionID,
 		SeatID:              req.SeatID,
 		Mode:                string(SuccessionArchive),
@@ -841,9 +873,9 @@ func (s *SuccessionService) executeArchive(
 		HandoverNote:        handoverNote,
 	}, ceoActor)
 	if err != nil {
-		s.rollbackSeat(ctx, seat)
+		rbSeatErr := s.rollbackSeat(ctx, seat)
 		rbErr := s.rollbackActivatedArchive(req.SeatID, deskAbs, archiveAbs, deskExisted, preservedMetaName, wroteMeta, stagedSnap)
-		return SuccessionResult{}, errors.Join(fmt.Errorf("office: record succession %q: %w", successionID, err), rbErr)
+		return SuccessionResult{}, errors.Join(fmt.Errorf("office: record succession %q: %w", successionID, err), rbSeatErr, rbErr)
 	}
 
 	return SuccessionResult{
@@ -901,9 +933,11 @@ func (s *SuccessionService) executeSelective(
 	backupDeskName := ".tmp-backup-" + s.nextID()
 	backupDeskAbs := filepath.Join(s.workspaceRoot, ".office", "desks", backupDeskName)
 
-	cleanupStaging := func() {
-		_ = os.RemoveAll(stagingDeskAbs)
-		_ = os.RemoveAll(stagingArchiveAbs)
+	cleanupStaging := func() error {
+		return errors.Join(
+			s.removeDirReportingPath("staging desk", stagingDeskAbs),
+			s.removeDirReportingPath("staging archive", stagingArchiveAbs),
+		)
 	}
 
 	deskInfo, statErr := os.Lstat(deskAbs)
@@ -967,8 +1001,7 @@ func (s *SuccessionService) executeSelective(
 		ArchivedAt:        now,
 	})
 	if err != nil {
-		cleanupStaging()
-		return SuccessionResult{}, errors.Join(err, restoreDesk())
+		return SuccessionResult{}, errors.Join(err, cleanupStaging(), restoreDesk())
 	}
 
 	if s.beforeSelectivePublish != nil {
@@ -977,40 +1010,39 @@ func (s *SuccessionService) executeSelective(
 
 	stagedSnap, err := snapshotDir(stagingDeskAbs)
 	if err != nil {
-		cleanupStaging()
-		return SuccessionResult{}, errors.Join(fmt.Errorf("office: snapshot selective staged desk %q: %w", req.SeatID, err), restoreDesk())
+		return SuccessionResult{}, errors.Join(fmt.Errorf("office: snapshot selective staged desk %q: %w", req.SeatID, err), cleanupStaging(), restoreDesk())
 	}
 
 	if err := os.Rename(stagingArchiveAbs, archiveAbs); err != nil {
-		cleanupStaging()
-		return SuccessionResult{}, errors.Join(fmt.Errorf("office: publish archive %q: %w", archiveID, err), restoreDesk())
+		return SuccessionResult{}, errors.Join(fmt.Errorf("office: publish archive %q: %w", archiveID, err), cleanupStaging(), restoreDesk())
 	}
 	if err := os.Rename(stagingDeskAbs, deskAbs); err != nil {
-		_ = os.RemoveAll(archiveAbs)
-		cleanupStaging()
-		return SuccessionResult{}, errors.Join(fmt.Errorf("office: activate selective desk %q: %w", req.SeatID, err), restoreDesk())
+		rmArchiveErr := s.removeDirReportingPath("uncommitted archive", archiveAbs)
+		return SuccessionResult{}, errors.Join(fmt.Errorf("office: activate selective desk %q: %w", req.SeatID, err), rmArchiveErr, cleanupStaging(), restoreDesk())
 	}
 
 	// Verify no in-flight os.Root-anchored writer mutated backupDeskAbs after
 	// partitioning copied it (before committing the DB transition).
 	if changed, cmpErr := dirDiffersFromSnapshot(backupDeskAbs, backupSnap); cmpErr != nil || changed {
 		rbErr := s.rollbackActivatedDesk(req.SeatID, deskAbs, backupDeskAbs, stagedSnap)
+		var rmArchiveErr error
 		if rbErr == nil {
-			_ = os.RemoveAll(archiveAbs)
+			rmArchiveErr = s.removeDirReportingPath("uncommitted archive", archiveAbs)
 		}
 		if cmpErr != nil {
-			return SuccessionResult{}, errors.Join(fmt.Errorf("office: verify detached desk %q before commit: %w", req.SeatID, cmpErr), rbErr)
+			return SuccessionResult{}, errors.Join(fmt.Errorf("office: verify detached desk %q before commit: %w", req.SeatID, cmpErr), rbErr, rmArchiveErr)
 		}
-		return SuccessionResult{}, errors.Join(fmt.Errorf("office: detected concurrent writes to detached desk %q during selective succession; rolled back to preserve all writes", req.SeatID), rbErr)
+		return SuccessionResult{}, errors.Join(fmt.Errorf("office: detected concurrent writes to detached desk %q during selective succession; rolled back to preserve all writes", req.SeatID), rbErr, rmArchiveErr)
 	}
 
 	selectedJSON, err := json.Marshal(selectedFolders)
 	if err != nil {
 		rbErr := s.rollbackActivatedDesk(req.SeatID, deskAbs, backupDeskAbs, stagedSnap)
+		var rmArchiveErr error
 		if rbErr == nil {
-			_ = os.RemoveAll(archiveAbs)
+			rmArchiveErr = s.removeDirReportingPath("uncommitted archive", archiveAbs)
 		}
-		return SuccessionResult{}, errors.Join(fmt.Errorf("office: marshal selected folders: %w", err), rbErr)
+		return SuccessionResult{}, errors.Join(fmt.Errorf("office: marshal selected folders: %w", err), rbErr, rmArchiveErr)
 	}
 
 	if s.beforeSelectiveCommit != nil {
@@ -1024,15 +1056,16 @@ func (s *SuccessionService) executeSelective(
 		updatedSeat.Model = strings.TrimSpace(req.NewModel)
 	}
 
-	if _, err := s.store.UpsertSeat(ctx, updatedSeat, ceoActor); err != nil {
+	if _, err := s.doUpsertSeat(ctx, updatedSeat, ceoActor); err != nil {
 		rbErr := s.rollbackActivatedDesk(req.SeatID, deskAbs, backupDeskAbs, stagedSnap)
+		var rmArchiveErr error
 		if rbErr == nil {
-			_ = os.RemoveAll(archiveAbs)
+			rmArchiveErr = s.removeDirReportingPath("uncommitted archive", archiveAbs)
 		}
-		return SuccessionResult{}, errors.Join(fmt.Errorf("office: update seat %q: %w", req.SeatID, err), rbErr)
+		return SuccessionResult{}, errors.Join(fmt.Errorf("office: update seat %q: %w", req.SeatID, err), rbErr, rmArchiveErr)
 	}
 
-	ev, err := s.store.RecordSuccession(ctx, store.Succession{
+	ev, err := s.doRecordSuccession(ctx, store.Succession{
 		ID:                  successionID,
 		SeatID:              req.SeatID,
 		Mode:                string(SuccessionSelective),
@@ -1044,12 +1077,13 @@ func (s *SuccessionService) executeSelective(
 		HandoverNote:        handoverNote,
 	}, ceoActor)
 	if err != nil {
-		s.rollbackSeat(ctx, seat)
+		rbSeatErr := s.rollbackSeat(ctx, seat)
 		rbErr := s.rollbackActivatedDesk(req.SeatID, deskAbs, backupDeskAbs, stagedSnap)
+		var rmArchiveErr error
 		if rbErr == nil {
-			_ = os.RemoveAll(archiveAbs)
+			rmArchiveErr = s.removeDirReportingPath("uncommitted archive", archiveAbs)
 		}
-		return SuccessionResult{}, errors.Join(fmt.Errorf("office: record succession %q: %w", successionID, err), rbErr)
+		return SuccessionResult{}, errors.Join(fmt.Errorf("office: record succession %q: %w", successionID, err), rbSeatErr, rbErr, rmArchiveErr)
 	}
 
 	res := SuccessionResult{
@@ -1082,7 +1116,9 @@ func (s *SuccessionService) executeSelective(
 		return res, fmt.Errorf("office: succession %q committed, but late writes detected in detached desk (preserved at %s)", successionID, preservedPath)
 	}
 
-	_ = os.RemoveAll(backupDeskAbs)
+	if rmErr := s.doRemoveAll(backupDeskAbs); rmErr != nil {
+		return res, fmt.Errorf("office: succession %q committed, but failed to remove detached backup desk (left at %s): %w", successionID, backupDeskAbs, rmErr)
+	}
 
 	return res, nil
 }
@@ -1767,7 +1803,9 @@ func (s *SuccessionService) rollbackActivatedDesk(seatID, deskAbs, detachedAbs s
 		return errors.Join(errs...)
 	}
 
-	_ = os.RemoveAll(stagedOutAbs)
+	if rmErr := s.removeDirReportingPath("rolled-back desk", stagedOutAbs); rmErr != nil {
+		errs = append(errs, rmErr)
+	}
 	return errors.Join(errs...)
 }
 
@@ -1798,13 +1836,18 @@ func (s *SuccessionService) rollbackActivatedArchive(seatID, deskAbs, archiveAbs
 		return errors.Join(errs...)
 	}
 
-	_ = os.RemoveAll(stagedOutAbs)
+	if rmErr := s.removeDirReportingPath("rolled-back desk", stagedOutAbs); rmErr != nil {
+		return rmErr
+	}
 	return nil
 }
 
 func (s *SuccessionService) rollbackArchiveMove(seatID, deskAbs, archiveAbs, stagingDeskAbs string, deskExisted bool, preservedMetaName string, wroteMeta bool) error {
+	var errs []error
 	if stagingDeskAbs != "" {
-		_ = os.RemoveAll(stagingDeskAbs)
+		if rmErr := s.removeDirReportingPath("staging desk", stagingDeskAbs); rmErr != nil {
+			errs = append(errs, rmErr)
+		}
 	}
 	if deskExisted {
 		if preservedMetaName != "" {
@@ -1813,26 +1856,35 @@ func (s *SuccessionService) rollbackArchiveMove(seatID, deskAbs, archiveAbs, sta
 			// Always restore the intact predecessor backup rather than deleting it,
 			// so a partial write before an error can never leave a damaged file behind.
 			if err := os.Rename(preservedPath, metaPath); err != nil && !errors.Is(err, os.ErrNotExist) {
-				_ = os.Remove(metaPath)
-				_ = os.Rename(preservedPath, metaPath)
+				if remErr := os.Remove(metaPath); remErr != nil && !errors.Is(remErr, os.ErrNotExist) {
+					errs = append(errs, fmt.Errorf("office: remove partial metadata %q before restore: %w", metaPath, remErr))
+				}
+				if retryErr := os.Rename(preservedPath, metaPath); retryErr != nil && !errors.Is(retryErr, os.ErrNotExist) {
+					errs = append(errs, fmt.Errorf("office: restore predecessor metadata from %q to %q: %w", preservedPath, metaPath, retryErr))
+				}
 			}
 		} else if wroteMeta {
-			_ = os.Remove(filepath.Join(archiveAbs, chatMetadataFilename))
+			metaPath := filepath.Join(archiveAbs, chatMetadataFilename)
+			if remErr := os.Remove(metaPath); remErr != nil && !errors.Is(remErr, os.ErrNotExist) {
+				errs = append(errs, fmt.Errorf("office: remove written metadata %q: %w", metaPath, remErr))
+			}
 		}
 		conflictAbs, err := s.restoreDetachedDesk(seatID, deskAbs, archiveAbs)
 		if err != nil {
 			if conflictAbs != "" {
-				return fmt.Errorf("%w (conflicting desk preserved at %s)", err, conflictAbs)
+				errs = append(errs, fmt.Errorf("%w (conflicting desk preserved at %s)", err, conflictAbs))
+			} else {
+				errs = append(errs, err)
 			}
-			return err
+		} else if conflictAbs != "" {
+			errs = append(errs, fmt.Errorf("office: conflicting writes to desk %q during archive rollback were preserved at %s", seatID, conflictAbs))
 		}
-		if conflictAbs != "" {
-			return fmt.Errorf("office: conflicting writes to desk %q during archive rollback were preserved at %s", seatID, conflictAbs)
-		}
-		return nil
+		return errors.Join(errs...)
 	}
-	_ = os.RemoveAll(archiveAbs)
-	return nil
+	if rmErr := s.removeDirReportingPath("uncommitted archive", archiveAbs); rmErr != nil {
+		errs = append(errs, rmErr)
+	}
+	return errors.Join(errs...)
 }
 
 func pathExistsNoFollow(p string) (bool, error) {
@@ -1945,20 +1997,25 @@ func (s *SuccessionService) writeOrAppendHandover(seatID string, d handoverData,
 	return prev, perm, existed, nil
 }
 
-func (s *SuccessionService) rollbackHandover(seatID string, prev []byte, perm os.FileMode, existed bool) {
+func (s *SuccessionService) rollbackHandover(seatID string, prev []byte, perm os.FileMode, existed bool) error {
 	root, err := s.openSafeDir([]string{".office", "desks", seatID})
 	if err != nil {
-		return
+		return fmt.Errorf("office: rollback handover for %q: %w", seatID, err)
 	}
 	defer root.Close()
 	if existed {
 		if perm == 0 {
 			perm = 0o644
 		}
-		_ = s.writeFileAtomic(root, handoverFilename, prev, perm)
-	} else {
-		_ = root.Remove(handoverFilename)
+		if err := s.writeFileAtomic(root, handoverFilename, prev, perm); err != nil {
+			return fmt.Errorf("office: rollback handover %s for %q: %w", handoverFilename, seatID, err)
+		}
+		return nil
 	}
+	if err := root.Remove(handoverFilename); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("office: remove handover %s during rollback for %q: %w", handoverFilename, seatID, err)
+	}
+	return nil
 }
 
 func writeFileInRoot(root *os.Root, name string, data []byte, perm os.FileMode) error {

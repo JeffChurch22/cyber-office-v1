@@ -1335,7 +1335,9 @@ func TestSuccession_InheritHandoverAtomicWritePreservesContentAndMode(t *testing
 		rollbackPerm = perm
 		return writeFileAtomicInRoot(root, name, data, perm)
 	}
-	svc.rollbackHandover("backend-lead", []byte(origContent), 0o600, true)
+	if err := svc.rollbackHandover("backend-lead", []byte(origContent), 0o600, true); err != nil {
+		t.Fatalf("rollbackHandover: %v", err)
+	}
 	if !rollbackUsedAtomic {
 		t.Fatal("rollbackHandover did not use atomic writer")
 	}
@@ -1358,19 +1360,26 @@ func TestSuccession_RejectsConInConOutReservedNames(t *testing.T) {
 	}
 }
 
-func extractPreservedPath(errStr string) string {
-	const marker = "preserved at "
-	idx := strings.Index(errStr, marker)
-	if idx < 0 {
-		return ""
+func findPreservedConflictDir(t *testing.T, desksDir, seatID, errStr string) string {
+	t.Helper()
+	entries, err := os.ReadDir(desksDir)
+	if err != nil {
+		t.Fatalf("ReadDir(%s): %v", desksDir, err)
 	}
-	rest := errStr[idx+len(marker):]
-	for _, stop := range []string{")", "\n", " "} {
-		if cut := strings.Index(rest, stop); cut >= 0 {
-			rest = rest[:cut]
+	prefix := ".conflict-" + seatID + "-"
+	var matches []string
+	for _, entry := range entries {
+		if entry.IsDir() && strings.HasPrefix(entry.Name(), prefix) {
+			matches = append(matches, filepath.Join(desksDir, entry.Name()))
 		}
 	}
-	return strings.TrimSpace(rest)
+	if len(matches) != 1 {
+		t.Fatalf("found %d conflict dirs with prefix %q in %s (want 1); err was: %v", len(matches), prefix, desksDir, errStr)
+	}
+	if !strings.Contains(errStr, matches[0]) {
+		t.Fatalf("error %q did not report preserved conflict path %q", errStr, matches[0])
+	}
+	return matches[0]
 }
 
 func TestSuccession_SelectiveParentCreatingLateWritePreservesBothDesks(t *testing.T) {
@@ -1412,10 +1421,7 @@ func TestSuccession_SelectiveParentCreatingLateWritePreservesBothDesks(t *testin
 	}
 
 	// The conflicting late write must be preserved and named in the returned error.
-	conflictPath := extractPreservedPath(err.Error())
-	if conflictPath == "" {
-		t.Fatalf("error did not report preserved conflict path: %v", err)
-	}
+	conflictPath := findPreservedConflictDir(t, filepath.Join(ws, ".office", "desks"), "backend-lead", err.Error())
 	if b, readErr := os.ReadFile(filepath.Join(conflictPath, "notes", "late.md")); readErr != nil || string(b) != "late write survives" {
 		t.Fatalf("late write not preserved at %q: (%q, %v)", conflictPath, string(b), readErr)
 	}
@@ -1462,10 +1468,7 @@ func TestSuccession_ArchiveParentCreatingLateWritePreservesBothDesks(t *testing.
 		t.Fatalf("original old/b.md not restored at deskAbs: (%q, %v)", string(b), readErr)
 	}
 
-	conflictPath := extractPreservedPath(err.Error())
-	if conflictPath == "" {
-		t.Fatalf("error did not report preserved conflict path: %v", err)
-	}
+	conflictPath := findPreservedConflictDir(t, filepath.Join(ws, ".office", "desks"), "backend-lead", err.Error())
 	if b, readErr := os.ReadFile(filepath.Join(conflictPath, "notes", "late.md")); readErr != nil || string(b) != "late archive write" {
 		t.Fatalf("late write not preserved at %q: (%q, %v)", conflictPath, string(b), readErr)
 	}
@@ -1565,10 +1568,7 @@ func TestSuccession_SelectiveRollbackPreservesLateWriteInNewDesk(t *testing.T) {
 	}
 
 	// Late write to the activated desk must be preserved instead of deleted by RemoveAll.
-	conflictPath := extractPreservedPath(err.Error())
-	if conflictPath == "" {
-		t.Fatalf("error did not report preserved conflict path: %v", err)
-	}
+	conflictPath := findPreservedConflictDir(t, filepath.Join(ws, ".office", "desks"), "backend-lead", err.Error())
 	if b, readErr := os.ReadFile(filepath.Join(conflictPath, "new-desk-late.md")); readErr != nil || string(b) != "keep during rollback" {
 		t.Fatalf("new-desk-late.md not preserved at %q: (%q, %v)", conflictPath, string(b), readErr)
 	}
@@ -1594,5 +1594,157 @@ func TestSuccession_WriteFileAtomicPreservesPermissions(t *testing.T) {
 	}
 	if got := info.Mode().Perm(); got != 0o660 {
 		t.Fatalf("mode = %o, want 660", got)
+	}
+}
+
+func TestSuccession_RollbackSeatFailureSurfaced(t *testing.T) {
+	modes := []struct {
+		name            string
+		mode            SuccessionMode
+		selectedFolders []string
+	}{
+		{name: "inherit", mode: SuccessionInherit},
+		{name: "archive", mode: SuccessionArchive},
+		{name: "selective", mode: SuccessionSelective, selectedFolders: []string{"keep"}},
+	}
+
+	for _, tc := range modes {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			ws, st, svc := setupSuccessionEnv(t)
+			seedDeskFile(t, ws, "backend-lead", "keep/a.md", "keep me")
+			seedDeskFile(t, ws, "backend-lead", "old/b.md", "archive me")
+
+			recordErr := errors.New("injected record succession failure")
+			rollbackErr := errors.New("injected rollback seat failure")
+			upsertCalls := 0
+			svc.upsertSeat = func(ctx context.Context, seat store.Seat, actor string) (store.Event, error) {
+				upsertCalls++
+				if upsertCalls == 2 {
+					return store.Event{}, rollbackErr
+				}
+				return st.UpsertSeat(ctx, seat, actor)
+			}
+			svc.recordSuccession = func(ctx context.Context, succession store.Succession, actor string) (store.Event, error) {
+				return store.Event{}, recordErr
+			}
+
+			_, err := svc.ExecuteSuccession(ctx, SuccessionRequest{
+				SeatID:          "backend-lead",
+				Mode:            tc.mode,
+				DecisionBy:      "ceo",
+				SelectedFolders: tc.selectedFolders,
+				HandoverNote:    "test note",
+			})
+			if !errors.Is(err, recordErr) {
+				t.Fatalf("err = %v, want recordErr", err)
+			}
+			if !errors.Is(err, rollbackErr) {
+				t.Fatalf("err = %v, want rollbackErr joined when rollbackSeat fails", err)
+			}
+		})
+	}
+}
+
+func TestSuccession_RollbackHandoverFailureSurfaced(t *testing.T) {
+	ctx := context.Background()
+	ws, _, svc := setupSuccessionEnv(t)
+	seedDeskFile(t, ws, "backend-lead", "HANDOVER.md", "# existing handover\n")
+
+	upsertErr := errors.New("injected upsert failure")
+	handoverRollbackErr := errors.New("injected handover rollback failure")
+	svc.upsertSeat = func(ctx context.Context, seat store.Seat, actor string) (store.Event, error) {
+		return store.Event{}, upsertErr
+	}
+	writeCalls := 0
+	svc.writeAtomic = func(root *os.Root, name string, data []byte, perm os.FileMode) error {
+		writeCalls++
+		if writeCalls == 2 {
+			return handoverRollbackErr
+		}
+		return writeFileAtomicInRoot(root, name, data, perm)
+	}
+
+	_, err := svc.ExecuteSuccession(ctx, SuccessionRequest{
+		SeatID:       "backend-lead",
+		Mode:         SuccessionInherit,
+		DecisionBy:   "ceo",
+		HandoverNote: "note that triggers handover write",
+	})
+	if !errors.Is(err, upsertErr) {
+		t.Fatalf("err = %v, want upsertErr", err)
+	}
+	if !errors.Is(err, handoverRollbackErr) {
+		t.Fatalf("err = %v, want handoverRollbackErr joined when rollbackHandover fails", err)
+	}
+}
+
+func TestSuccession_SelectiveBackupDeleteFailureSurfaced(t *testing.T) {
+	ctx := context.Background()
+	ws, _, svc := setupSuccessionEnv(t)
+	seedDeskFile(t, ws, "backend-lead", "keep/a.md", "keep me")
+	seedDeskFile(t, ws, "backend-lead", "old/b.md", "archive me")
+
+	rmErr := errors.New("injected backup remove failure")
+	var failedPath string
+	svc.removeAll = func(path string) error {
+		if strings.Contains(filepath.Base(path), ".tmp-backup-") {
+			failedPath = path
+			return rmErr
+		}
+		return os.RemoveAll(path)
+	}
+
+	res, err := svc.ExecuteSuccession(ctx, SuccessionRequest{
+		SeatID:          "backend-lead",
+		Mode:            SuccessionSelective,
+		DecisionBy:      "ceo",
+		SelectedFolders: []string{"keep"},
+	})
+	if res.SuccessionID == "" {
+		t.Fatalf("expected committed SuccessionResult even when backup delete failed, got %+v", res)
+	}
+	if !errors.Is(err, rmErr) {
+		t.Fatalf("err = %v, want rmErr when backup desk deletion fails", err)
+	}
+	if failedPath == "" || !strings.Contains(err.Error(), failedPath) {
+		t.Fatalf("err = %v, want leftover backup path %q named in error", err, failedPath)
+	}
+}
+
+func TestSuccession_RollbackDeleteFailureSurfaced(t *testing.T) {
+	ctx := context.Background()
+	ws, _, svc := setupSuccessionEnv(t)
+	seedDeskFile(t, ws, "backend-lead", "keep/a.md", "keep me")
+	seedDeskFile(t, ws, "backend-lead", "old/b.md", "archive me")
+
+	upsertErr := errors.New("injected upsert failure")
+	rmErr := errors.New("injected rollback remove failure")
+	var failedPath string
+	svc.upsertSeat = func(ctx context.Context, seat store.Seat, actor string) (store.Event, error) {
+		return store.Event{}, upsertErr
+	}
+	svc.removeAll = func(path string) error {
+		if strings.Contains(filepath.Base(path), ".tmp-rollback-") {
+			failedPath = path
+			return rmErr
+		}
+		return os.RemoveAll(path)
+	}
+
+	_, err := svc.ExecuteSuccession(ctx, SuccessionRequest{
+		SeatID:          "backend-lead",
+		Mode:            SuccessionSelective,
+		DecisionBy:      "ceo",
+		SelectedFolders: []string{"keep"},
+	})
+	if !errors.Is(err, upsertErr) {
+		t.Fatalf("err = %v, want upsertErr", err)
+	}
+	if !errors.Is(err, rmErr) {
+		t.Fatalf("err = %v, want rmErr when rollback temp dir deletion fails", err)
+	}
+	if failedPath == "" || !strings.Contains(err.Error(), failedPath) {
+		t.Fatalf("err = %v, want leftover rollback path %q named in error", err, failedPath)
 	}
 }
