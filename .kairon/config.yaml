@@ -1,7 +1,8 @@
 repo: "jbrinkman/kairon"
 label: "kairon"
 poll_interval: 1m
-max_retries: 3
+max_retries: 10
+max_qa_retries: 10
 console_logging: false
 enable_copilot_review: false
 
