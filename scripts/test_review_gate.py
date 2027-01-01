@@ -4,6 +4,8 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
+import io
 import json
 import sys
 import tempfile
@@ -376,22 +378,33 @@ class ReviewGateTests(unittest.TestCase):
                 {"number": 2, "head": {"sha": "sha2"}, "base": {"ref": "main"}, "draft": False, "user": {"login": "co-frontend-lead[bot]"}, "title": "PR2", "html_url": ""},
             ]
 
+            recorded: dict[str, set[str]] = {}
+
             def fake_paginated(_broker, _seat, endpoint):
                 if endpoint.endswith("/pulls?state=open"):
                     return pulls
                 if "/pulls/1/reviews" in endpoint:
-                    # Verify first_seen for PR #1 was already persisted BEFORE this fetch.
+                    # Record first_seen snapshot BEFORE this fetch; assert after run_check returns
+                    # so AssertionError cannot be swallowed into CHECK_ERROR.
                     _, seen_mid = rg.load_gate_state(state_file)
-                    self.assertIn(f"{args.repo}#1:sha1", seen_mid)
+                    recorded["pr1_mid"] = set(seen_mid.keys())
                     raise RuntimeError("transient network failure on PR #1")
                 return []
 
+            buf = io.StringIO()
             with (
                 mock.patch.object(rg, "broker_api_get_paginated", side_effect=fake_paginated),
                 mock.patch.object(rg, "fetch_unresolved_threads", return_value=0),
+                contextlib.redirect_stdout(buf),
             ):
                 rc = rg.run_check(args)
             self.assertEqual(rc, 0)
+            self.assertIn(f"{args.repo}#1:sha1", recorded.get("pr1_mid", set()))
+            payload = json.loads(buf.getvalue())
+            by_pr = {r["pr_number"]: r for r in payload["results"]}
+            self.assertEqual(by_pr[1]["state"], "CHECK_ERROR")
+            self.assertIn("transient network failure on PR #1", by_pr[1]["error"])
+            self.assertEqual(by_pr[2]["state"], "WAITING_FOR_BOTH")
             _, first_seen = rg.load_gate_state(state_file)
             self.assertIn(f"{args.repo}#1:sha1", first_seen)
             self.assertIn(f"{args.repo}#2:sha2", first_seen)
@@ -489,24 +502,32 @@ class ReviewGateTests(unittest.TestCase):
                 {"number": 2, "head": {"sha": "sha2"}, "base": {"ref": "main"}, "draft": False, "user": {"login": "co-frontend-lead[bot]"}, "title": "PR2", "html_url": ""},
             ]
 
-            calls = {"count": 0}
+            calls: list[int] = []
 
-            def fake_post(*_a, **_kw) -> None:
-                calls["count"] += 1
-                if calls["count"] == 2:
-                    raise RuntimeError("boom on PR #2")
+            def fake_post(_broker, _seat, _repo, pr_number, _body) -> None:
+                calls.append(pr_number)
+                if pr_number == 1:
+                    raise RuntimeError("boom on PR #1")
 
+            buf = io.StringIO()
+            stderr_buf = io.StringIO()
             with (
                 mock.patch.object(rg, "broker_api_get_paginated", side_effect=[pulls, [], [], [], []]),
                 mock.patch.object(rg, "fetch_unresolved_threads", return_value=0),
                 mock.patch.object(rg, "broker_post_comment", side_effect=fake_post),
+                contextlib.redirect_stdout(buf),
+                contextlib.redirect_stderr(stderr_buf),
             ):
-                with self.assertRaises(RuntimeError):
-                    rg.run_check(args)
+                rc = rg.run_check(args)
 
+            self.assertNotEqual(rc, 0)
+            self.assertEqual(calls, [1, 2])
+            payload = json.loads(buf.getvalue())
+            self.assertEqual(len(payload["results"]), 2)
             alerted, _ = rg.load_gate_state(state_file)
-            self.assertIn(f"{args.repo}#1:sha1", alerted)
-            self.assertNotIn(f"{args.repo}#2:sha2", alerted)
+            self.assertNotIn(f"{args.repo}#1:sha1", alerted)
+            self.assertIn(f"{args.repo}#2:sha2", alerted)
+            self.assertIn("PR #1", stderr_buf.getvalue())
 
     def test_is_eligible_pr_filters_draft_base_and_author(self) -> None:
         base_pr = {
@@ -527,6 +548,224 @@ class ReviewGateTests(unittest.TestCase):
             items = rg.broker_api_get_paginated(Path("b"), "co-boss", "/repos/o/r/pulls?state=open", per_page=100)
         self.assertEqual(len(items), 102)
         self.assertEqual(m.call_count, 2)
+
+    def test_future_or_unparseable_qa_fail_still_blocks_older_pass(self) -> None:
+        now = datetime(2026, 12, 31, 12, 0, tzinfo=timezone.utc)
+        for label, bad_ts in [("future", "2026-12-31T12:10:00Z"), ("invalid", "not-a-timestamp")]:
+            with self.subTest(label=label):
+                with tempfile.TemporaryDirectory() as tmp:
+                    vdir = Path(tmp)
+                    (vdir / "01_pass.json").write_text(
+                        json.dumps({
+                            "head_sha": self.sha,
+                            "pr_url": "https://github.com/JeffChurch22/cyber-office-v1/pull/50",
+                            "verdict": "PASS",
+                            "reviewer": "co-qa[bot]",
+                            "reviewed_at": "2026-12-31T11:00:00Z",
+                        }),
+                        encoding="utf-8",
+                    )
+                    (vdir / "02_fail.json").write_text(
+                        json.dumps({
+                            "head_sha": self.sha,
+                            "pr_url": "https://github.com/JeffChurch22/cyber-office-v1/pull/50",
+                            "verdict": "FAIL",
+                            "reviewer": "co-qa[bot]",
+                            "reviewed_at": bad_ts,
+                        }),
+                        encoding="utf-8",
+                    )
+                    verdicts = rg.load_qa_verdicts_detailed(vdir, repo="JeffChurch22/cyber-office-v1", now=now)
+                    key = ("jeffchurch22/cyber-office-v1", 50, self.sha)
+                    self.assertIn(key, verdicts)
+                    self.assertEqual(verdicts[key]["verdict"], "FAIL")
+
+    def test_load_gate_state_handles_non_utf8_file_with_warning(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            state_file = Path(tmp) / "alerts.json"
+            state_file.write_text('{"alerted_keys": ["k1"]}', encoding="utf-16")
+            stderr_buf = io.StringIO()
+            with contextlib.redirect_stderr(stderr_buf):
+                alerted, first_seen = rg.load_gate_state(state_file)
+            self.assertEqual(alerted, set())
+            self.assertEqual(first_seen, {})
+            self.assertIn("WARN:", stderr_buf.getvalue())
+
+    def test_load_qa_verdicts_fails_closed_on_non_utf8_and_corrupt_json(self) -> None:
+        for label, write_fn in [
+            ("utf16", lambda p: p.write_text('{"verdict": "FAIL"}', encoding="utf-16")),
+            ("corrupt", lambda p: p.write_text("{not valid json", encoding="utf-8")),
+        ]:
+            with self.subTest(label=label):
+                with tempfile.TemporaryDirectory() as tmp:
+                    vdir = Path(tmp)
+                    (vdir / "01_pass.json").write_text(
+                        json.dumps({
+                            "head_sha": self.sha,
+                            "pr_url": "https://github.com/JeffChurch22/cyber-office-v1/pull/50",
+                            "verdict": "PASS",
+                            "reviewer": "co-qa[bot]",
+                            "reviewed_at": "2026-12-31T11:00:00Z",
+                        }),
+                        encoding="utf-8",
+                    )
+                    write_fn(vdir / "02_broken.json")
+                    with self.assertRaises(RuntimeError):
+                        rg.load_qa_verdicts_detailed(vdir, repo="JeffChurch22/cyber-office-v1")
+
+    def test_run_check_isolates_corrupt_verdicts_as_check_error(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            vdir = Path(tmp) / "verdicts"
+            vdir.mkdir()
+            (vdir / "broken.json").write_text('{"verdict": "FAIL"}', encoding="utf-16")
+            state_file = Path(tmp) / "alerts.json"
+            args = argparse.Namespace(
+                repo="JeffChurch22/cyber-office-v1",
+                broker="fake",
+                seat="co-boss",
+                verdicts_dir=str(vdir),
+                state_file=str(state_file),
+                max_loops=10,
+                stale_minutes=120,
+                notify_pr=False,
+                json=True,
+            )
+            pulls = [
+                {"number": 1, "head": {"sha": "sha1"}, "base": {"ref": "main"}, "draft": False, "user": {"login": "co-backend-lead[bot]"}, "title": "PR1", "html_url": ""},
+            ]
+            buf = io.StringIO()
+            stderr_buf = io.StringIO()
+            with (
+                mock.patch.object(rg, "broker_api_get_paginated", return_value=pulls),
+                contextlib.redirect_stdout(buf),
+                contextlib.redirect_stderr(stderr_buf),
+            ):
+                rc = rg.run_check(args)
+            self.assertNotEqual(rc, 0)
+            payload = json.loads(buf.getvalue())
+            self.assertEqual(payload["results"][0]["state"], "CHECK_ERROR")
+
+    def test_run_check_isolates_first_seen_save_failure(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            state_file = Path(tmp) / "alerts.json"
+            args = argparse.Namespace(
+                repo="JeffChurch22/cyber-office-v1",
+                broker="fake",
+                seat="co-boss",
+                verdicts_dir=str(Path(tmp) / "verdicts"),
+                state_file=str(state_file),
+                max_loops=10,
+                stale_minutes=120,
+                notify_pr=False,
+                json=True,
+            )
+            pulls = [
+                {"number": 1, "head": {"sha": "sha1"}, "base": {"ref": "main"}, "draft": False, "user": {"login": "co-backend-lead[bot]"}, "title": "PR1", "html_url": ""},
+                {"number": 2, "head": {"sha": "sha2"}, "base": {"ref": "main"}, "draft": False, "user": {"login": "co-frontend-lead[bot]"}, "title": "PR2", "html_url": ""},
+            ]
+            save_calls = {"n": 0}
+
+            def flaky_save(*_a, **_kw) -> None:
+                save_calls["n"] += 1
+                if save_calls["n"] == 1:
+                    raise OSError("disk full")
+
+            buf = io.StringIO()
+            stderr_buf = io.StringIO()
+            with (
+                mock.patch.object(rg, "save_gate_state", side_effect=flaky_save),
+                mock.patch.object(rg, "broker_api_get_paginated", side_effect=[pulls, [], []]),
+                mock.patch.object(rg, "fetch_unresolved_threads", return_value=0),
+                contextlib.redirect_stdout(buf),
+                contextlib.redirect_stderr(stderr_buf),
+            ):
+                rc = rg.run_check(args)
+            self.assertEqual(rc, 0)
+            payload = json.loads(buf.getvalue())
+            by_pr = {r["pr_number"]: r for r in payload["results"]}
+            self.assertEqual(by_pr[1]["state"], "CHECK_ERROR")
+            self.assertIn("disk full", by_pr[1]["error"])
+            self.assertEqual(by_pr[2]["state"], "WAITING_FOR_BOTH")
+
+    def test_fetch_unresolved_threads_rejects_blank_repeated_cursor_and_page_cap(self) -> None:
+        def make_page(has_next: bool, cursor: str | None) -> dict:
+            return {
+                "data": {
+                    "repository": {
+                        "pullRequest": {
+                            "reviewThreads": {
+                                "pageInfo": {"hasNextPage": has_next, "endCursor": cursor},
+                                "nodes": [{"isResolved": False}],
+                            }
+                        }
+                    }
+                }
+            }
+
+        with mock.patch.object(rg, "broker_api_post", return_value=make_page(True, None)):
+            with self.assertRaises(RuntimeError):
+                rg.fetch_unresolved_threads(Path("b"), "co-boss", "JeffChurch22/cyber-office-v1", 50)
+
+        with mock.patch.object(rg, "broker_api_post", return_value=make_page(True, "   ")):
+            with self.assertRaises(RuntimeError):
+                rg.fetch_unresolved_threads(Path("b"), "co-boss", "JeffChurch22/cyber-office-v1", 50)
+
+        with mock.patch.object(rg, "broker_api_post", side_effect=[make_page(True, "c1"), make_page(True, "c1")]):
+            with self.assertRaises(RuntimeError):
+                rg.fetch_unresolved_threads(Path("b"), "co-boss", "JeffChurch22/cyber-office-v1", 50)
+
+        pages = [make_page(True, f"c{i}") for i in range(rg.MAX_PAGINATION_PAGES + 5)]
+        with mock.patch.object(rg, "broker_api_post", side_effect=pages):
+            with self.assertRaises(RuntimeError):
+                rg.fetch_unresolved_threads(Path("b"), "co-boss", "JeffChurch22/cyber-office-v1", 50)
+
+    def test_broker_api_get_paginated_caps_pages(self) -> None:
+        full_page = [{"id": i} for i in range(100)]
+        with mock.patch.object(rg, "broker_api_get", return_value=full_page):
+            with self.assertRaises(RuntimeError):
+                rg.broker_api_get_paginated(Path("b"), "co-boss", "/repos/o/r/pulls?state=open", per_page=100, max_pages=3)
+
+    def test_has_results_writeup_rejects_empty_sections(self) -> None:
+        empty_sections = [
+            make_comment(
+                f"## Results Write-Up (`{self.sha}`)\n\n"
+                "### Summary\n\n"
+                "### Verification\n\n"
+                "### Deferred / Notes\n"
+            )
+        ]
+        self.assertFalse(rg.has_results_writeup(empty_sections, head_sha=self.sha))
+
+    def test_future_first_seen_is_clamped_to_now(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            state_file = Path(tmp) / "alerts.json"
+            future_ts = (datetime.now(timezone.utc) + timedelta(days=2)).isoformat().replace("+00:00", "Z")
+            rg.save_gate_state(state_file, set(), {f"JeffChurch22/cyber-office-v1#1:sha1": future_ts})
+            args = argparse.Namespace(
+                repo="JeffChurch22/cyber-office-v1",
+                broker="fake",
+                seat="co-boss",
+                verdicts_dir=str(Path(tmp) / "verdicts"),
+                state_file=str(state_file),
+                max_loops=10,
+                stale_minutes=120,
+                notify_pr=False,
+                json=True,
+            )
+            pulls = [
+                {"number": 1, "head": {"sha": "sha1"}, "base": {"ref": "main"}, "draft": False, "user": {"login": "co-backend-lead[bot]"}, "title": "PR1", "html_url": ""},
+            ]
+            buf = io.StringIO()
+            with (
+                mock.patch.object(rg, "broker_api_get_paginated", side_effect=[pulls, [], []]),
+                mock.patch.object(rg, "fetch_unresolved_threads", return_value=0),
+                contextlib.redirect_stdout(buf),
+            ):
+                rc = rg.run_check(args)
+            self.assertEqual(rc, 0)
+            _, first_seen = rg.load_gate_state(state_file)
+            clamped = rg.parse_iso(first_seen["JeffChurch22/cyber-office-v1#1:sha1"])
+            self.assertLessEqual(clamped, datetime.now(timezone.utc) + timedelta(seconds=5))
 
 
 if __name__ == "__main__":

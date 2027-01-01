@@ -50,6 +50,7 @@ QA_REVIEWER_LOGINS = frozenset({
 DECISIVE_STATES = frozenset({"APPROVED", "CHANGES_REQUESTED"})
 DEFAULT_BASE_BRANCH = "main"
 MAX_NON_HUMAN_LOOPS = 10
+MAX_PAGINATION_PAGES = 100
 STALE_AFTER_SECONDS = 2 * 60 * 60
 MAX_FUTURE_SKEW_SECONDS = 5 * 60
 DEFAULT_REPO = "JeffChurch22/cyber-office-v1"
@@ -247,7 +248,8 @@ def load_gate_state(state_file: Path) -> tuple[set[str], dict[str, str]]:
         raw_seen = data.get("first_seen") or {}
         first_seen = {str(k): str(v) for k, v in raw_seen.items()} if isinstance(raw_seen, dict) else {}
         return alerted, first_seen
-    except (json.JSONDecodeError, OSError):
+    except (json.JSONDecodeError, OSError, UnicodeDecodeError) as exc:
+        print(f"WARN: failed to load gate state {state_file}: {exc}", file=sys.stderr)
         return set(), {}
 
 
@@ -308,6 +310,23 @@ def _mentions_sha(body: str, head_sha: str, *, require_full: bool = True) -> boo
     return False
 
 
+_ANY_HEADING_RE = re.compile(r"(?m)^#{1,6}\s+")
+
+
+def _has_nonempty_section(body: str, heading_re: re.Pattern[str]) -> bool:
+    """Return True when heading_re matches a section containing non-whitespace body text."""
+    for match in heading_re.finditer(body):
+        line_end = body.find("\n", match.end())
+        if line_end == -1:
+            continue
+        rest = body[line_end + 1 :]
+        next_heading = _ANY_HEADING_RE.search(rest)
+        section_body = rest[: next_heading.start()] if next_heading else rest
+        if section_body.strip():
+            return True
+    return False
+
+
 def has_results_writeup(
     comments: list[dict[str, Any]],
     *,
@@ -329,9 +348,9 @@ def has_results_writeup(
         if not _mentions_sha(body, head_sha, require_full=True):
             continue
         if (
-            _CHANGES_SECTION_RE.search(body)
-            and _REVIEW_SECTION_RE.search(body)
-            and _TESTS_SECTION_RE.search(body)
+            _has_nonempty_section(body, _CHANGES_SECTION_RE)
+            and _has_nonempty_section(body, _REVIEW_SECTION_RE)
+            and _has_nonempty_section(body, _TESTS_SECTION_RE)
         ):
             return True
     return False
@@ -455,8 +474,8 @@ def load_qa_verdicts_detailed(
     for path in sorted(verdicts_dir.glob("*.json")):
         try:
             data = json.loads(path.read_text(encoding="utf-8"))
-        except (json.JSONDecodeError, OSError):
-            continue
+        except (json.JSONDecodeError, OSError, UnicodeDecodeError) as exc:
+            raise RuntimeError(f"Unreadable or corrupt QA verdict file {path.name}: {exc}") from exc
         if not isinstance(data, dict):
             continue
         sha = data.get("head_sha")
@@ -475,8 +494,14 @@ def load_qa_verdicts_detailed(
         if target_repo is not None and verdict_repo != target_repo:
             continue
         reviewed_dt = parse_iso_optional(data.get("reviewed_at"))
-        if reviewed_dt is None or reviewed_dt > max_allowed_dt:
-            continue
+        ts_fallback = False
+        if verdict == "FAIL":
+            if reviewed_dt is None or reviewed_dt > max_allowed_dt:
+                reviewed_dt = effective_now
+                ts_fallback = True
+        else:
+            if reviewed_dt is None or reviewed_dt > max_allowed_dt:
+                continue
 
         key = (verdict_repo, pr_number, sha.strip())
         candidate = {
@@ -487,12 +512,19 @@ def load_qa_verdicts_detailed(
             "reviewer": reviewer,
             "reviewed_at": data.get("reviewed_at"),
             "_dt": reviewed_dt,
+            "_ts_fallback": ts_fallback,
         }
         prev = by_key.get(key)
         if prev is None:
             by_key[key] = candidate
             continue
-        if reviewed_dt > prev["_dt"] or (reviewed_dt == prev["_dt"] and verdict == "FAIL"):
+        if verdict == "FAIL" and ts_fallback:
+            if prev["verdict"] != "FAIL" or reviewed_dt >= prev["_dt"]:
+                by_key[key] = candidate
+        elif prev["verdict"] == "FAIL" and prev.get("_ts_fallback"):
+            if verdict == "FAIL" and reviewed_dt > prev["_dt"]:
+                by_key[key] = candidate
+        elif reviewed_dt > prev["_dt"] or (reviewed_dt == prev["_dt"] and verdict == "FAIL"):
             by_key[key] = candidate
     return by_key
 
@@ -565,12 +597,20 @@ def broker_api_get(broker: Path, seat: str, endpoint: str) -> Any:
     return unwrap_broker_response(json.loads(proc.stdout))
 
 
-def broker_api_get_paginated(broker: Path, seat: str, endpoint: str, per_page: int = 100) -> list[Any]:
+def broker_api_get_paginated(
+    broker: Path,
+    seat: str,
+    endpoint: str,
+    per_page: int = 100,
+    max_pages: int = MAX_PAGINATION_PAGES,
+) -> list[Any]:
     """Fetch all pages of a GitHub REST list endpoint via the seat broker."""
     items: list[Any] = []
     page = 1
     sep = "&" if "?" in endpoint else "?"
     while True:
+        if page > max_pages:
+            raise RuntimeError(f"Paginated GET {endpoint} exceeded {max_pages} pages")
         paged_endpoint = f"{endpoint}{sep}per_page={per_page}&page={page}"
         batch = broker_api_get(broker, seat, paged_endpoint)
         if not isinstance(batch, list):
@@ -600,12 +640,23 @@ def broker_api_post(broker: Path, seat: str, endpoint: str, payload: dict[str, A
         tmp_path.unlink(missing_ok=True)
 
 
-def fetch_unresolved_threads(broker: Path, seat: str, repo: str, pr_number: int) -> int:
+def fetch_unresolved_threads(
+    broker: Path,
+    seat: str,
+    repo: str,
+    pr_number: int,
+    max_pages: int = MAX_PAGINATION_PAGES,
+) -> int:
     """Count unresolved review threads on a PR using GitHub GraphQL pagination."""
     owner, name = repo.split("/", 1)
     cursor: str | None = None
+    seen_cursors: set[str] = set()
+    pages = 0
     unresolved = 0
     while True:
+        pages += 1
+        if pages > max_pages:
+            raise RuntimeError(f"GraphQL reviewThreads pagination exceeded {max_pages} pages for PR #{pr_number}")
         resp = broker_api_post(
             broker,
             seat,
@@ -632,7 +683,15 @@ def fetch_unresolved_threads(broker: Path, seat: str, repo: str, pr_number: int)
         page_info = threads.get("pageInfo") or {}
         if not page_info.get("hasNextPage"):
             break
-        cursor = page_info.get("endCursor")
+        next_cursor = page_info.get("endCursor")
+        if not isinstance(next_cursor, str) or not next_cursor.strip():
+            raise RuntimeError(
+                f"GraphQL reviewThreads returned hasNextPage=true with missing/blank endCursor for PR #{pr_number}"
+            )
+        if next_cursor in seen_cursors:
+            raise RuntimeError(f"GraphQL reviewThreads returned repeated endCursor for PR #{pr_number}")
+        seen_cursors.add(next_cursor)
+        cursor = next_cursor
     return unresolved
 
 
@@ -658,7 +717,13 @@ def run_check(args: argparse.Namespace) -> int:
     now = datetime.now(timezone.utc)
     state_file = Path(args.state_file)
     alerted_keys, first_seen = load_gate_state(state_file)
-    verdicts_detailed = load_qa_verdicts_detailed(Path(args.verdicts_dir), repo=args.repo, now=now)
+    verdicts_detailed: dict[tuple[str, int, str], dict[str, Any]] = {}
+    verdicts_error: str | None = None
+    try:
+        verdicts_detailed = load_qa_verdicts_detailed(Path(args.verdicts_dir), repo=args.repo, now=now)
+    except Exception as exc:
+        verdicts_error = str(exc)
+        print(f"WARN: failed to load QA verdicts: {verdicts_error}", file=sys.stderr)
     pulls = broker_api_get_paginated(Path(args.broker), args.seat, f"/repos/{args.repo}/pulls?state=open")
     results: list[dict[str, Any]] = []
     repo_key = args.repo.lower()
@@ -672,13 +737,19 @@ def run_check(args: argparse.Namespace) -> int:
 
         raw_seen = first_seen.get(alert_key)
         pushed_at = parse_iso_optional(raw_seen)
-        if pushed_at is None:
+        needs_save = False
+        if pushed_at is None or pushed_at > now:
             pushed_at = now
             first_seen[alert_key] = now.isoformat().replace("+00:00", "Z")
-            # Persist before broker/GraphQL fetches so transient failures never reset the 2h clock.
-            save_gate_state(state_file, alerted_keys, first_seen)
+            needs_save = True
 
         try:
+            if needs_save:
+                # Persist before broker/GraphQL fetches so transient failures never reset the 2h clock.
+                save_gate_state(state_file, alerted_keys, first_seen)
+            if verdicts_error is not None:
+                raise RuntimeError(f"QA verdicts unavailable: {verdicts_error}")
+
             reviews = broker_api_get_paginated(Path(args.broker), args.seat, f"/repos/{args.repo}/pulls/{pr_number}/reviews")
             comments = broker_api_get_paginated(Path(args.broker), args.seat, f"/repos/{args.repo}/issues/{pr_number}/comments")
             unresolved_threads = fetch_unresolved_threads(Path(args.broker), args.seat, args.repo, pr_number)
@@ -729,6 +800,7 @@ def run_check(args: argparse.Namespace) -> int:
             })
 
     new_alerts = filter_new_alerts(results, alerted_keys)
+    alert_errors = 0
 
     if args.notify_pr and new_alerts:
         for alert in new_alerts:
@@ -739,9 +811,18 @@ def run_check(args: argparse.Namespace) -> int:
                 f"(`{alert['head_sha'][:7]}`): {missing_list} has not submitted a decisive review after "
                 f"**{hours}h**. Pausing fixes until both Griffin and Shaggy submit on this commit."
             )
-            broker_post_comment(Path(args.broker), args.seat, args.repo, alert["pr_number"], msg)
-            alerted_keys.add(alert["alert_key"])
-            save_gate_state(state_file, alerted_keys, first_seen)
+            try:
+                broker_post_comment(Path(args.broker), args.seat, args.repo, alert["pr_number"], msg)
+                updated_keys = set(alerted_keys)
+                updated_keys.add(alert["alert_key"])
+                save_gate_state(state_file, updated_keys, first_seen)
+                alerted_keys = updated_keys
+            except Exception as exc:
+                alert_errors += 1
+                print(
+                    f"WARN: stale alert post failed for PR #{alert['pr_number']} [{alert['head_sha'][:7]}]: {exc}",
+                    file=sys.stderr,
+                )
 
     if args.json:
         print(json.dumps({"checked_at": now.isoformat(), "results": results, "new_alerts": [a["alert_key"] for a in new_alerts]}, indent=2))
@@ -753,7 +834,7 @@ def run_check(args: argparse.Namespace) -> int:
                 f"(age={r['age_seconds']//60}m, loops={r['loop_count']}/{r['max_loops']}, "
                 f"threads={r['unresolved_threads']}, missing={missing})"
             )
-    return 0
+    return 1 if (alert_errors or verdicts_error) else 0
 
 
 def build_parser() -> argparse.ArgumentParser:
