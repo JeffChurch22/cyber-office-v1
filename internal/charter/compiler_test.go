@@ -599,3 +599,43 @@ func TestRound5CompilerParityAndBlanketGlobs(t *testing.T) {
 		}
 	})
 }
+
+func TestRound6CompilerCanonicalizesRegexPrefix(t *testing.T) {
+	c, err := ParseCharter([]byte(validBackendLeadCharterYAML))
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.Forbidden = append(c.Forbidden, ForbiddenRule{
+		ID:          "mixed-case-regex",
+		Description: "Mixed-case REGEX prefix must emit lowercase regex:.",
+		DenyPermissions: []string{
+			`command(REGEX:git\s+Push)`,
+			`unsandboxed(ReGeX:rm\s+-rf)`,
+		},
+	})
+	compiled, err := Compile(c, CompileOptions{
+		WorkspaceRoot: t.TempDir(),
+		SeatID:        "backend-lead",
+		ActiveTickets: []string{"CO-012"},
+	})
+	if err != nil {
+		t.Fatalf("Compile: %v", err)
+	}
+	deny := compiled.Permissions.Permissions.Deny
+	for _, want := range []string{
+		`command(regex:git\s+Push)`,
+		`unsandboxed(regex:rm\s+-rf)`,
+	} {
+		if !slices.Contains(deny, want) {
+			t.Errorf("permissions.deny %v missing canonical lowercase prefix rule %q", deny, want)
+		}
+	}
+	for _, bad := range []string{
+		`command(REGEX:git\s+Push)`,
+		`unsandboxed(ReGeX:rm\s+-rf)`,
+	} {
+		if slices.Contains(deny, bad) {
+			t.Errorf("permissions.deny %v still contains non-lowercase prefix rule %q", deny, bad)
+		}
+	}
+}

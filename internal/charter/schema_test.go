@@ -852,3 +852,64 @@ func TestRound5SchemaGlobContainmentAndParity(t *testing.T) {
 		}
 	})
 }
+
+func TestRound6SchemaCharClassAndDenyConflictNormalization(t *testing.T) {
+	t.Run("bang inside character class is literal not negation", func(t *testing.T) {
+		if globCovers("docs/[!a]/**", "docs/[b]/**") {
+			t.Fatal("globCovers(docs/[!a]/**, docs/[b]/**) = true, want false")
+		}
+		if !globCovers("docs/[^a]/**", "docs/[b]/**") {
+			t.Fatal("globCovers(docs/[^a]/**, docs/[b]/**) = false, want true")
+		}
+		if !globCovers("docs/[!a]/**", "docs/[!]/**") {
+			t.Fatal("globCovers(docs/[!a]/**, docs/[!]/**) = false, want true")
+		}
+		if !globCovers("docs/[!a]/**", "docs/[a]/**") {
+			t.Fatal("globCovers(docs/[!a]/**, docs/[a]/**) = false, want true")
+		}
+
+		c, err := ParseCharter([]byte(validBackendLeadCharterYAML))
+		if err != nil {
+			t.Fatal(err)
+		}
+		c.Territory.ReadGlobs = []string{"docs/[!a]/**"}
+		c.PermissionsAllow = []string{"read_file(docs/[b]/**)"}
+		if err := c.Validate(); !errors.Is(err, ErrInvalidCharter) {
+			t.Fatalf("Validate(docs/[b]/** under docs/[!a]/**) err = %v, want ErrInvalidCharter", err)
+		}
+	})
+
+	t.Run("uncleaned file deny target still conflicts with permissions_allow", func(t *testing.T) {
+		c, err := ParseCharter([]byte(validBackendLeadCharterYAML))
+		if err != nil {
+			t.Fatal(err)
+		}
+		c.Territory.WriteGlobs = []string{"internal/**"}
+		c.PermissionsAllow = []string{"write_file(internal/secret/**)"}
+		c.Forbidden = append(c.Forbidden, ForbiddenRule{
+			ID:              "deny-secret",
+			Description:     "Normalized deny conflicts with allow.",
+			DenyPermissions: []string{"write_file(./internal/secret/**)"},
+		})
+		if err := c.Validate(); !errors.Is(err, ErrForbiddenConflict) {
+			t.Fatalf("Validate(allow internal/secret/** vs deny ./internal/secret/**) err = %v, want ErrForbiddenConflict", err)
+		}
+	})
+
+	t.Run("reverse uncleaned allow target is rejected as invalid charter", func(t *testing.T) {
+		c, err := ParseCharter([]byte(validBackendLeadCharterYAML))
+		if err != nil {
+			t.Fatal(err)
+		}
+		c.Territory.WriteGlobs = []string{"internal/**"}
+		c.PermissionsAllow = []string{"write_file(./internal/secret/**)"}
+		c.Forbidden = append(c.Forbidden, ForbiddenRule{
+			ID:              "deny-secret",
+			Description:     "Canonical deny alongside uncleaned allow.",
+			DenyPermissions: []string{"write_file(internal/secret/**)"},
+		})
+		if err := c.Validate(); !errors.Is(err, ErrInvalidCharter) {
+			t.Fatalf("Validate(allow ./internal/secret/** vs deny internal/secret/**) err = %v, want ErrInvalidCharter", err)
+		}
+	})
+}

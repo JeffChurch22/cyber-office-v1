@@ -3,6 +3,8 @@ package charter
 import (
 	"context"
 	"fmt"
+	"net"
+	"net/url"
 	"os"
 	"path"
 	"path/filepath"
@@ -472,23 +474,25 @@ func (e *Enforcer) matchDenyPermissionRule(dr parsedDenyRule, reqTarget string) 
 			}
 			return false
 		}
-		normDeny := normalizeCommandSegment(dr.target)
-		if normDeny == "" {
+		denySegs := splitShellSegmentsWithSeps(dr.target)
+		if len(denySegs) == 0 {
 			return false
 		}
-		// Match against the full normalized request first so compound deny rules
-		// containing shell separators (e.g. "cd repo && git push") work.
-		normFullReq := normalizeCommandSegment(reqTarget)
-		if normFullReq == normDeny || strings.HasPrefix(normFullReq, normDeny+" ") {
-			return true
-		}
-		for _, seg := range splitShellSegments(reqTarget) {
-			normSeg := normalizeCommandSegment(seg)
-			if normSeg == normDeny || strings.HasPrefix(normSeg, normDeny+" ") {
-				return true
+		reqSegs := splitShellSegmentsWithSeps(reqTarget)
+		if len(denySegs) == 1 {
+			normDeny := normalizeCommandSegment(denySegs[0].text)
+			if normDeny == "" {
+				return false
 			}
+			for _, seg := range reqSegs {
+				normSeg := normalizeCommandSegment(seg.text)
+				if normSeg == normDeny || strings.HasPrefix(normSeg, normDeny+" ") {
+					return true
+				}
+			}
+			return false
 		}
-		return false
+		return matchCompoundCommandSegments(denySegs, reqSegs)
 	case "read_url", "execute_url":
 		return matchURLDenyPrefix(dr.target, reqTarget)
 	default:
@@ -502,15 +506,63 @@ func normalizeCommandSegment(s string) string {
 	return strings.ToLower(strings.Join(strings.Fields(s), " "))
 }
 
+type shellSegment struct {
+	sep  string
+	text string
+}
+
+func matchCompoundCommandSegments(denySegs, reqSegs []shellSegment) bool {
+	if len(denySegs) == 0 || len(reqSegs) < len(denySegs) {
+		return false
+	}
+	for start := 0; start <= len(reqSegs)-len(denySegs); start++ {
+		matched := true
+		for k := 0; k < len(denySegs); k++ {
+			if k > 0 && reqSegs[start+k].sep != denySegs[k].sep {
+				matched = false
+				break
+			}
+			normD := normalizeCommandSegment(denySegs[k].text)
+			normR := normalizeCommandSegment(reqSegs[start+k].text)
+			if k < len(denySegs)-1 {
+				if normR != normD {
+					matched = false
+					break
+				}
+			} else {
+				if normR != normD && !strings.HasPrefix(normR, normD+" ") {
+					matched = false
+					break
+				}
+			}
+		}
+		if matched {
+			return true
+		}
+	}
+	return false
+}
+
 func splitShellSegments(cmd string) []string {
-	var segments []string
+	parts := splitShellSegmentsWithSeps(cmd)
+	out := make([]string, len(parts))
+	for i, p := range parts {
+		out[i] = p.text
+	}
+	return out
+}
+
+func splitShellSegmentsWithSeps(cmd string) []shellSegment {
+	var segments []shellSegment
 	var cur strings.Builder
 	var quote byte
-	flush := func() {
+	pendingSep := ""
+	flush := func(nextSep string) {
 		if s := strings.TrimSpace(cur.String()); s != "" {
-			segments = append(segments, s)
+			segments = append(segments, shellSegment{sep: pendingSep, text: s})
 		}
 		cur.Reset()
+		pendingSep = nextSep
 	}
 	for i := 0; i < len(cmd); i++ {
 		ch := cmd[i]
@@ -527,35 +579,96 @@ func splitShellSegments(cmd string) []string {
 			cur.WriteByte(ch)
 			continue
 		}
+		if ch == '\\' && i+1 < len(cmd) {
+			cur.WriteByte(ch)
+			i++
+			cur.WriteByte(cmd[i])
+			continue
+		}
 		if ch == '\'' || ch == '"' {
 			quote = ch
 			cur.WriteByte(ch)
 			continue
 		}
 		switch ch {
-		case ';', '\n', '\r':
-			flush()
+		case ';':
+			flush(";")
+		case '\n', '\r':
+			flush("\n")
 		case '&':
 			if i+1 < len(cmd) && cmd[i+1] == '&' {
-				flush()
+				flush("&&")
 				i++
 			} else {
-				flush()
+				flush("&")
 			}
 		case '|':
-			flush()
 			if i+1 < len(cmd) && cmd[i+1] == '|' {
+				flush("||")
 				i++
+			} else {
+				flush("|")
 			}
 		default:
 			cur.WriteByte(ch)
 		}
 	}
-	flush()
+	flush("")
 	return segments
 }
 
+func normalizeDenyURL(raw string) (*url.URL, string, string, string, bool) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return nil, "", "", "", false
+	}
+	u, err := url.Parse(s)
+	if err != nil || u.Scheme == "" || u.Host == "" {
+		return nil, "", "", "", false
+	}
+	u.Scheme = strings.ToLower(u.Scheme)
+	u.User = nil
+	hostname := strings.ToLower(u.Hostname())
+	port := u.Port()
+	if (u.Scheme == "https" && port == "443") || (u.Scheme == "http" && port == "80") {
+		port = ""
+	}
+	if port != "" {
+		u.Host = net.JoinHostPort(hostname, port)
+	} else if strings.Contains(hostname, ":") {
+		u.Host = "[" + hostname + "]"
+	} else {
+		u.Host = hostname
+	}
+	cleanP := "/"
+	if u.Path != "" {
+		cleanP = path.Clean(u.Path)
+		if !strings.HasPrefix(cleanP, "/") {
+			cleanP = "/" + cleanP
+		}
+	}
+	return u, hostname, port, cleanP, true
+}
+
 func matchURLDenyPrefix(denyTarget, reqTarget string) bool {
+	du, dHost, dPort, dPath, dOK := normalizeDenyURL(denyTarget)
+	ru, rHost, rPort, rPath, rOK := normalizeDenyURL(reqTarget)
+	if dOK && rOK {
+		if ru.Scheme != du.Scheme || rHost != dHost {
+			return false
+		}
+		if dPort != "" && rPort != dPort {
+			return false
+		}
+		denyPrefix := strings.TrimRight(dPath, "/")
+		if denyPrefix != "" && rPath != denyPrefix && !strings.HasPrefix(rPath, denyPrefix+"/") {
+			return false
+		}
+		if du.RawQuery != "" && ru.RawQuery != du.RawQuery && !strings.HasPrefix(ru.RawQuery, du.RawQuery+"&") {
+			return false
+		}
+		return true
+	}
 	d := strings.ToLower(strings.TrimRight(strings.TrimSpace(denyTarget), "/"))
 	r := strings.ToLower(strings.TrimSpace(reqTarget))
 	if d == "" || r == "" {

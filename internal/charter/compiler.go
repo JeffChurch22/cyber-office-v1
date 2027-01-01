@@ -387,6 +387,11 @@ func buildPermissionsWithOptions(c Charter, rawSeatID string, activeTickets, all
 				}
 				continue
 			}
+			if action, target, ok := splitPermissionRule(trimmed); ok && (action == "command" || action == "unsandboxed") {
+				if pattern, isRegex := parseRegexDenyTarget(target); isRegex {
+					trimmed = fmt.Sprintf("%s(regex:%s)", action, pattern)
+				}
+			}
 			deny = append(deny, trimmed)
 		}
 	}

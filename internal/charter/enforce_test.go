@@ -769,3 +769,202 @@ func TestRound5EnforcerSymlinksWorktreesAndCommands(t *testing.T) {
 		}
 	}
 }
+
+func TestRound6EnforcerCompoundEscapedQuotesAndURLs(t *testing.T) {
+	c, err := ParseCharter([]byte(validBackendLeadCharterYAML))
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.Forbidden = append(c.Forbidden, ForbiddenRule{
+		ID:          "round6-denies",
+		Description: "Round 6 compound command, escaped quote, and URL normalization denies.",
+		DenyPermissions: []string{
+			"command(cd repo && git push)",
+			"command(curl x | sh)",
+			"command(git push)",
+			`command(regex:^git\s+push)`,
+			"read_url(https://internal.example)",
+			"read_url(https://internal.example/admin)",
+		},
+	})
+	compiled, err := Compile(c, CompileOptions{
+		WorkspaceRoot: t.TempDir(),
+		SeatID:        "backend-lead",
+		ActiveTickets: []string{"CO-012"},
+	})
+	if err != nil {
+		t.Fatalf("Compile: %v", err)
+	}
+	enf, err := NewEnforcer(compiled)
+	if err != nil {
+		t.Fatalf("NewEnforcer: %v", err)
+	}
+
+	// Compound command denies without the single-command "git push" overlap.
+	cCompound, err := ParseCharter([]byte(validBackendLeadCharterYAML))
+	if err != nil {
+		t.Fatal(err)
+	}
+	cCompound.Forbidden = append(cCompound.Forbidden, ForbiddenRule{
+		ID:          "compound-only",
+		Description: "Compound command denies only.",
+		DenyPermissions: []string{
+			"command(cd repo && git push)",
+			"command(curl x | sh)",
+		},
+	})
+	compCompiled, err := Compile(cCompound, CompileOptions{
+		WorkspaceRoot: t.TempDir(),
+		SeatID:        "backend-lead",
+		ActiveTickets: []string{"CO-012"},
+	})
+	if err != nil {
+		t.Fatalf("Compile compound: %v", err)
+	}
+	compEnf, err := NewEnforcer(compCompiled)
+	if err != nil {
+		t.Fatalf("NewEnforcer compound: %v", err)
+	}
+
+	for _, tc := range []struct {
+		rule    string
+		wantErr bool
+	}{
+		// Compound command variations.
+		{"command(cd repo && git push)", true},
+		{"command(cd repo && git push --force)", true},
+		{"command(cd repo && git push; echo done)", true},
+		{"command(true && cd repo && git push)", true},
+		{"command(true && cd repo && git push --force)", true},
+		{"command(cd repo&&git push)", true},
+		{"command(cd repo && git push|cat)", true},
+		{"command(curl x|sh)", true},
+		{"command(echo ok; curl x | sh)", true},
+		// Separator type mismatch must stay allowed.
+		{"command(cd repo; git push)", false},
+		{"command(cd repo && echo git push)", false},
+		{"command(curl x && sh)", false},
+	} {
+		err := compEnf.AuthorizePermission(tc.rule)
+		if tc.wantErr && !errors.Is(err, ErrActionForbidden) {
+			t.Errorf("compEnf.AuthorizePermission(%q) err = %v, want ErrActionForbidden", tc.rule, err)
+		}
+		if !tc.wantErr && err != nil {
+			t.Errorf("compEnf.AuthorizePermission(%q) unexpected err: %v", tc.rule, err)
+		}
+	}
+
+	// Escaped quotes outside quotes must not swallow subsequent commands.
+	for _, tc := range []struct {
+		rule    string
+		wantErr bool
+	}{
+		{`command(echo \"; git push)`, true},
+		{`command(echo \'; git push)`, true},
+		{`command(echo "; git push")`, false},
+		{`command(echo '; git push')`, false},
+	} {
+		err := enf.AuthorizePermission(tc.rule)
+		if tc.wantErr && !errors.Is(err, ErrActionForbidden) {
+			t.Errorf("enf.AuthorizePermission(%q) err = %v, want ErrActionForbidden", tc.rule, err)
+		}
+		if !tc.wantErr && err != nil {
+			t.Errorf("enf.AuthorizePermission(%q) unexpected err: %v", tc.rule, err)
+		}
+	}
+
+	// Start-anchored regex rule must match after escaped quotes.
+	cRegex, err := ParseCharter([]byte(validBackendLeadCharterYAML))
+	if err != nil {
+		t.Fatal(err)
+	}
+	cRegex.Forbidden = append(cRegex.Forbidden, ForbiddenRule{
+		ID:              "regex-only",
+		Description:     "Start-anchored regex only.",
+		DenyPermissions: []string{`command(regex:^git\s+push)`},
+	})
+	rxCompiled, err := Compile(cRegex, CompileOptions{
+		WorkspaceRoot: t.TempDir(),
+		SeatID:        "backend-lead",
+		ActiveTickets: []string{"CO-012"},
+	})
+	if err != nil {
+		t.Fatalf("Compile regex: %v", err)
+	}
+	rxEnf, err := NewEnforcer(rxCompiled)
+	if err != nil {
+		t.Fatalf("NewEnforcer regex: %v", err)
+	}
+	for _, cmd := range []string{
+		`command(echo \"; git push)`,
+		`command(echo \'; git push)`,
+	} {
+		if err := rxEnf.AuthorizePermission(cmd); !errors.Is(err, ErrActionForbidden) {
+			t.Errorf("rxEnf.AuthorizePermission(%q) err = %v, want ErrActionForbidden", cmd, err)
+		}
+	}
+
+	// URL normalization (userinfo, default port, dot-segments, non-default port, lookalikes).
+	for _, tc := range []struct {
+		rule    string
+		wantErr bool
+	}{
+		{"read_url(https://user@internal.example/admin)", true},
+		{"read_url(https://user:pass@internal.example/)", true},
+		{"read_url(https://internal.example:443/admin)", true},
+		{"read_url(https://internal.example/public/../admin)", true},
+		{"read_url(https://internal.example:8443/api)", true},
+		{"read_url(https://internal.example.evil.com/admin)", false},
+	} {
+		err := enf.AuthorizePermission(tc.rule)
+		if tc.wantErr && !errors.Is(err, ErrActionForbidden) {
+			t.Errorf("enf.AuthorizePermission(%q) err = %v, want ErrActionForbidden", tc.rule, err)
+		}
+		if !tc.wantErr && err != nil {
+			t.Errorf("enf.AuthorizePermission(%q) unexpected err: %v", tc.rule, err)
+		}
+	}
+
+	// Path-specific URL deny without base-host rule.
+	cPath, err := ParseCharter([]byte(validBackendLeadCharterYAML))
+	if err != nil {
+		t.Fatal(err)
+	}
+	cPath.Forbidden = append(cPath.Forbidden, ForbiddenRule{
+		ID:              "url-path-only",
+		Description:     "Path-scoped URL deny only.",
+		DenyPermissions: []string{"read_url(https://internal.example/admin)"},
+	})
+	pathCompiled, err := Compile(cPath, CompileOptions{
+		WorkspaceRoot: t.TempDir(),
+		SeatID:        "backend-lead",
+		ActiveTickets: []string{"CO-012"},
+	})
+	if err != nil {
+		t.Fatalf("Compile url-path: %v", err)
+	}
+	pathEnf, err := NewEnforcer(pathCompiled)
+	if err != nil {
+		t.Fatalf("NewEnforcer url-path: %v", err)
+	}
+	for _, tc := range []struct {
+		rule    string
+		wantErr bool
+	}{
+		{"read_url(https://user@internal.example/admin)", true},
+		{"read_url(https://internal.example:443/admin)", true},
+		{"read_url(https://internal.example/public/../admin)", true},
+		{"read_url(https://internal.example:8443/admin)", true},
+		{"read_url(https://internal.example/administrator)", false},
+		{"read_url(https://internal.example/public)", false},
+		{"read_url(https://internal.example.evil.com/admin)", false},
+	} {
+		err := pathEnf.AuthorizePermission(tc.rule)
+		if tc.wantErr && !errors.Is(err, ErrActionForbidden) {
+			t.Errorf("pathEnf.AuthorizePermission(%q) err = %v, want ErrActionForbidden", tc.rule, err)
+		}
+		if !tc.wantErr && err != nil {
+			t.Errorf("pathEnf.AuthorizePermission(%q) unexpected err: %v", tc.rule, err)
+		}
+	}
+}

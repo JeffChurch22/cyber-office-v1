@@ -311,6 +311,11 @@ func (c Charter) Validate() error {
 			return fmt.Errorf("%w: duplicate permissions_allow rule %q", ErrInvalidCharter, rule)
 		}
 		allowSet[rule] = true
+		if action, target, ok := splitPermissionRule(rule); ok && (action == "read_file" || action == "write_file") {
+			if norm, err := normalizeDenyFileTarget(target); err == nil {
+				allowSet[fmt.Sprintf("%s(%s)", action, norm)] = true
+			}
+		}
 	}
 
 	// Validate forbidden rules (every rule must carry code enforcement).
@@ -342,7 +347,13 @@ func (c Charter) Validate() error {
 			if err := ValidateDenyPermissionRule(trimmed); err != nil {
 				return fmt.Errorf("%w: forbidden[%s].deny_permissions: %v", ErrInvalidCharter, rule.ID, err)
 			}
-			if allowSet[trimmed] {
+			checkRule := trimmed
+			if action, target, ok := splitPermissionRule(trimmed); ok && (action == "read_file" || action == "write_file") {
+				if norm, err := normalizeDenyFileTarget(target); err == nil {
+					checkRule = fmt.Sprintf("%s(%s)", action, norm)
+				}
+			}
+			if allowSet[trimmed] || allowSet[checkRule] {
 				return fmt.Errorf("%w: forbidden[%s] denies %q which is also in permissions_allow", ErrForbiddenConflict, rule.ID, trimmed)
 			}
 		}
@@ -602,6 +613,9 @@ func hasWindowsDrivePrefix(s string) bool {
 	return len(s) >= 2 && ((s[0] >= 'a' && s[0] <= 'z') || (s[0] >= 'A' && s[0] <= 'Z')) && s[1] == ':'
 }
 
+// Note: regex deny patterns are matched case-sensitively (unless the pattern
+// includes (?i)), whereas plain literal command denies are matched
+// case-insensitively.
 func parseRegexDenyTarget(target string) (pattern string, isRegex bool) {
 	if len(target) >= len("regex:") && strings.EqualFold(target[:len("regex:")], "regex:") {
 		return target[len("regex:"):], true
@@ -923,7 +937,7 @@ func tokenizeSegmentGlob(s string) ([]globAtom, bool) {
 				return nil, false
 			}
 			neg := false
-			if runes[i] == '^' || runes[i] == '!' {
+			if runes[i] == '^' {
 				neg = true
 				i++
 			}
